@@ -39,6 +39,11 @@ export const LoginPasswordSchema = z.object({
 
 export type LoginPasswordInput = z.infer<typeof LoginPasswordSchema>;
 
+export const LOGIN_PASSWORD_DEFAULT_VALUES: Readonly<LoginPasswordInput> = {
+  username: '',
+  password: '',
+};
+
 export const LoginTotpSchema = z.object({
   code: z
     .string()

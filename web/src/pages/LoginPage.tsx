@@ -26,6 +26,7 @@ import {
 } from '@/api/auth';
 import { ApiClientError } from '@/api/client';
 import {
+  LOGIN_PASSWORD_DEFAULT_VALUES,
   LoginPasswordSchema,
   LoginTotpSchema,
   type LoginPasswordInput,
@@ -79,7 +80,7 @@ export function LoginPage() {
 
   const passwordForm = useForm<LoginPasswordInput>({
     resolver: zodResolver(LoginPasswordSchema),
-    defaultValues: { username: 'admin', password: '' },
+    defaultValues: LOGIN_PASSWORD_DEFAULT_VALUES,
   });
 
   const totpForm = useForm<LoginTotpInput>({
@@ -239,6 +240,7 @@ export function LoginPage() {
                     id="login-username"
                     type="text"
                     autoComplete="username"
+                    placeholder="请输入管理员账号"
                     className="h-10 sm:h-9"
                     {...passwordForm.register('username')}
                   />

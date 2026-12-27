@@ -2,6 +2,8 @@ import { QueryClient } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { authKeys, clearAuthenticatedQueryCache } from '../api/auth';
 import { apiRequest, setUnauthorizedHandler } from '../api/client';
+import { LOGIN_PASSWORD_DEFAULT_VALUES, LoginPasswordSchema } from '../api/schemas';
+import loginPageSource from '../pages/LoginPage.tsx?raw';
 import { billingCycleDaysToMonths, convertMicros, mergeFxRatesWithFallback, MICROS_PER_UNIT } from './billing';
 
 describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cycles', () => {
@@ -64,5 +66,41 @@ describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cyc
     expect(billingCycleDaysToMonths(30)).toBe(1);
     expect(billingCycleDaysToMonths(90)).toBe(3);
     expect(billingCycleDaysToMonths(365)).toBe(12);
+  });
+
+  it('defines empty login password default values and validates username trimming', () => {
+    expect(LOGIN_PASSWORD_DEFAULT_VALUES).toEqual({ username: '', password: '' });
+
+    const emptyResult = LoginPasswordSchema.safeParse(LOGIN_PASSWORD_DEFAULT_VALUES);
+    expect(emptyResult.success).toBe(false);
+    if (!emptyResult.success) {
+      const usernameIssue = emptyResult.error.issues.find((issue) => issue.path[0] === 'username');
+      expect(usernameIssue?.message).toBe('请输入管理员账号');
+    }
+
+    const whitespaceResult = LoginPasswordSchema.safeParse({
+      username: '   ',
+      password: 'Password123',
+    });
+    expect(whitespaceResult.success).toBe(false);
+
+    const trimmedResult = LoginPasswordSchema.safeParse({
+      username: ' custom-admin ',
+      password: 'Password123',
+    });
+    expect(trimmedResult.success).toBe(true);
+    if (trimmedResult.success) {
+      expect(trimmedResult.data.username).toBe('custom-admin');
+    }
+  });
+
+  it('ensures LoginPage uses empty defaults without hardcoded admin username or web storage', () => {
+    expect(loginPageSource).toContain('defaultValues: LOGIN_PASSWORD_DEFAULT_VALUES');
+    expect(loginPageSource).not.toContain("username: 'admin'");
+    expect(loginPageSource).not.toContain('username: "admin"');
+    expect(loginPageSource).toContain('autoComplete="username"');
+    expect(loginPageSource).toContain('placeholder="请输入管理员账号"');
+    expect(loginPageSource).not.toContain('localStorage');
+    expect(loginPageSource).not.toContain('sessionStorage');
   });
 });
