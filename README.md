@@ -265,7 +265,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dis
 
 # 打包前端静态资源与生成 SHA256 校验清单
 COPYFILE_DISABLE=1 tar -czf dist/lite-web-dist.tar.gz -C web/dist .
-(cd dist && sha256sum * > checksums.txt)
+rm -f dist/checksums.txt dist/checksums.txt.tmp && (cd dist && LC_ALL=C sha256sum lite-panel-* lite-agent-* lite-ctl-* lite-web-dist.tar.gz > checksums.txt.tmp && sha256sum -c checksums.txt.tmp && mv checksums.txt.tmp checksums.txt)
 ```
 
 ### 4.4 本地运行与全量验证

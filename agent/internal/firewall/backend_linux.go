@@ -144,7 +144,9 @@ func (b *PlatformBackend) ApplyPolicyWithScript(ctx context.Context, p wsproto.F
 		if err := runRestore(ctx, "ip6tables-restore", v6Script); err != nil {
 			return err
 		}
-		_ = ensureIPTablesJump(ctx, "ip6tables")
+		if err := ensureIPTablesJump(ctx, "ip6tables"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -234,6 +236,11 @@ func (b *PlatformBackend) VerifyIntegrity(ctx context.Context) (bool, error) {
 	if commandExists("iptables") {
 		if err := exec.CommandContext(ctx, "iptables", "-C", "INPUT", "-j", IPTablesChainName).Run(); err != nil {
 			return false, nil
+		}
+		if commandExists("ip6tables-restore") && commandExists("ip6tables") {
+			if err := exec.CommandContext(ctx, "ip6tables", "-C", "INPUT", "-j", IPTablesChainName).Run(); err != nil {
+				return false, nil
+			}
 		}
 		return true, nil
 	}

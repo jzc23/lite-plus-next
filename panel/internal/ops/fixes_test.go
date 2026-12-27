@@ -358,6 +358,7 @@ func TestEWMALatencyAlertsAndTrafficReportAndInstallScripts(t *testing.T) {
 		forbid  string
 	}{
 		{"/install-agent.sh", "CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE", "tcp_fastopen"},
+		{"/install-agent.sh", "Environment=XRAY_LOCATION_ASSET=${INSTALL_DIR}/geodata", ""},
 		{"/install-agent-macos.sh", "LaunchDaemons", ""},
 		{"/install-agent.ps1", "function Install-LiteAgent", ""},
 	} {

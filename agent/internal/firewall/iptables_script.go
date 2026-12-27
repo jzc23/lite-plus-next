@@ -31,6 +31,17 @@ func renderIPTablesFamily(p wsproto.FirewallApplyPayload, isV6 bool) string {
 	b.WriteString(fmt.Sprintf("-A %s -i lo -j ACCEPT\n", IPTablesChainName))
 	b.WriteString(fmt.Sprintf("-A %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n", IPTablesChainName))
 
+	if isV6 {
+		// Essential RFC 4890 ICMPv6 rules: error messages have no hop-limit restriction
+		// (sent by remote routers), while NDP messages require hop limit 255.
+		for _, typ := range []string{"destination-unreachable", "packet-too-big", "time-exceeded", "parameter-problem"} {
+			b.WriteString(fmt.Sprintf("-A %s -p ipv6-icmp --icmpv6-type %s -j ACCEPT\n", IPTablesChainName, typ))
+		}
+		for _, typ := range []string{"neighbor-solicitation", "neighbor-advertisement", "router-solicitation", "router-advertisement", "redirect"} {
+			b.WriteString(fmt.Sprintf("-A %s -p ipv6-icmp --icmpv6-type %s -m hl --hl-eq 255 -j ACCEPT\n", IPTablesChainName, typ))
+		}
+	}
+
 	sshPort := p.SSHPort
 	if sshPort <= 0 {
 		sshPort = DefaultSSHPort

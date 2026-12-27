@@ -26,6 +26,8 @@ func TestSystemdSandboxAndNonRootFirewallUnit(t *testing.T) {
 		"PrivateTmp=true",
 		"Environment=GODEBUG=disablethp=1",
 		"Environment=GOGC=50",
+		"Environment=AGENT_DATA_DIR=/opt/lite-plus-agent",
+		"Environment=XRAY_LOCATION_ASSET=/opt/lite-plus-agent/geodata",
 	}
 	for _, needle := range required {
 		if !strings.Contains(unit, needle) {
@@ -100,7 +102,7 @@ func TestAppendixA3TuningAndMultiPlatformInstallers(t *testing.T) {
 		t.Fatal("windows script missing sc.exe service creation")
 	}
 	docker := RenderDockerCompose(p)
-	for _, want := range []string{"cap_drop:", "NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "no-new-privileges:true"} {
+	for _, want := range []string{"cap_drop:", "NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "no-new-privileges:true", "XRAY_LOCATION_ASSET=/opt/lite-plus-agent/geodata"} {
 		if !strings.Contains(docker, want) {
 			t.Fatalf("docker compose missing %q", want)
 		}
