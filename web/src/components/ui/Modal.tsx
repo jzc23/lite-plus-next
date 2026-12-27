@@ -48,7 +48,7 @@ export function Modal({
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-50 modal-backdrop modal-overlay-anim" />
         <DialogPrimitive.Content
-          aria-describedby={subtitle ? undefined : undefined}
+          aria-describedby={undefined}
           className={cn(
             sizeClassMap[size],
             'fixed z-50 modal-content-anim rounded-xl border border-border bg-card text-card-foreground shadow-xl text-xs outline-none',

@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { Check, ChevronDown, Loader2, Moon, Palette, Sun } from 'lucide-react';
-import { useState } from 'react';
+import { Check, ChevronDown, Copy, Loader2, Moon, Palette, RefreshCw, Sun } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useNavigate } from 'react-router-dom';
 import { useInstallSetupMutation } from '@/api/auth';
@@ -21,6 +21,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/overlays';
+import { copyText } from '@/lib/format';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
@@ -29,6 +30,16 @@ export function InstallPage() {
   const setupMutation = useInstallSetupMutation();
   const [serverError, setServerError] = useState<string | null>(null);
   const [initialUsername] = useState(() => generateInitialAdminUsername());
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
   const {
     colorTheme,
     darkMode,
@@ -42,6 +53,8 @@ export function InstallPage() {
   const {
     register,
     handleSubmit,
+    setValue,
+    watch,
     formState: { errors },
   } = useForm<InstallSetupInput>({
     resolver: zodResolver(InstallSetupSchema),
@@ -51,6 +64,30 @@ export function InstallPage() {
       confirmPassword: '',
     },
   });
+
+  const usernameValue = watch('username');
+
+  const handleCopyUsername = async () => {
+    const text = usernameValue.trim();
+    if (!text) return;
+    const ok = await copyText(text);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 1600);
+  };
+
+  const handleRegenerateUsername = () => {
+    const next = generateInitialAdminUsername();
+    if (!next) return;
+    setValue('username', next, { shouldDirty: true, shouldValidate: true });
+    setCopied(false);
+  };
 
   const onSubmit = async (values: InstallSetupInput) => {
     setServerError(null);
@@ -144,14 +181,45 @@ export function InstallPage() {
             <form onSubmit={handleSubmit(onSubmit)} className="space-y-3.5" noValidate>
               <div className="space-y-1.5">
                 <Label htmlFor="install-username">管理员账号</Label>
-                <Input
-                  id="install-username"
-                  type="text"
-                  autoComplete="username"
-                  placeholder="请输入管理员账号"
-                  className="h-10 sm:h-9"
-                  {...register('username')}
-                />
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    id="install-username"
+                    type="text"
+                    autoComplete="username"
+                    placeholder="请输入管理员账号"
+                    className="h-10 sm:h-9 flex-1 min-w-0"
+                    {...register('username')}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-10 sm:h-9 shrink-0 gap-1 px-2.5"
+                    disabled={!usernameValue.trim()}
+                    onClick={() => void handleCopyUsername()}
+                  >
+                    {copied ? (
+                      <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>{copied ? '已复制' : '复制'}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    className="h-10 w-10 sm:h-9 sm:w-9 shrink-0"
+                    aria-label="重新生成随机账号"
+                    title="换一个随机账号"
+                    onClick={handleRegenerateUsername}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  已生成随机管理员账号（也可自定义）。请先复制或保存到密码管理器；本系统无邮件找回功能。
+                </p>
                 {errors.username && (
                   <p className="text-[11px] text-[var(--error)]">{errors.username.message}</p>
                 )}
@@ -200,6 +268,13 @@ export function InstallPage() {
                 {setupMutation.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 <span>{setupMutation.isPending ? '正在初始化...' : '完成初始化并进入后台'}</span>
               </Button>
+              <p className="text-center text-[11px] text-muted-foreground leading-relaxed">
+                若日后忘记账号或密码，需在服务器终端执行{' '}
+                <code className="font-mono text-[10.5px] text-foreground">
+                  lite-panel admin --help
+                </code>{' '}
+                恢复。
+              </p>
             </form>
           </CardContent>
         </Card>

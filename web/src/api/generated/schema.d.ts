@@ -37,6 +37,30 @@ export interface paths {
     /** Slide idle session expiration forward */
     post: operations["postAuthSessionTouch"];
   };
+  "/api/v1/auth/password-login": {
+    /** Enable or disable password login (session-only; step-up required when TOTP enabled or password disabled) */
+    put: operations["putAuthPasswordLogin"];
+  };
+  "/api/v1/auth/username": {
+    /** Change administrator username (session-only; re-auth or fresh step-up required) */
+    put: operations["putAuthUsername"];
+  };
+  "/api/v1/auth/password": {
+    /** Change administrator password and revoke other or all sessions (session-only) */
+    put: operations["putAuthPassword"];
+  };
+  "/api/v1/auth/sessions": {
+    /** List active non-expired administrator sessions (session-only) */
+    get: operations["listAuthSessions"];
+  };
+  "/api/v1/auth/sessions/revoke": {
+    /** Revoke other or all administrator sessions (session-only) */
+    post: operations["postAuthSessionsRevoke"];
+  };
+  "/api/v1/auth/sessions/{id}": {
+    /** Revoke a single administrator session by ID (session-only) */
+    delete: operations["deleteAuthSession"];
+  };
   "/api/v1/auth/totp/setup": {
     /** Begin TOTP 2FA enrollment (session-only) */
     post: operations["postAuthTotpSetup"];
@@ -52,6 +76,14 @@ export interface paths {
   "/api/v1/auth/step-up/totp": {
     /** Verify TOTP to satisfy step-up check for sensitive actions */
     post: operations["postAuthStepUpTotp"];
+  };
+  "/api/v1/auth/step-up/passkey/begin": {
+    /** Begin WebAuthn Passkey step-up verification bound to current session (session-only) */
+    post: operations["postAuthStepUpPasskeyBegin"];
+  };
+  "/api/v1/auth/step-up/passkey/finish": {
+    /** Complete WebAuthn Passkey step-up verification and mark session fresh (session-only) */
+    post: operations["postAuthStepUpPasskeyFinish"];
   };
   "/api/v1/auth/passkey/login/begin": {
     /** Begin passwordless discoverable WebAuthn Passkey login */
@@ -179,6 +211,67 @@ export interface components {
       expires_at: string;
       /** Format: date-time */
       idle_expires_at: string;
+    };
+    SetPasswordEnabledRequest: {
+      enabled: boolean;
+      current_password?: string;
+    };
+    SetPasswordEnabledResponse: {
+      ok: boolean;
+      password_enabled: boolean;
+    };
+    ChangeUsernameRequest: {
+      new_username: string;
+      current_password?: string;
+    };
+    ChangeUsernameResponse: {
+      ok: boolean;
+      admin: components["schemas"]["AdminInfo"];
+    };
+    ChangePasswordRequest: {
+      current_password?: string;
+      new_password: string;
+      revoke_all?: boolean;
+    };
+    ChangePasswordResponse: {
+      ok: boolean;
+      /** Format: int64 */
+      revoked_count: number;
+      current_revoked: boolean;
+      session_rotated: boolean;
+    };
+    AdminSessionItem: {
+      id: string;
+      ip: string;
+      user_agent: string;
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      last_seen_at: string;
+      /** Format: date-time */
+      expires_at: string;
+      /** Format: date-time */
+      idle_expires_at: string;
+      /** Format: date-time */
+      step_up_verified_at?: string;
+      is_current: boolean;
+    };
+    AdminSessionListResponse: {
+      items: components["schemas"]["AdminSessionItem"][];
+    };
+    RevokeSessionsRequest: {
+      /** @enum {string} */
+      scope: "others" | "all";
+    };
+    RevokeSessionsResponse: {
+      ok: boolean;
+      /** Format: int64 */
+      revoked_count: number;
+      current_revoked: boolean;
+    };
+    RevokeSessionByIDResponse: {
+      ok: boolean;
+      current_revoked: boolean;
     };
     TOTPSetupResult: {
       secret: string;
@@ -413,6 +506,117 @@ export interface operations {
       401: components["responses"]["ApiErrorResponse"];
     };
   };
+  /** Enable or disable password login (session-only; step-up required when TOTP enabled or password disabled) */
+  putAuthPasswordLogin: {
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SetPasswordEnabledRequest"];
+      };
+    };
+    responses: {
+      /** @description Password login state updated */
+      200: {
+        content: {
+          "application/json": components["schemas"]["SetPasswordEnabledResponse"];
+        };
+      };
+      400: components["responses"]["ApiErrorResponse"];
+      401: components["responses"]["ApiErrorResponse"];
+      403: components["responses"]["ApiErrorResponse"];
+      409: components["responses"]["ApiErrorResponse"];
+      429: components["responses"]["ApiErrorResponse"];
+    };
+  };
+  /** Change administrator username (session-only; re-auth or fresh step-up required) */
+  putAuthUsername: {
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ChangeUsernameRequest"];
+      };
+    };
+    responses: {
+      /** @description Username updated */
+      200: {
+        content: {
+          "application/json": components["schemas"]["ChangeUsernameResponse"];
+        };
+      };
+      400: components["responses"]["ApiErrorResponse"];
+      401: components["responses"]["ApiErrorResponse"];
+      403: components["responses"]["ApiErrorResponse"];
+      409: components["responses"]["ApiErrorResponse"];
+      429: components["responses"]["ApiErrorResponse"];
+    };
+  };
+  /** Change administrator password and revoke other or all sessions (session-only) */
+  putAuthPassword: {
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ChangePasswordRequest"];
+      };
+    };
+    responses: {
+      /** @description Password updated (rotates cookie when revoke_all is false, clears cookie when true) */
+      200: {
+        content: {
+          "application/json": components["schemas"]["ChangePasswordResponse"];
+        };
+      };
+      400: components["responses"]["ApiErrorResponse"];
+      401: components["responses"]["ApiErrorResponse"];
+      403: components["responses"]["ApiErrorResponse"];
+      409: components["responses"]["ApiErrorResponse"];
+      429: components["responses"]["ApiErrorResponse"];
+    };
+  };
+  /** List active non-expired administrator sessions (session-only) */
+  listAuthSessions: {
+    responses: {
+      /** @description Active sessions ordered by last_seen_at descending */
+      200: {
+        content: {
+          "application/json": components["schemas"]["AdminSessionListResponse"];
+        };
+      };
+      403: components["responses"]["ApiErrorResponse"];
+    };
+  };
+  /** Revoke other or all administrator sessions (session-only) */
+  postAuthSessionsRevoke: {
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RevokeSessionsRequest"];
+      };
+    };
+    responses: {
+      /** @description Sessions revoked */
+      200: {
+        content: {
+          "application/json": components["schemas"]["RevokeSessionsResponse"];
+        };
+      };
+      400: components["responses"]["ApiErrorResponse"];
+      403: components["responses"]["ApiErrorResponse"];
+    };
+  };
+  /** Revoke a single administrator session by ID (session-only) */
+  deleteAuthSession: {
+    parameters: {
+      path: {
+        id: string;
+      };
+    };
+    responses: {
+      /** @description Session revoked */
+      200: {
+        content: {
+          "application/json": components["schemas"]["RevokeSessionByIDResponse"];
+        };
+      };
+      403: components["responses"]["ApiErrorResponse"];
+      404: components["responses"]["ApiErrorResponse"];
+    };
+  };
   /** Begin TOTP 2FA enrollment (session-only) */
   postAuthTotpSetup: {
     responses: {
@@ -469,6 +673,49 @@ export interface operations {
         };
       };
       401: components["responses"]["ApiErrorResponse"];
+      429: components["responses"]["ApiErrorResponse"];
+    };
+  };
+  /** Begin WebAuthn Passkey step-up verification bound to current session (session-only) */
+  postAuthStepUpPasskeyBegin: {
+    responses: {
+      /** @description WebAuthn step-up challenge and assertion options */
+      200: {
+        content: {
+          "application/json": components["schemas"]["PasskeyChallengeResponse"];
+        };
+      };
+      400: components["responses"]["ApiErrorResponse"];
+      403: components["responses"]["ApiErrorResponse"];
+      429: components["responses"]["ApiErrorResponse"];
+    };
+  };
+  /** Complete WebAuthn Passkey step-up verification and mark session fresh (session-only) */
+  postAuthStepUpPasskeyFinish: {
+    parameters: {
+      query?: {
+        /** @description Challenge ID (may alternatively be sent via X-Passkey-Challenge-ID header) */
+        challenge_id?: string;
+      };
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          [key: string]: unknown;
+        };
+      };
+    };
+    responses: {
+      /** @description Passkey step-up recorded */
+      200: {
+        content: {
+          "application/json": components["schemas"]["StepUpResponse"];
+        };
+      };
+      400: components["responses"]["ApiErrorResponse"];
+      401: components["responses"]["ApiErrorResponse"];
+      403: components["responses"]["ApiErrorResponse"];
+      429: components["responses"]["ApiErrorResponse"];
     };
   };
   /** Begin passwordless discoverable WebAuthn Passkey login */

@@ -15,11 +15,24 @@ export type MeResponse = components['schemas']['MeResponse'];
 export type OkResponse = components['schemas']['OkResponse'];
 export type PasskeyChallengeResponse = components['schemas']['PasskeyChallengeResponse'];
 export type PasskeySummary = components['schemas']['PasskeySummary'];
+export type SetPasswordEnabledRequest = components['schemas']['SetPasswordEnabledRequest'];
+export type SetPasswordEnabledResponse = components['schemas']['SetPasswordEnabledResponse'];
+export type ChangeUsernameRequest = components['schemas']['ChangeUsernameRequest'];
+export type ChangeUsernameResponse = components['schemas']['ChangeUsernameResponse'];
+export type ChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
+export type ChangePasswordResponse = components['schemas']['ChangePasswordResponse'];
+export type AdminSessionItem = components['schemas']['AdminSessionItem'];
+export type AdminSessionListResponse = components['schemas']['AdminSessionListResponse'];
+export type RevokeSessionsRequest = components['schemas']['RevokeSessionsRequest'];
+export type RevokeSessionsResponse = components['schemas']['RevokeSessionsResponse'];
+export type RevokeSessionByIDResponse = components['schemas']['RevokeSessionByIDResponse'];
+export type StepUpResponse = components['schemas']['StepUpResponse'];
 
 export const authKeys = {
   installStatus: ['install', 'status'] as const,
   health: ['health'] as const,
   me: ['auth', 'me'] as const,
+  sessions: ['auth', 'sessions'] as const,
 };
 
 /**
@@ -133,10 +146,111 @@ export async function touchSession(): Promise<OkResponse> {
 export function useSetPasswordEnabledMutation() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (enabled: boolean) =>
-      apiRequest<{ ok: boolean; password_enabled: boolean }>('/api/v1/auth/password-login', {
+    mutationFn: (payload: SetPasswordEnabledRequest | boolean) => {
+      const body: SetPasswordEnabledRequest =
+        typeof payload === 'boolean' ? { enabled: payload } : payload;
+      return apiRequest<SetPasswordEnabledResponse>('/api/v1/auth/password-login', {
         method: 'PUT',
-        body: { enabled },
+        body,
+      });
+    },
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: authKeys.me });
+    },
+  });
+}
+
+export function useAdminSessions(enabled = true) {
+  return useQuery({
+    queryKey: authKeys.sessions,
+    queryFn: () => apiRequest<AdminSessionListResponse>('/api/v1/auth/sessions'),
+    enabled,
+    retry: false,
+  });
+}
+
+export function useChangeUsernameMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: ChangeUsernameRequest) =>
+      apiRequest<ChangeUsernameResponse>('/api/v1/auth/username', {
+        method: 'PUT',
+        body: payload,
+      }),
+    onSuccess: async (res) => {
+      qc.setQueryData<MeResponse | null | undefined>(authKeys.me, (prev) =>
+        prev ? { ...prev, admin: res.admin } : prev,
+      );
+      await qc.invalidateQueries({ queryKey: authKeys.me });
+      await qc.invalidateQueries({ queryKey: authKeys.sessions });
+    },
+  });
+}
+
+export function useChangePasswordMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: ChangePasswordRequest) =>
+      apiRequest<ChangePasswordResponse>('/api/v1/auth/password', {
+        method: 'PUT',
+        body: payload,
+      }),
+    onSuccess: async (res) => {
+      if (res.current_revoked) {
+        clearAuthenticatedQueryCache(qc);
+        qc.setQueryData(authKeys.me, null);
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: authKeys.sessions });
+      await qc.invalidateQueries({ queryKey: authKeys.me });
+    },
+  });
+}
+
+export function useRevokeSessionsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: RevokeSessionsRequest) =>
+      apiRequest<RevokeSessionsResponse>('/api/v1/auth/sessions/revoke', {
+        method: 'POST',
+        body: payload,
+      }),
+    onSuccess: async (res, vars) => {
+      if (res.current_revoked || vars.scope === 'all') {
+        clearAuthenticatedQueryCache(qc);
+        qc.setQueryData(authKeys.me, null);
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: authKeys.sessions });
+    },
+  });
+}
+
+export function useRevokeSessionByIdMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      apiRequest<RevokeSessionByIDResponse>(`/api/v1/auth/sessions/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    onSuccess: async (res) => {
+      if (res.current_revoked) {
+        clearAuthenticatedQueryCache(qc);
+        qc.setQueryData(authKeys.me, null);
+        return;
+      }
+      await qc.invalidateQueries({ queryKey: authKeys.sessions });
+    },
+  });
+}
+
+export function useStepUpTotpMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (code: string) =>
+      apiRequest<StepUpResponse>('/api/v1/auth/step-up/totp', {
+        method: 'POST',
+        body: { code },
       }),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: authKeys.me });
@@ -195,12 +309,15 @@ function isRawAssertionOptions(value: unknown): value is RawAssertionOptions {
   return typeof pk.challenge === 'string';
 }
 
-export async function loginWithPasskey(): Promise<LoginResult> {
+async function performPasskeyAssertion<TResult>(
+  beginPath: string,
+  finishPathBase: string,
+): Promise<TResult> {
   if (!window.PublicKeyCredential || !navigator.credentials) {
     throw new Error('当前浏览器不支持 WebAuthn Passkey');
   }
 
-  const begin = await apiRequest<PasskeyChallengeResponse>('/api/v1/auth/passkey/login/begin', {
+  const begin = await apiRequest<PasskeyChallengeResponse>(beginPath, {
     method: 'POST',
   });
 
@@ -242,12 +359,26 @@ export async function loginWithPasskey(): Promise<LoginResult> {
     },
   };
 
-  return apiRequest<LoginResult>(
-    `/api/v1/auth/passkey/login/finish?challenge_id=${encodeURIComponent(begin.challenge_id)}`,
+  return apiRequest<TResult>(
+    `${finishPathBase}?challenge_id=${encodeURIComponent(begin.challenge_id)}`,
     {
       method: 'POST',
       body: finishPayload,
     },
+  );
+}
+
+export async function loginWithPasskey(): Promise<LoginResult> {
+  return performPasskeyAssertion<LoginResult>(
+    '/api/v1/auth/passkey/login/begin',
+    '/api/v1/auth/passkey/login/finish',
+  );
+}
+
+export async function stepUpWithPasskey(): Promise<StepUpResponse> {
+  return performPasskeyAssertion<StepUpResponse>(
+    '/api/v1/auth/step-up/passkey/begin',
+    '/api/v1/auth/step-up/passkey/finish',
   );
 }
 
