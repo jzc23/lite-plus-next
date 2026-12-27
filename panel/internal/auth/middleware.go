@@ -141,6 +141,11 @@ func ClientIP(r *http.Request) string {
 			return addr.Unmap().String()
 		}
 	}
+	if cfip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfip != "" {
+		if addr, err := netip.ParseAddr(cfip); err == nil {
+			return addr.Unmap().String()
+		}
+	}
 	return remoteStr
 }
 

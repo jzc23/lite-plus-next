@@ -2642,6 +2642,8 @@ export function useUpdatePanelAccessConfigMutation() {
       admin_proxy_only?: boolean;
       admin_proxy_user_ids?: string[];
       panel_host_override?: string;
+      trust_proxy_headers?: boolean;
+      trusted_proxy_cidrs?: string;
     }) =>
       apiRequest<PanelAccessConfig>('/api/v1/settings/panel-access', {
         method: 'PUT',

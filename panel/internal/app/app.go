@@ -154,6 +154,10 @@ func BuildServer(ctx context.Context, opts Options) (*Instance, error) {
 		nodemgtSvc.SetDataDir(cfg.DataDir)
 	}
 	nodemgtSvc.SetPanelRuntimeEndpoint(cfg.ListenAddr, cfg.TLSDomain, cfg.TLSPublicIP)
+	nodemgtSvc.SetEnvTrustedProxies(cfg.TrustedProxies)
+	if err := nodemgtSvc.ApplyTrustedProxyConfig(ctx); err != nil {
+		logger.Warn("failed to apply persisted trusted proxy config", "err", err)
+	}
 	opsSvc.SetGeoIPLookup(nodemgtSvc.LookupCountryISO)
 	if opts.ACMEIssuer != nil {
 		nodemgtSvc.SetACMEIssuer(opts.ACMEIssuer)
