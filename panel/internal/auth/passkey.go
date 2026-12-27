@@ -18,7 +18,12 @@ import (
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
 )
 
-const webauthnChallengeTTL = 5 * time.Minute
+const (
+	webauthnChallengeTTL   = 5 * time.Minute
+	passkeyPurposeRegister = "register"
+	passkeyPurposeLogin    = "login"
+	passkeyPurposeStepUp   = "step_up"
+)
 
 // PasskeySummary is the public representation of a registered admin Passkey device.
 type PasskeySummary struct {
@@ -30,7 +35,9 @@ type PasskeySummary struct {
 }
 
 type pendingWebAuthn struct {
+	Purpose   string
 	AdminID   string
+	SessionID string
 	Name      string
 	Session   webauthn.SessionData
 	ExpiresAt time.Time
@@ -119,6 +126,7 @@ func (s *Service) BeginPasskeyRegistration(ctx context.Context, adminID, deviceN
 		return "", nil, err
 	}
 	s.storeWebAuthnChallenge(challengeID, pendingWebAuthn{
+		Purpose:   passkeyPurposeRegister,
 		AdminID:   adminID,
 		Name:      name,
 		Session:   *session,
@@ -130,7 +138,7 @@ func (s *Service) BeginPasskeyRegistration(ctx context.Context, adminID, deviceN
 // FinishPasskeyRegistration verifies the client attestation response and persists the Passkey.
 func (s *Service) FinishPasskeyRegistration(ctx context.Context, adminID, challengeID string, r *http.Request) (*PasskeySummary, error) {
 	pending, ok := s.consumeWebAuthnChallenge(challengeID)
-	if !ok || pending.AdminID != adminID {
+	if !ok || pending.Purpose != passkeyPurposeRegister || pending.AdminID != adminID {
 		return nil, apierr.BadRequest(apierr.CodeAuthPasskeyFailed, "passkey registration challenge expired or invalid")
 	}
 
@@ -193,6 +201,7 @@ func (s *Service) BeginDiscoverablePasskeyLogin(ctx context.Context, ip string) 
 		return "", nil, err
 	}
 	s.storeWebAuthnChallenge(challengeID, pendingWebAuthn{
+		Purpose:   passkeyPurposeLogin,
 		Session:   *session,
 		ExpiresAt: s.now().Add(webauthnChallengeTTL),
 	})
@@ -206,7 +215,7 @@ func (s *Service) FinishDiscoverablePasskeyLogin(ctx context.Context, ip, challe
 			fmt.Sprintf("too many passkey verification attempts, retry in %ds", int(retryAfter.Seconds())))
 	}
 	pending, ok := s.consumeWebAuthnChallenge(challengeID)
-	if !ok {
+	if !ok || pending.Purpose != passkeyPurposeLogin {
 		return nil, apierr.Unauthorized(apierr.CodeAuthPasskeyFailed, "passkey login challenge expired or invalid")
 	}
 
@@ -233,7 +242,11 @@ func (s *Service) FinishDiscoverablePasskeyLogin(ctx context.Context, ip, challe
 		return nil, apierr.Unauthorized(apierr.CodeAuthPasskeyFailed, "passkey login verification failed")
 	}
 
-	// Update credential counter & last_used_at.
+	s.updatePasskeyCredential(ctx, cred)
+	return s.GetAdminByID(ctx, matchedAdminID)
+}
+
+func (s *Service) updatePasskeyCredential(ctx context.Context, cred *webauthn.Credential) {
 	credIDB64 := base64.RawURLEncoding.EncodeToString(cred.ID)
 	credJSON, _ := json.Marshal(cred)
 	nowStr := db.FormatUTC(s.now())
@@ -242,8 +255,69 @@ func (s *Service) FinishDiscoverablePasskeyLogin(ctx context.Context, ip, challe
 		SET credential_json = ?, last_used_at = ?
 		WHERE credential_id = ?
 	`, string(credJSON), nowStr, credIDB64)
+}
 
-	return s.GetAdminByID(ctx, matchedAdminID)
+// BeginPasskeyStepUp initiates WebAuthn step-up verification bound to adminID and sessionID.
+func (s *Service) BeginPasskeyStepUp(ctx context.Context, adminID, sessionID, ip string) (string, any, error) {
+	if allowed, retryAfter := s.limiter.AllowPasskeyOptions(ip); !allowed {
+		return "", nil, apierr.TooManyRequests(apierr.CodeAuthRateLimited,
+			fmt.Sprintf("too many passkey step-up requests, retry in %ds", int(retryAfter.Seconds())))
+	}
+	user, err := s.loadWebAuthnUser(ctx, adminID)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(user.Credentials) == 0 {
+		return "", nil, apierr.BadRequest(apierr.CodeAuthPasskeyFailed, "no passkeys registered for this account").
+			WithSuggestion("register a Passkey first or verify with password/TOTP")
+	}
+	wa, err := s.newWebAuthn()
+	if err != nil {
+		return "", nil, fmt.Errorf("init webauthn: %w", err)
+	}
+	assertion, session, err := wa.BeginLogin(user)
+	if err != nil {
+		return "", nil, fmt.Errorf("begin passkey step-up: %w", err)
+	}
+	challengeID, err := crypto.RandomHex(16)
+	if err != nil {
+		return "", nil, err
+	}
+	s.storeWebAuthnChallenge(challengeID, pendingWebAuthn{
+		Purpose:   passkeyPurposeStepUp,
+		AdminID:   adminID,
+		SessionID: sessionID,
+		Session:   *session,
+		ExpiresAt: s.now().Add(webauthnChallengeTTL),
+	})
+	return challengeID, assertion, nil
+}
+
+// FinishPasskeyStepUp verifies a step-up WebAuthn assertion for (adminID, sessionID)
+// and marks the session's step-up verification timestamp.
+func (s *Service) FinishPasskeyStepUp(ctx context.Context, adminID, sessionID, ip, challengeID string, r *http.Request) error {
+	if allowed, retryAfter := s.limiter.AllowPasskeyFinish(ip); !allowed {
+		return apierr.TooManyRequests(apierr.CodeAuthRateLimited,
+			fmt.Sprintf("too many passkey verification attempts, retry in %ds", int(retryAfter.Seconds())))
+	}
+	pending, ok := s.consumeWebAuthnChallenge(challengeID)
+	if !ok || pending.Purpose != passkeyPurposeStepUp || pending.AdminID != adminID || pending.SessionID != sessionID {
+		return apierr.Unauthorized(apierr.CodeAuthPasskeyFailed, "passkey step-up challenge expired or invalid")
+	}
+	user, err := s.loadWebAuthnUser(ctx, adminID)
+	if err != nil {
+		return err
+	}
+	wa, err := s.newWebAuthn()
+	if err != nil {
+		return fmt.Errorf("init webauthn: %w", err)
+	}
+	cred, err := wa.FinishLogin(user, pending.Session, r)
+	if err != nil {
+		return apierr.Unauthorized(apierr.CodeAuthPasskeyFailed, "passkey step-up verification failed")
+	}
+	s.updatePasskeyCredential(ctx, cred)
+	return s.MarkStepUpVerified(ctx, sessionID)
 }
 
 // ListPasskeys lists all registered passkey devices for adminID.
