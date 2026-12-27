@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,8 +26,24 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/billing"
 	"github.com/lite-plus/lite-plus-next/panel/internal/cf"
 	"github.com/lite-plus/lite-plus-next/panel/internal/config"
+	"github.com/lite-plus/lite-plus-next/panel/internal/notify"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
+
+type integrationFakeResolver struct {
+	records map[string][]net.IPAddr
+}
+
+func (f integrationFakeResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
+	if addrs, ok := f.records[host]; ok {
+		return addrs, nil
+	}
+	return nil, fmt.Errorf("unexpected lookup for %q", host)
+}
+
+type integrationRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f integrationRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // mockCFAPI implements cf.API in memory so both sub KV sync and ops probe/SSH KV can be verified hermetically.
 type mockCFAPI struct {
@@ -908,6 +926,21 @@ func TestCrossModuleHooksIPChangeLoginNotifyAndSSHQueue(t *testing.T) {
 	}))
 	t.Cleanup(tgSrv.Close)
 
+	tgTarget, err := url.Parse(tgSrv.URL)
+	if err != nil {
+		t.Fatalf("parse telegram mock URL: %v", err)
+	}
+	tgBaseTransport := tgSrv.Client().Transport
+	tgMockClient := &http.Client{Transport: integrationRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		u := *req.URL
+		u.Scheme = tgTarget.Scheme
+		u.Host = tgTarget.Host
+		clone.URL = &u
+		clone.Host = tgTarget.Host
+		return tgBaseTransport.RoundTrip(clone)
+	})}
+
 	inst, err := app.BuildServer(ctx, app.Options{
 		Config: config.Config{
 			DBPath:        filepath.Join(tmp, "panel.db"),
@@ -916,6 +949,12 @@ func TestCrossModuleHooksIPChangeLoginNotifyAndSSHQueue(t *testing.T) {
 			RPDisplayName: "Lite-Plus Hooks E2E",
 		},
 		CFAPI: mockCF,
+		NotifyOptions: []notify.Option{
+			notify.WithHTTPClient(tgMockClient),
+			notify.WithResolver(integrationFakeResolver{records: map[string][]net.IPAddr{
+				"api.telegram.org": {{IP: net.ParseIP("149.154.167.220")}},
+			}}),
+		},
 	})
 	if err != nil {
 		t.Fatalf("app.BuildServer: %v", err)
@@ -942,7 +981,7 @@ func TestCrossModuleHooksIPChangeLoginNotifyAndSSHQueue(t *testing.T) {
 		"enabled":                   true,
 		"bot_token":                 "123456:mock-tg-token",
 		"chat_id":                   "-100123456",
-		"api_base_url":              tgSrv.URL,
+		"api_base_url":              "https://api.telegram.org",
 		"event_login":               true,
 		"event_node_online_offline": true,
 		"event_renewal_expiry":      true,

@@ -18,6 +18,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 )
 
 const (
@@ -95,6 +96,8 @@ type Service struct {
 	db                *sql.DB
 	keys              *crypto.KeyRing
 	httpClient        *http.Client
+	resolver          netguard.Resolver
+	customHTTPClient  bool
 	now               func() time.Time
 	sleep             func(time.Duration)
 	botActions        BotActionHandler
@@ -113,6 +116,16 @@ func WithHTTPClient(c *http.Client) Option {
 	return func(s *Service) {
 		if c != nil {
 			s.httpClient = c
+			s.customHTTPClient = true
+		}
+	}
+}
+
+// WithResolver injects a DNS resolver used for outbound URL validation.
+func WithResolver(r netguard.Resolver) Option {
+	return func(s *Service) {
+		if r != nil {
+			s.resolver = r
 		}
 	}
 }
@@ -138,13 +151,11 @@ func WithSleep(sleep func(time.Duration)) Option {
 // NewService constructs a Telegram notification Service.
 func NewService(sqlDB *sql.DB, keys *crypto.KeyRing, opts ...Option) *Service {
 	s := &Service{
-		db:   sqlDB,
-		keys: keys,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-		now:   db.NowUTC,
-		sleep: time.Sleep,
+		db:         sqlDB,
+		keys:       keys,
+		httpClient: netguard.NewSafeHTTPSClient(10*time.Second, nil),
+		now:        db.NowUTC,
+		sleep:      time.Sleep,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -184,7 +195,7 @@ func (s *Service) UpdateConfig(ctx context.Context, req UpdateTelegramConfigRequ
 		apiBase = DefaultTelegramAPIBase
 	}
 	apiBase = strings.TrimRight(apiBase, "/")
-	if err := validateAPIBaseURL(apiBase); err != nil {
+	if err := s.validateAPIBaseURL(ctx, apiBase); err != nil {
 		return nil, err
 	}
 
@@ -410,7 +421,7 @@ func (s *Service) SendTest(ctx context.Context, req TestMessageRequest) error {
 		apiBase = DefaultTelegramAPIBase
 	}
 	apiBase = strings.TrimRight(apiBase, "/")
-	if err := validateAPIBaseURL(apiBase); err != nil {
+	if err := s.validateAPIBaseURL(ctx, apiBase); err != nil {
 		return err
 	}
 
@@ -678,6 +689,24 @@ func computeSilenceUntil(mode string, now time.Time) *time.Time {
 	default:
 		return nil
 	}
+}
+
+func (s *Service) validateAPIBaseURL(ctx context.Context, raw string) error {
+	if s.customHTTPClient {
+		if s.resolver == nil {
+			return validateAPIBaseURL(raw)
+		}
+		if _, err := netguard.ValidateHTTPSURL(ctx, raw, s.resolver); err != nil {
+			return apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("api_base_url rejected: %v", err)).
+				WithField("api_base_url")
+		}
+		return nil
+	}
+	if _, err := netguard.ValidateHTTPSURL(ctx, raw, s.resolver); err != nil {
+		return apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("api_base_url rejected: %v", err)).
+			WithField("api_base_url")
+	}
+	return nil
 }
 
 func validateAPIBaseURL(raw string) error {

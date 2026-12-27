@@ -76,3 +76,64 @@ func TestSanitizeGeoSetIdent(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestExtractSRSIPSetRejectsMalformedPreallocAndHugeSlice(t *testing.T) {
+	// 9-byte ipset v1 header claiming 2,000,000 ranges with 0 bytes remaining.
+	var body bytes.Buffer
+	var varBuf [binary.MaxVarintLen64]byte
+	body.Write(varBuf[:binary.PutUvarint(varBuf[:], 1)])
+	body.WriteByte(srsRuleTypeDefault)
+	body.WriteByte(srsItemIPCIDR)
+	body.WriteByte(1) // ipset v1
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], 2_000_000)
+	body.Write(lenBuf[:])
+	var srsBuf bytes.Buffer
+	srsBuf.WriteString("SRS")
+	srsBuf.WriteByte(1)
+	zw := zlib.NewWriter(&srsBuf)
+	_, _ = zw.Write(body.Bytes())
+	_ = zw.Close()
+
+	if _, _, err := ExtractSRSIPSet(srsBuf.Bytes()); err == nil {
+		t.Fatal("expected error for malformed ipset range count exceeding remaining payload")
+	}
+
+	// Huge network_interface_addrs count.
+	var body2 bytes.Buffer
+	body2.Write(varBuf[:binary.PutUvarint(varBuf[:], 1)])
+	body2.WriteByte(srsRuleTypeDefault)
+	body2.WriteByte(srsItemNetworkInterfaceAddrs)
+	body2.Write(varBuf[:binary.PutUvarint(varBuf[:], 5000)])
+	var srsBuf2 bytes.Buffer
+	srsBuf2.WriteString("SRS")
+	srsBuf2.WriteByte(1)
+	zw2 := zlib.NewWriter(&srsBuf2)
+	_, _ = zw2.Write(body2.Bytes())
+	_ = zw2.Close()
+
+	if _, _, err := ExtractSRSIPSet(srsBuf2.Bytes()); err == nil {
+		t.Fatal("expected error for oversized network_interface_addrs count")
+	}
+}
+
+func TestValidatePortExprAndGeoIPCode(t *testing.T) {
+	for _, ok := range []string{"*", "80", "443", "1000-2000", "65535"} {
+		if err := ValidatePortExpr(ok); err != nil {
+			t.Fatalf("expected valid port %q, got %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "0", "65536", "2000-1000", "+80", "80\naccept", "80 accept", "1-2-3"} {
+		if err := ValidatePortExpr(bad); err == nil {
+			t.Fatalf("expected invalid port %q to fail", bad)
+		}
+	}
+	if err := ValidateGeoIPCode("cn"); err != nil {
+		t.Fatalf("expected valid geoip code: %v", err)
+	}
+	for _, bad := range []string{"", "../cn", "cn\\foo", "cn;drop"} {
+		if err := ValidateGeoIPCode(bad); err == nil {
+			t.Fatalf("expected invalid geoip code %q to fail", bad)
+		}
+	}
+}
