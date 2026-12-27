@@ -167,14 +167,11 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 	}
 	switch target {
 	case TargetSurge, TargetSurgeMac:
-		if n.Protocol == "vless" {
-			return "Surge does not support VLESS"
-		}
 		if n.Protocol == "anytls" && n.Security == "reality" {
 			return "Surge does not support AnyTLS+REALITY"
 		}
-		if n.Security == "reality" {
-			return "Surge does not support REALITY"
+		if n.Security == "reality" && n.Protocol != "vless" {
+			return "Surge does not support REALITY for " + n.Protocol
 		}
 		if isXHTTPTransport(n.Transport) || n.Transport == "grpc" {
 			return "Surge does not support " + n.Transport + " transport"
@@ -524,6 +521,48 @@ func compileSurgeConf(target string, nodes []SubNode, profileName string) string
 
 func formatSurgeProxy(n SubNode) string {
 	switch n.Protocol {
+	case "vless":
+		parts := []string{
+			fmt.Sprintf("%s = vless, %s, %d", n.Name, n.Server, n.Port),
+			"username=" + n.UUID,
+		}
+		if n.Flow != "" && (n.Transport == "" || n.Transport == "tcp" || n.Transport == "raw") {
+			parts = append(parts, "flow="+n.Flow)
+		}
+		switch n.Security {
+		case "reality":
+			if n.SNI != "" {
+				parts = append(parts, "sni="+n.SNI)
+			}
+			if n.RealityPublicKey != "" {
+				parts = append(parts, "reality-public-key="+n.RealityPublicKey)
+			}
+			if n.RealityShortID != "" {
+				parts = append(parts, "reality-short-id="+n.RealityShortID)
+			}
+			if n.Fingerprint != "" {
+				parts = append(parts, "client-fingerprint="+n.Fingerprint)
+			}
+		case "tls":
+			parts = append(parts, "tls=true")
+			if n.SNI != "" {
+				parts = append(parts, "sni="+n.SNI)
+			}
+			if n.Insecure {
+				parts = append(parts, "skip-cert-verify=true")
+			}
+			if n.Fingerprint != "" {
+				parts = append(parts, "client-fingerprint="+n.Fingerprint)
+			}
+		}
+		if n.Transport == "ws" {
+			parts = append(parts, "ws=true", "ws-path="+defaultStr(n.WSPath, "/"))
+			if n.WSHost != "" {
+				parts = append(parts, "ws-headers=Host:"+n.WSHost)
+			}
+		}
+		parts = append(parts, "udp-relay=true")
+		return strings.Join(parts, ", ")
 	case "vmess":
 		parts := []string{
 			fmt.Sprintf("%s = vmess, %s, %d", n.Name, n.Server, n.Port),

@@ -547,9 +547,9 @@ func TestRenderLandingHTMLRichMultiProtocolNodesAndNoLeak(t *testing.T) {
 	if preview[4].Protocol != "mtproto" || !strings.HasPrefix(preview[4].URI, "tg://proxy?") {
 		t.Fatalf("expected mtproto preview with tg://proxy URI, got %+v", preview[4])
 	}
-	// Verify Surge compatibility: VLESS+REALITY & MTProto excluded, AnyTLS+TLS / Hysteria2 / Trojan+WS+TLS included.
-	if strings.Contains(strings.Join(preview[0].Targets, ","), sub.TargetSurge) {
-		t.Fatalf("expected VLESS+REALITY NOT to list surge target, got %+v", preview[0].Targets)
+	// Verify Surge compatibility: MTProto excluded, VLESS+REALITY / AnyTLS+TLS / Hysteria2 / Trojan+WS+TLS included.
+	if !strings.Contains(strings.Join(preview[0].Targets, ","), sub.TargetSurge) {
+		t.Fatalf("expected VLESS+REALITY to list surge target, got %+v", preview[0].Targets)
 	}
 	if !strings.Contains(strings.Join(preview[3].Targets, ","), sub.TargetSurge) {
 		t.Fatalf("expected Trojan+WS+TLS to list surge target, got %+v", preview[3].Targets)
@@ -678,8 +678,11 @@ func TestMTProtoGrantVisibleInLandingAndExcludedFromProxyTargets(t *testing.T) {
 
 	// Proxy clients must only receive supported nodes and never receive MTProto.
 	surgeOut := sub.CompileTarget(sub.TargetSurge, uCtx.Nodes, uCtx.Username)
-	if surgeOut.NodeCount != 1 || !strings.Contains(surgeOut.Body, "ss-surge-ok") || strings.Contains(surgeOut.Body, "vless-reality") || strings.Contains(surgeOut.Body, "tg =") {
+	if surgeOut.NodeCount != 2 || !strings.Contains(surgeOut.Body, "ss-surge-ok") || !strings.Contains(surgeOut.Body, "vless-reality = vless,") || !strings.Contains(surgeOut.Body, "reality-public-key=") || strings.Contains(surgeOut.Body, "tg =") {
 		t.Fatalf("unexpected Surge compiled output (count=%d):\n%s", surgeOut.NodeCount, surgeOut.Body)
+	}
+	if strings.Contains(surgeOut.Body, "vless-reality = vless,") && strings.Contains(strings.Split(surgeOut.Body, "ss-surge-ok")[0], "tls=true") {
+		t.Fatalf("Surge VLESS+REALITY line must not include tls=true:\n%s", surgeOut.Body)
 	}
 	mihomoOut := sub.CompileTarget(sub.TargetMihomo, uCtx.Nodes, uCtx.Username)
 	if mihomoOut.NodeCount != 2 || strings.Contains(mihomoOut.Body, "mtproto") {
@@ -695,8 +698,8 @@ func TestMTProtoGrantVisibleInLandingAndExcludedFromProxyTargets(t *testing.T) {
 	if !strings.Contains(kvPayload.LandingHTML, "tg://proxy?") || !strings.Contains(kvPayload.LandingHTML, "打开 Telegram") {
 		t.Fatalf("expected landing HTML to show tg://proxy? and 打开 Telegram")
 	}
-	if !strings.Contains(kvPayload.LandingHTML, `data-client-filter="surge"`) || !strings.Contains(kvPayload.LandingHTML, "支持 1 节点") {
-		t.Fatalf("expected landing HTML to show Surge supporting 1 node")
+	if !strings.Contains(kvPayload.LandingHTML, `data-client-filter="surge"`) || !strings.Contains(kvPayload.LandingHTML, "支持 2 节点") {
+		t.Fatalf("expected landing HTML to show Surge supporting 2 nodes")
 	}
 }
 
