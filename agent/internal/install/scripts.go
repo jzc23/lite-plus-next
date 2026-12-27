@@ -110,6 +110,7 @@ func RenderSystemdUnit(raw Params) string {
 	b.WriteString("Environment=GODEBUG=disablethp=1\n")
 	b.WriteString("Environment=GOGC=50\n")
 	b.WriteString("Environment=AGENT_DATA_DIR=" + p.DataDir + "\n")
+	b.WriteString("Environment=XRAY_LOCATION_ASSET=" + strings.TrimRight(p.DataDir, "/") + "/geodata\n")
 	if p.Endpoint != "" {
 		b.WriteString("Environment=LITE_AGENT_ENDPOINT=" + p.Endpoint + "\n")
 	}
@@ -336,9 +337,10 @@ func RenderDockerCompose(raw Params) string {
       - GODEBUG=disablethp=1
       - GOGC=50
       - AGENT_DATA_DIR=%s
+      - XRAY_LOCATION_ASSET=%s
       - LITE_AGENT_ENDPOINT=%s
       - LITE_AGENT_TOKEN=%s
     volumes:
       - %s:%s
-`, p.ServiceName, p.DataDir, p.Endpoint, p.Token, p.DataDir, p.DataDir)
+`, p.ServiceName, p.DataDir, strings.TrimRight(p.DataDir, "/")+"/geodata", p.Endpoint, p.Token, p.DataDir, p.DataDir)
 }

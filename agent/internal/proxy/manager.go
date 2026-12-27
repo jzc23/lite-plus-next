@@ -70,7 +70,11 @@ func NewManager(cfg ManagerConfig) *Manager {
 		cfg.SingRunner = NewSingBoxRunner(interceptor)
 	}
 	if cfg.XrayRunner == nil {
-		cfg.XrayRunner = NewXrayRunner(interceptor)
+		xr := NewXrayRunner(interceptor)
+		xr.SetGeodataDir(layout.GeodataDir())
+		cfg.XrayRunner = xr
+	} else if xr, ok := cfg.XrayRunner.(*XrayRunner); ok && xr.getGeodataDir() == "" {
+		xr.SetGeodataDir(layout.GeodataDir())
 	}
 	m := &Manager{
 		layout:        layout,

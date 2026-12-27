@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -13,15 +15,18 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
+var assetEnvMu sync.Mutex
+
 // XrayRunner embeds a real in-process xray-core instance parsed via
 // serial.LoadJSONConfig / core.NewWithContext, with reflection-free
 // Interceptor dispatcher hooking and automatic rollback on reload failure.
 type XrayRunner struct {
 	interceptor *Interceptor
 
-	mu        sync.Mutex
-	inst      *xraycore.Instance
-	activeCfg []byte
+	mu         sync.Mutex
+	geodataDir string
+	inst       *xraycore.Instance
+	activeCfg  []byte
 }
 
 // NewXrayRunner constructs a real in-process xray-core CoreRunner.
@@ -29,6 +34,33 @@ func NewXrayRunner(interceptor *Interceptor) *XrayRunner {
 	return &XrayRunner{
 		interceptor: interceptor,
 	}
+}
+
+// SetGeodataDir configures the directory containing geosite.dat and geoip.dat
+// used to populate XRAY_LOCATION_ASSET when no explicit asset env var is set.
+func (r *XrayRunner) SetGeodataDir(dir string) {
+	r.mu.Lock()
+	r.geodataDir = strings.TrimSpace(dir)
+	r.mu.Unlock()
+}
+
+func (r *XrayRunner) getGeodataDir() string {
+	r.mu.Lock()
+	dir := r.geodataDir
+	r.mu.Unlock()
+	return dir
+}
+
+func ensureAssetEnv(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	assetEnvMu.Lock()
+	defer assetEnvMu.Unlock()
+	if os.Getenv("xray.location.asset") != "" || os.Getenv("XRAY_LOCATION_ASSET") != "" {
+		return nil
+	}
+	return os.Setenv("XRAY_LOCATION_ASSET", dir)
 }
 
 func (r *XrayRunner) Name() string    { return CoreXray }
@@ -44,6 +76,13 @@ func (r *XrayRunner) Start(ctx context.Context, configJSON []byte) error {
 func (r *XrayRunner) Reload(_ context.Context, configJSON []byte) error {
 	if len(configJSON) == 0 {
 		return fmt.Errorf("xray config is empty")
+	}
+
+	r.mu.Lock()
+	geoDir := r.geodataDir
+	r.mu.Unlock()
+	if err := ensureAssetEnv(geoDir); err != nil {
+		return fmt.Errorf("set XRAY_LOCATION_ASSET: %w", err)
 	}
 
 	// Parse & validate JSON config before touching the running instance.
@@ -101,6 +140,9 @@ func (r *XrayRunner) Running() bool {
 }
 
 func (r *XrayRunner) startLocked(configJSON []byte) (*xraycore.Instance, error) {
+	if err := ensureAssetEnv(r.geodataDir); err != nil {
+		return nil, fmt.Errorf("set XRAY_LOCATION_ASSET: %w", err)
+	}
 	pbConfig, err := confserial.LoadJSONConfig(bytes.NewReader(configJSON))
 	if err != nil {
 		return nil, fmt.Errorf("xray load json config: %w", err)
