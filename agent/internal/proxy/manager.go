@@ -72,6 +72,9 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.XrayRunner == nil {
 		cfg.XrayRunner = NewXrayRunner(interceptor)
 	}
+	if geodataDir := layout.GeodataDir(); geodataDir != "" && strings.TrimSpace(os.Getenv("XRAY_LOCATION_ASSET")) == "" {
+		_ = os.Setenv("XRAY_LOCATION_ASSET", geodataDir)
+	}
 	m := &Manager{
 		layout:        layout,
 		logger:        cfg.Logger,
@@ -152,6 +155,12 @@ func (m *Manager) ApplyConfig(ctx context.Context, payload wsproto.ProxyConfigAp
 		if effectiveCore(inb) == CoreMTProto {
 			hasMTProto = true
 			break
+		}
+	}
+
+	if hasXray {
+		if geodataDir := m.layout.GeodataDir(); geodataDir != "" && strings.TrimSpace(os.Getenv("XRAY_LOCATION_ASSET")) == "" {
+			_ = os.Setenv("XRAY_LOCATION_ASSET", geodataDir)
 		}
 	}
 

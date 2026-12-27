@@ -30,6 +30,15 @@ func renderIPTablesFamily(p wsproto.FirewallApplyPayload, isV6 bool) string {
 	b.WriteString(fmt.Sprintf("-F %s\n", IPTablesChainName))
 	b.WriteString(fmt.Sprintf("-A %s -i lo -j ACCEPT\n", IPTablesChainName))
 	b.WriteString(fmt.Sprintf("-A %s -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n", IPTablesChainName))
+	if isV6 {
+		// Essential ICMPv6 for IPv6 Neighbor Discovery (RFC 4861, hl-eq 255) and PMTUD/errors (RFC 4890).
+		for _, ndType := range []string{"neighbor-solicitation", "neighbor-advertisement", "router-solicitation", "router-advertisement", "redirect"} {
+			b.WriteString(fmt.Sprintf("-A %s -p ipv6-icmp --icmpv6-type %s -m hl --hl-eq 255 -j ACCEPT\n", IPTablesChainName, ndType))
+		}
+		for _, errType := range []string{"destination-unreachable", "packet-too-big", "time-exceeded", "parameter-problem"} {
+			b.WriteString(fmt.Sprintf("-A %s -p ipv6-icmp --icmpv6-type %s -j ACCEPT\n", IPTablesChainName, errType))
+		}
+	}
 
 	sshPort := p.SSHPort
 	if sshPort <= 0 {

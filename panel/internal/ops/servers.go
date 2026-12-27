@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -1131,14 +1133,15 @@ func (s *Service) ApplyDeploymentProfile(ctx context.Context, uuid string) (*Dep
 // GenerateInstallCommands produces 4-platform non-root install commands (linux/windows/macos/docker).
 // All generated URLs strictly enforce https:// for script fetching and wss:// for agent WebSocket transport.
 func (s *Service) GenerateInstallCommands(ctx context.Context, uuid string, rawTokenPlaceholder string) (*InstallCommandsResult, error) {
+	return s.generateInstallCommandsWithHost(ctx, uuid, rawTokenPlaceholder, "")
+}
+
+func (s *Service) generateInstallCommandsWithHost(ctx context.Context, uuid string, rawTokenPlaceholder string, reqHost string) (*InstallCommandsResult, error) {
 	prof, err := s.GetDeploymentProfile(ctx, uuid)
 	if err != nil {
 		return nil, err
 	}
-	rawPanelURL := prof.Config.CustomPanelURL
-	if strings.TrimSpace(rawPanelURL) == "" {
-		rawPanelURL = s.panelURL
-	}
+	rawPanelURL := s.resolveInstallPanelURL(ctx, prof.Config.CustomPanelURL, reqHost)
 	httpsBase := enforceHTTPSPanelBase(rawPanelURL)
 	wssEndpoint := enforceWSSAgentEndpoint(rawPanelURL)
 
@@ -1205,6 +1208,109 @@ func (s *Service) GenerateInstallCommands(ctx context.Context, uuid string, rawT
 			"docker":  dockerCmd,
 		},
 	}, nil
+}
+
+// resolveInstallPanelURL selects the public panel URL for agent install commands in priority order:
+//  1. Per-node deployment profile custom_panel_url
+//  2. Global custom panel domain from panel_access_config.panel_host_override (preferring domain over IP)
+//  3. Reverse-proxy / incoming request Host (X-Forwarded-Host / r.Host) when LITE_PANEL_URL is not explicitly set
+//  4. Service fallback panelURL (LITE_PANEL_URL or auto-detected TLS endpoint)
+func (s *Service) resolveInstallPanelURL(ctx context.Context, customNodeURL string, reqHost string) string {
+	if v := strings.TrimSpace(customNodeURL); v != "" {
+		return v
+	}
+	if override := s.loadPanelHostOverride(ctx); override != "" {
+		if preferred := pickPreferredPanelHost(override); preferred != "" {
+			return preferred
+		}
+	}
+	if !s.panelURLExplicit {
+		if host := sanitizeRequestPanelHost(reqHost); host != "" {
+			return host
+		}
+	}
+	return s.panelURL
+}
+
+func (s *Service) loadPanelHostOverride(ctx context.Context) string {
+	if s.db == nil {
+		return ""
+	}
+	var override string
+	err := s.db.QueryRowContext(ctx, `SELECT panel_host_override FROM panel_access_config WHERE id = 1`).Scan(&override)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(override)
+}
+
+func pickPreferredPanelHost(override string) string {
+	var firstIP string
+	for _, piece := range strings.Split(override, ",") {
+		entry := strings.TrimSpace(piece)
+		if entry == "" {
+			continue
+		}
+		hostOnly := extractHostOnly(entry)
+		if hostOnly == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(hostOnly); err == nil {
+			if firstIP == "" {
+				firstIP = entry
+			}
+			continue
+		}
+		return entry
+	}
+	return firstIP
+}
+
+func extractHostOnly(raw string) string {
+	h := strings.TrimSpace(raw)
+	if idx := strings.Index(h, "://"); idx >= 0 {
+		h = h[idx+3:]
+	}
+	if slash := strings.Index(h, "/"); slash >= 0 {
+		h = h[:slash]
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil && host != "" {
+		h = host
+	}
+	return strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
+}
+
+func extractRequestPanelHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+		if sanitized := sanitizeRequestPanelHost(first); sanitized != "" {
+			return sanitized
+		}
+	}
+	return sanitizeRequestPanelHost(r.Host)
+}
+
+func sanitizeRequestPanelHost(raw string) string {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return ""
+	}
+	if strings.ContainsAny(h, " \t\r\n/\\") {
+		return ""
+	}
+	hostOnly := strings.ToLower(extractHostOnly(h))
+	if hostOnly == "" || hostOnly == "localhost" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(hostOnly); err == nil {
+		if addr.IsLoopback() || addr.IsUnspecified() {
+			return ""
+		}
+	}
+	return h
 }
 
 // enforceHTTPSPanelBase converts any panel URL (http://, https://, ws://, wss://, or schemeless)
@@ -1383,7 +1489,7 @@ func (s *Service) handleApplyDeployment(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Service) handleGetInstallCommands(w http.ResponseWriter, r *http.Request) {
-	res, err := s.GenerateInstallCommands(r.Context(), r.PathValue("uuid"), r.URL.Query().Get("token"))
+	res, err := s.generateInstallCommandsWithHost(r.Context(), r.PathValue("uuid"), r.URL.Query().Get("token"), extractRequestPanelHost(r))
 	if err != nil {
 		apierr.WriteError(w, err)
 		return

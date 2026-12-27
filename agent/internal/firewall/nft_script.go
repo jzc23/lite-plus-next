@@ -49,6 +49,10 @@ func RenderNFTablesScriptWithGeoSets(p wsproto.FirewallApplyPayload, geoSets map
 	b.WriteString(fmt.Sprintf("        type filter hook input priority %d; policy accept;\n", ChainPriority))
 	b.WriteString("        iif lo accept\n")
 	b.WriteString("        ct state established,related accept\n")
+	// Essential ICMPv6 for IPv6 Neighbor Discovery (RFC 4861, hoplimit=255) and PMTUD/errors (RFC 4890).
+	// Must precede default-deny-v6 so IPv6 gateway NDP and path MTU discovery never break.
+	b.WriteString("        meta nfproto ipv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect } ip6 hoplimit 255 accept comment \"icmpv6-ndp\"\n")
+	b.WriteString("        meta nfproto ipv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept comment \"icmpv6-pmtud\"\n")
 
 	// Priority-1 manual SSH port protection (Spec Section 3.1 & 7.4).
 	sshPort := p.SSHPort

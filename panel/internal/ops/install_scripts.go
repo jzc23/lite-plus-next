@@ -200,6 +200,7 @@ PrivateTmp=true
 Environment=GODEBUG=disablethp=1
 Environment=GOGC=50
 Environment=AGENT_DATA_DIR=${INSTALL_DIR}
+Environment=XRAY_LOCATION_ASSET=${INSTALL_DIR}/geodata
 Environment=LITE_AGENT_ENDPOINT=${WS_ENDPOINT}
 Environment=LITE_AGENT_TOKEN=${AGENT_TOKEN}
 Environment=CF_ACCESS_CLIENT_ID=${CF_ACCESS_ID}
@@ -371,6 +372,9 @@ cat >"$PLIST_PATH" <<EOF
     <string>--token</string><string>${AGENT_TOKEN}</string>
     <string>--data-dir</string><string>${INSTALL_DIR}</string>
   </array>
+  <key>EnvironmentVariables</key><dict>
+    <key>XRAY_LOCATION_ASSET</key><string>${INSTALL_DIR}/geodata</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict></plist>

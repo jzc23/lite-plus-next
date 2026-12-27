@@ -70,8 +70,11 @@ jobs:
           # Package Web SPA
           tar -czf release-dist/lite-web-dist.tar.gz -C web/dist .
 
-          # Generate SHA256 checksums
-          (cd release-dist && sha256sum * > checksums.txt)
+          # Generate deterministic SHA256 checksums covering every built artifact
+          rm -f release-dist/checksums.txt
+          (cd release-dist && LC_ALL=C sha256sum $(find . -maxdepth 1 -type f ! -name 'checksums.txt' -printf '%P\n' | sort) > checksums.txt)
+          (cd release-dist && sha256sum -c checksums.txt)
+          cat release-dist/checksums.txt
           ls -lh release-dist
 
       - name: Publish GitHub Release
@@ -80,4 +83,5 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: Lite-Plus Next ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: release-dist/*

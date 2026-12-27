@@ -43,8 +43,9 @@ type Service struct {
 	onPanelPublicToggle func(ctx context.Context, open bool) error
 	extraFirewallRules func(ctx context.Context, nodeUUID string) []wsproto.FirewallRuleSpec
 	geoIPLookup        func(ctx context.Context, ip string) string
-	panelURL      string
-	dbPath        string
+	panelURL         string
+	panelURLExplicit bool
+	dbPath           string
 	dataDir       string
 	staticWebDir  string
 	now           func() time.Time
@@ -96,10 +97,20 @@ func WithKVClient(kv KVClient) Option {
 	}
 }
 
-// WithPanelURL sets the public panel URL embedded into 4-platform agent install commands.
+// WithPanelURL sets the explicit public panel URL embedded into 4-platform agent install commands.
 func WithPanelURL(u string) Option {
 	return func(s *Service) {
 		s.panelURL = strings.TrimRight(strings.TrimSpace(u), "/")
+		s.panelURLExplicit = s.panelURL != ""
+	}
+}
+
+// WithDetectedPanelURL sets an auto-detected fallback panel URL (e.g. from TLS IP:port)
+// that may be overridden by panel_host_override or incoming reverse-proxy Host headers.
+func WithDetectedPanelURL(u string) Option {
+	return func(s *Service) {
+		s.panelURL = strings.TrimRight(strings.TrimSpace(u), "/")
+		s.panelURLExplicit = false
 	}
 }
 

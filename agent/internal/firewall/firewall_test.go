@@ -213,3 +213,44 @@ func TestWatchdogAutoRollbackBootFileSSHTempAndTamperSelfHeal(t *testing.T) {
 		t.Fatalf("expected 1 tamper event, got %d", tamperEvents)
 	}
 }
+
+func TestICMPv6EssentialRulesPrecedingDefaultDeny(t *testing.T) {
+	p, err := ValidateAndNormalizePayload(wsproto.FirewallApplyPayload{
+		Revision:      1,
+		DefaultDenyV4: true,
+		BlockPingV4:   true,
+		SSHPort:       22,
+	})
+	if err != nil {
+		t.Fatalf("validate failed: %v", err)
+	}
+
+	nftScript := RenderNFTablesScript(p)
+	ndpIdx := strings.Index(nftScript, `comment "icmpv6-ndp"`)
+	pmtudIdx := strings.Index(nftScript, `comment "icmpv6-pmtud"`)
+	denyV6Idx := strings.Index(nftScript, `comment "default-deny-v6"`)
+	if ndpIdx < 0 || pmtudIdx < 0 || denyV6Idx < 0 {
+		t.Fatalf("missing expected ICMPv6 or default-deny-v6 rules:\n%s", nftScript)
+	}
+	if !(ndpIdx < denyV6Idx && pmtudIdx < denyV6Idx) {
+		t.Fatalf("ICMPv6 allow rules must precede default-deny-v6:\n%s", nftScript)
+	}
+	if !strings.Contains(nftScript, "ip6 hoplimit 255 accept") {
+		t.Fatalf("expected NDP rule to enforce ip6 hoplimit 255:\n%s", nftScript)
+	}
+
+	_, v6Script := RenderIPTablesScripts(p)
+	for _, want := range []string{
+		"--icmpv6-type neighbor-solicitation -m hl --hl-eq 255 -j ACCEPT",
+		"--icmpv6-type neighbor-advertisement -m hl --hl-eq 255 -j ACCEPT",
+		"--icmpv6-type router-advertisement -m hl --hl-eq 255 -j ACCEPT",
+		"--icmpv6-type packet-too-big -j ACCEPT",
+		"--icmpv6-type destination-unreachable -j ACCEPT",
+	} {
+		idx := strings.Index(v6Script, want)
+		dropIdx := strings.Index(v6Script, "-A LITEPLUS_INPUT -j DROP")
+		if idx < 0 || dropIdx < 0 || idx > dropIdx {
+			t.Fatalf("expected %q before default DROP in ip6tables script:\n%s", want, v6Script)
+		}
+	}
+}

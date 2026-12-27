@@ -448,4 +448,70 @@ func TestInstallCommandsAndScriptsEnforceWSSOnly(t *testing.T) {
 			t.Fatalf("%s install script must enforce wss://", name)
 		}
 	}
+	if !strings.Contains(renderPublicLinuxInstallScript(), "Environment=XRAY_LOCATION_ASSET=${INSTALL_DIR}/geodata") {
+		t.Fatal("linux install script must configure XRAY_LOCATION_ASSET for Xray geodata")
+	}
+}
+
+func TestInstallCommandsMatchCustomPanelDomainAndReverseProxy(t *testing.T) {
+	env := setupOpsTest(t)
+	ctx := context.Background()
+
+	// Simulate auto-detected IP:port panel URL (as when running behind a reverse proxy without LITE_PANEL_URL).
+	env.svc.panelURL = "https://168.110.220.22:37572"
+	env.svc.panelURLExplicit = false
+
+	srv, err := env.svc.CreateServer(ctx, CreateServerRequest{Name: "ReverseProxy-Node", IPv4: "204.138.145.137"})
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+
+	// 1. Reverse proxy X-Forwarded-Host overrides auto-detected IP:port when panel_host_override is empty.
+	cmdsProxy, err := env.svc.generateInstallCommandsWithHost(ctx, srv.Server.UUID, "tok123", "liteplus.963775.xyz")
+	if err != nil {
+		t.Fatalf("generateInstallCommandsWithHost: %v", err)
+	}
+	if !strings.Contains(cmdsProxy.Commands["linux"], "https://liteplus.963775.xyz/install-agent.sh") ||
+		!strings.Contains(cmdsProxy.Commands["linux"], "--panel wss://liteplus.963775.xyz/api/agent/ws") {
+		t.Fatalf("expected reverse-proxy host in linux command, got: %s", cmdsProxy.Commands["linux"])
+	}
+
+	// 2. Global panel_host_override in panel_access_config prefers domain over bare IP and overrides IP:port.
+	_, err = env.store.DB.ExecContext(ctx, `
+		INSERT INTO panel_access_config(id, block_public_panel, admin_proxy_only, admin_proxy_user_ids_json, panel_host_override, updated_at)
+		VALUES(1, 0, 0, '[]', '168.110.220.22, liteplus.963775.xyz', '2026-12-27T00:00:00Z')
+		ON CONFLICT(id) DO UPDATE SET panel_host_override = excluded.panel_host_override
+	`)
+	if err != nil {
+		t.Fatalf("seed panel_access_config: %v", err)
+	}
+	cmdsOverride, err := env.svc.GenerateInstallCommands(ctx, srv.Server.UUID, "")
+	if err != nil {
+		t.Fatalf("GenerateInstallCommands with panel_host_override: %v", err)
+	}
+	for plat, cmd := range cmdsOverride.Commands {
+		if !strings.Contains(cmd, "wss://liteplus.963775.xyz/api/agent/ws") {
+			t.Fatalf("platform %s did not use panel_host_override domain: %s", plat, cmd)
+		}
+		if strings.Contains(cmd, "168.110.220.22:37572") {
+			t.Fatalf("platform %s leaked raw IP:port despite panel_host_override: %s", plat, cmd)
+		}
+	}
+
+	// 3. Per-node CustomPanelURL still takes highest priority.
+	prof, err := env.svc.GetDeploymentProfile(ctx, srv.Server.UUID)
+	if err != nil {
+		t.Fatalf("get deployment profile: %v", err)
+	}
+	prof.Config.CustomPanelURL = "https://custom-node.example.com"
+	if _, err := env.svc.UpdateDeploymentProfile(ctx, srv.Server.UUID, prof.Config); err != nil {
+		t.Fatalf("update deployment profile: %v", err)
+	}
+	cmdsNode, err := env.svc.GenerateInstallCommands(ctx, srv.Server.UUID, "")
+	if err != nil {
+		t.Fatalf("GenerateInstallCommands with node CustomPanelURL: %v", err)
+	}
+	if !strings.Contains(cmdsNode.Commands["linux"], "wss://custom-node.example.com/api/agent/ws") {
+		t.Fatalf("per-node CustomPanelURL should take highest priority, got: %s", cmdsNode.Commands["linux"])
+	}
 }

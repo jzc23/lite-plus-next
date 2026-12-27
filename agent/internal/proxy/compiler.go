@@ -1980,15 +1980,18 @@ func compileXrayRoute(rt wsproto.ProxyRouteSpec, validInbounds map[string][]stri
 	} else {
 		rule["outboundTag"] = rt.OutboundTag
 	}
+	hasMatcher := false
 	if len(rt.InboundTags) > 0 {
 		matched := expandCompiledTags(rt.InboundTags, validInbounds)
 		if len(matched) == 0 {
 			return nil, nil
 		}
 		rule["inboundTag"] = matched
+		hasMatcher = true
 	}
 	if len(rt.AuthUsers) > 0 {
 		rule["user"] = rt.AuthUsers
+		hasMatcher = true
 	}
 	if len(rt.Domains) > 0 {
 		domains := make([]string, 0, len(rt.Domains))
@@ -2000,6 +2003,7 @@ func compileXrayRoute(rt wsproto.ProxyRouteSpec, validInbounds map[string][]stri
 			domains = append(domains, dr.Raw)
 		}
 		rule["domain"] = domains
+		hasMatcher = true
 	}
 	if len(rt.IPs) > 0 {
 		ips := make([]string, 0, len(rt.IPs))
@@ -2011,12 +2015,14 @@ func compileXrayRoute(rt wsproto.ProxyRouteSpec, validInbounds map[string][]stri
 			ips = append(ips, ir.Raw)
 		}
 		rule["ip"] = ips
+		hasMatcher = true
 	}
 	if rt.Ports != "" {
 		if _, err := georule.ParsePorts(rt.Ports); err != nil {
 			return nil, err
 		}
 		rule["port"] = rt.Ports
+		hasMatcher = true
 	}
 	if rt.Network != "" {
 		netw, err := georule.ParseNetwork(rt.Network)
@@ -2024,12 +2030,20 @@ func compileXrayRoute(rt wsproto.ProxyRouteSpec, validInbounds map[string][]stri
 			return nil, err
 		}
 		rule["network"] = netw
+		hasMatcher = true
 	}
 	if len(rt.Protocols) > 0 {
 		rule["protocol"] = rt.Protocols
+		hasMatcher = true
 	}
 	if len(rt.Sources) > 0 {
 		rule["source"] = rt.Sources
+		hasMatcher = true
+	}
+	// Xray rejects field rules with zero effective matchers ("this rule has no effective fields").
+	// A condition-less route acts as a catch-all rule, so match all TCP/UDP traffic explicitly.
+	if !hasMatcher {
+		rule["network"] = "tcp,udp"
 	}
 	return rule, nil
 }
