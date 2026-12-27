@@ -2,7 +2,13 @@ import { QueryClient } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { authKeys, clearAuthenticatedQueryCache } from '../api/auth';
 import { apiRequest, setUnauthorizedHandler } from '../api/client';
-import { LOGIN_PASSWORD_DEFAULT_VALUES, LoginPasswordSchema } from '../api/schemas';
+import {
+  generateInitialAdminUsername,
+  InstallSetupSchema,
+  LOGIN_PASSWORD_DEFAULT_VALUES,
+  LoginPasswordSchema,
+} from '../api/schemas';
+import installPageSource from '../pages/InstallPage.tsx?raw';
 import loginPageSource from '../pages/LoginPage.tsx?raw';
 import { billingCycleDaysToMonths, convertMicros, mergeFxRatesWithFallback, MICROS_PER_UNIT } from './billing';
 
@@ -102,5 +108,61 @@ describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cyc
     expect(loginPageSource).toContain('placeholder="请输入管理员账号"');
     expect(loginPageSource).not.toContain('localStorage');
     expect(loginPageSource).not.toContain('sessionStorage');
+  });
+
+  it('generates random initial admin usernames matching schema rules and clamping bounds', () => {
+    const samples = Array.from({ length: 10 }, () => generateInitialAdminUsername());
+    for (const sample of samples) {
+      expect(sample).toMatch(/^admin-[a-z2-7]{6}$/);
+      const parsed = InstallSetupSchema.safeParse({
+        username: sample,
+        password: 'Password1',
+        confirmPassword: 'Password1',
+      });
+      expect(parsed.success).toBe(true);
+    }
+    expect(new Set(samples).size).toBeGreaterThanOrEqual(8);
+
+    const minSample = generateInitialAdminUsername(2);
+    expect(minSample).toMatch(/^admin-[a-z2-7]{4}$/);
+    expect(
+      InstallSetupSchema.safeParse({
+        username: minSample,
+        password: 'Password1',
+        confirmPassword: 'Password1',
+      }).success,
+    ).toBe(true);
+
+    const maxSample = generateInitialAdminUsername(99);
+    expect(maxSample).toMatch(/^admin-[a-z2-7]{24}$/);
+    expect(
+      InstallSetupSchema.safeParse({
+        username: maxSample,
+        password: 'Password1',
+        confirmPassword: 'Password1',
+      }).success,
+    ).toBe(true);
+  });
+
+  it('returns empty string without calling Math.random when Web Crypto is unavailable', () => {
+    const mathRandomSpy = vi.spyOn(Math, 'random');
+    vi.stubGlobal('crypto', undefined);
+    try {
+      expect(generateInitialAdminUsername()).toBe('');
+      expect(mathRandomSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ensures InstallPage uses randomized initial username without hardcoded admin or storage', () => {
+    expect(installPageSource).toContain('generateInitialAdminUsername()');
+    expect(installPageSource).not.toContain("username: 'admin'");
+    expect(installPageSource).not.toContain('username: "admin"');
+    expect(installPageSource).not.toContain('Math.random');
+    expect(installPageSource).toContain('autoComplete="username"');
+    expect(installPageSource).toContain('placeholder="请输入管理员账号"');
+    expect(installPageSource).not.toContain('localStorage');
+    expect(installPageSource).not.toContain('sessionStorage');
   });
 });

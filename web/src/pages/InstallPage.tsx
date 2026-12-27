@@ -5,7 +5,11 @@ import { useForm } from 'react-hook-form';
 import { useNavigate } from 'react-router-dom';
 import { useInstallSetupMutation } from '@/api/auth';
 import { ApiClientError } from '@/api/client';
-import { InstallSetupSchema, type InstallSetupInput } from '@/api/schemas';
+import {
+  generateInitialAdminUsername,
+  InstallSetupSchema,
+  type InstallSetupInput,
+} from '@/api/schemas';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input, Label } from '@/components/ui/input';
@@ -24,6 +28,7 @@ export function InstallPage() {
   const navigate = useNavigate();
   const setupMutation = useInstallSetupMutation();
   const [serverError, setServerError] = useState<string | null>(null);
+  const [initialUsername] = useState(() => generateInitialAdminUsername());
   const {
     colorTheme,
     darkMode,
@@ -41,7 +46,7 @@ export function InstallPage() {
   } = useForm<InstallSetupInput>({
     resolver: zodResolver(InstallSetupSchema),
     defaultValues: {
-      username: 'admin',
+      username: initialUsername,
       password: '',
       confirmPassword: '',
     },
@@ -143,6 +148,7 @@ export function InstallPage() {
                   id="install-username"
                   type="text"
                   autoComplete="username"
+                  placeholder="请输入管理员账号"
                   className="h-10 sm:h-9"
                   {...register('username')}
                 />

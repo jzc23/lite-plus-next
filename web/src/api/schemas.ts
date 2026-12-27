@@ -32,6 +32,29 @@ export const InstallSetupSchema = z
 
 export type InstallSetupInput = z.infer<typeof InstallSetupSchema>;
 
+const INITIAL_ADMIN_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
+
+/**
+ * Generates a random initial admin username (e.g. "admin-xxxxxx") using Web Crypto
+ * with a 32-character alphabet (zero modulo bias). Returns empty string if Web Crypto
+ * is unavailable rather than falling back to weak Math.random().
+ */
+export function generateInitialAdminUsername(randomLen = 6): string {
+  const len = Math.max(4, Math.min(24, Math.floor(randomLen)));
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    return '';
+  }
+  const bytes = new Uint8Array(len);
+  cryptoObj.getRandomValues(bytes);
+  let suffix = '';
+  for (let i = 0; i < len; i += 1) {
+    const byte = bytes[i] ?? 0;
+    suffix += INITIAL_ADMIN_ALPHABET[byte & 31] ?? '';
+  }
+  return `admin-${suffix}`;
+}
+
 export const LoginPasswordSchema = z.object({
   username: z.string().trim().min(1, '请输入管理员账号'),
   password: z.string().min(1, '请输入登录密码'),
