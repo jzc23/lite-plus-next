@@ -154,6 +154,148 @@ paths:
         "401":
           $ref: "#/components/responses/ApiErrorResponse"
 
+  /api/v1/auth/password-login:
+    put:
+      tags: [Auth]
+      operationId: putAuthPasswordLogin
+      summary: Enable or disable password login (session-only; step-up required when TOTP enabled or password disabled)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetPasswordEnabledRequest"
+      responses:
+        "200":
+          description: Password login state updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SetPasswordEnabledResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "409":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/auth/username:
+    put:
+      tags: [Auth]
+      operationId: putAuthUsername
+      summary: Change administrator username (session-only; re-auth or fresh step-up required)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeUsernameRequest"
+      responses:
+        "200":
+          description: Username updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangeUsernameResponse"
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "401":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "409":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "429":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/auth/password:
+    put:
+      tags: [Auth]
+      operationId: putAuthPassword
+      summary: Change administrator password and revoke other or all sessions (session-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangePasswordRequest"
+      responses:
+        "200":
+          description: Password updated (rotates cookie when revoke_all is false, clears cookie when true)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangePasswordResponse"
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "401":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "409":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "429":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/auth/sessions:
+    get:
+      tags: [Auth]
+      operationId: listAuthSessions
+      summary: List active non-expired administrator sessions (session-only)
+      responses:
+        "200":
+          description: Active sessions ordered by last_seen_at descending
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminSessionListResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/auth/sessions/revoke:
+    post:
+      tags: [Auth]
+      operationId: postAuthSessionsRevoke
+      summary: Revoke other or all administrator sessions (session-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeSessionsRequest"
+      responses:
+        "200":
+          description: Sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeSessionsResponse"
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/auth/sessions/{id}:
+    delete:
+      tags: [Auth]
+      operationId: deleteAuthSession
+      summary: Revoke a single administrator session by ID (session-only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Session revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeSessionByIDResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "404":
+          $ref: "#/components/responses/ApiErrorResponse"
+
   /api/v1/auth/totp/setup:
     post:
       tags: [Auth]
@@ -224,6 +366,62 @@ paths:
               schema:
                 $ref: "#/components/schemas/StepUpResponse"
         "401":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "429":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/auth/step-up/passkey/begin:
+    post:
+      tags: [Auth]
+      operationId: postAuthStepUpPasskeyBegin
+      summary: Begin WebAuthn Passkey step-up verification bound to current session (session-only)
+      responses:
+        "200":
+          description: WebAuthn step-up challenge and assertion options
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PasskeyChallengeResponse"
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "429":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/auth/step-up/passkey/finish:
+    post:
+      tags: [Auth]
+      operationId: postAuthStepUpPasskeyFinish
+      summary: Complete WebAuthn Passkey step-up verification and mark session fresh (session-only)
+      parameters:
+        - name: challenge_id
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Challenge ID (may alternatively be sent via X-Passkey-Challenge-ID header)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Passkey step-up recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StepUpResponse"
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "401":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "429":
           $ref: "#/components/responses/ApiErrorResponse"
 
   /api/v1/auth/passkey/login/begin:
@@ -643,6 +841,137 @@ components:
         idle_expires_at:
           type: string
           format: date-time
+
+    SetPasswordEnabledRequest:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+        current_password:
+          type: string
+
+    SetPasswordEnabledResponse:
+      type: object
+      required: [ok, password_enabled]
+      properties:
+        ok:
+          type: boolean
+        password_enabled:
+          type: boolean
+
+    ChangeUsernameRequest:
+      type: object
+      required: [new_username]
+      properties:
+        new_username:
+          type: string
+          minLength: 3
+          maxLength: 64
+        current_password:
+          type: string
+
+    ChangeUsernameResponse:
+      type: object
+      required: [ok, admin]
+      properties:
+        ok:
+          type: boolean
+        admin:
+          $ref: "#/components/schemas/AdminInfo"
+
+    ChangePasswordRequest:
+      type: object
+      required: [new_password]
+      properties:
+        current_password:
+          type: string
+        new_password:
+          type: string
+          minLength: 8
+          maxLength: 128
+        revoke_all:
+          type: boolean
+
+    ChangePasswordResponse:
+      type: object
+      required: [ok, revoked_count, current_revoked, session_rotated]
+      properties:
+        ok:
+          type: boolean
+        revoked_count:
+          type: integer
+          format: int64
+        current_revoked:
+          type: boolean
+        session_rotated:
+          type: boolean
+
+    AdminSessionItem:
+      type: object
+      required: [id, ip, user_agent, created_at, last_seen_at, expires_at, idle_expires_at, is_current]
+      properties:
+        id:
+          type: string
+        ip:
+          type: string
+        user_agent:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        idle_expires_at:
+          type: string
+          format: date-time
+        step_up_verified_at:
+          type: string
+          format: date-time
+        is_current:
+          type: boolean
+
+    AdminSessionListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminSessionItem"
+
+    RevokeSessionsRequest:
+      type: object
+      required: [scope]
+      properties:
+        scope:
+          type: string
+          enum: [others, all]
+
+    RevokeSessionsResponse:
+      type: object
+      required: [ok, revoked_count, current_revoked]
+      properties:
+        ok:
+          type: boolean
+        revoked_count:
+          type: integer
+          format: int64
+        current_revoked:
+          type: boolean
+
+    RevokeSessionByIDResponse:
+      type: object
+      required: [ok, current_revoked]
+      properties:
+        ok:
+          type: boolean
+        current_revoked:
+          type: boolean
 
     TOTPSetupResult:
       type: object

@@ -193,6 +193,40 @@ func BuildServer(ctx context.Context, opts Options) (*Instance, error) {
 		})
 	})
 
+	// 1b. Admin account lifecycle security events -> Telegram notify `login` event.
+	authSvc.SetSecurityEventHook(func(hctx context.Context, ev auth.SecurityEvent) {
+		title := "管理员账户安全变更通知"
+		var body string
+		switch ev.Kind {
+		case "username_changed":
+			title = "管理员用户名已变更"
+			body = fmt.Sprintf("原用户名: %s\n新用户名: %s\n来源 IP: %s", ev.OldUsername, ev.Username, ev.IP)
+		case "password_changed":
+			title = "管理员密码已修改"
+			action := "当前会话已轮换"
+			if ev.CurrentRevoked {
+				action = "全部会话已注销"
+			}
+			body = fmt.Sprintf("账号: %s\n来源 IP: %s\n下线其他会话数: %d\n状态: %s", ev.Username, ev.IP, ev.RevokedCount, action)
+		case "sessions_revoked":
+			title = "管理员会话已撤销"
+			scope := ev.Scope
+			if scope == "" {
+				scope = "unknown"
+			}
+			body = fmt.Sprintf("账号: %s\n范围: %s\n撤销数量: %d\n来源 IP: %s", ev.Username, scope, ev.RevokedCount, ev.IP)
+		default:
+			body = fmt.Sprintf("账号: %s\n事件: %s\n来源 IP: %s", ev.Username, ev.Kind, ev.IP)
+		}
+		_ = notifySvc.Send(hctx, notify.Event{
+			Type:       notify.EventLogin,
+			Severity:   notify.SeverityWarning,
+			Title:      title,
+			Body:       body,
+			OccurredAt: db.NowUTC(),
+		})
+	})
+
 	// 2. Public IP change / server CRUD -> nodemgt firewall & panel lockdown sync.
 	opsSvc.SetOnPublicIPChanged(func(hctx context.Context, nodeUUID string) {
 		_ = nodemgtSvc.OnServerIPChanged(hctx, nodeUUID)

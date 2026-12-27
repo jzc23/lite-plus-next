@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/auth"
 	"github.com/lite-plus/lite-plus-next/panel/internal/config"
 	"github.com/lite-plus/lite-plus-next/panel/internal/ws"
+	"github.com/lite-plus/lite-plus-next/shared/apierr"
 )
 
 // ModuleRegistrar allows Phase 2 feature modules (nodemgt, sub, cf, ops, billing, notify, ai)
@@ -73,10 +76,17 @@ func NewServer(cfg config.Config, authSvc *auth.Service, auditSvc *audit.Service
 func (s *Server) registerMilestone1Routes() {
 	m := s.mux
 
+	maxBody := func(limit int64, h http.HandlerFunc) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+			h(w, r)
+		})
+	}
+
 	// Public health, install, login & passkey login endpoints
 	m.HandleFunc("GET /api/v1/health", s.handleHealth)
 	m.HandleFunc("GET /api/v1/install/status", s.handleInstallStatus)
-	m.HandleFunc("POST /api/v1/install/setup", s.handleInstallSetup)
+	m.Handle("POST /api/v1/install/setup", maxBody(maxAuthJSONBodyBytes, s.handleInstallSetup))
 	m.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 	m.HandleFunc("POST /api/v1/auth/login/totp", s.handleLoginTOTP)
 	m.HandleFunc("POST /api/v1/auth/passkey/login/begin", s.handlePasskeyLoginBegin)
@@ -103,12 +113,19 @@ func (s *Server) registerMilestone1Routes() {
 	m.Handle("POST /api/v1/auth/logout", authed(s.handleLogout))
 	m.Handle("POST /api/v1/auth/session/touch", sessionOnly(s.handleSessionTouch))
 	m.Handle("PUT /api/v1/auth/password-login", sessionOnly(s.handleSetPasswordEnabled))
+	m.Handle("PUT /api/v1/auth/username", sessionOnly(s.handleChangeUsername))
+	m.Handle("PUT /api/v1/auth/password", sessionOnly(s.handleChangePassword))
+	m.Handle("GET /api/v1/auth/sessions", sessionOnly(s.handleListSessions))
+	m.Handle("POST /api/v1/auth/sessions/revoke", sessionOnly(s.handleRevokeSessions))
+	m.Handle("DELETE /api/v1/auth/sessions/{id}", sessionOnly(s.handleRevokeSessionByID))
 
 	// TOTP & Step-Up (Session-only; disable requires step-up)
 	m.Handle("POST /api/v1/auth/totp/setup", sessionOnly(s.handleTOTPSetup))
 	m.Handle("POST /api/v1/auth/totp/confirm", sessionOnly(s.handleTOTPConfirm))
 	m.Handle("POST /api/v1/auth/totp/disable", sessionStepUp(s.handleTOTPDisable))
 	m.Handle("POST /api/v1/auth/step-up/totp", sessionOnly(s.handleStepUpTOTP))
+	m.Handle("POST /api/v1/auth/step-up/passkey/begin", sessionOnly(s.handlePasskeyStepUpBegin))
+	m.Handle("POST /api/v1/auth/step-up/passkey/finish", sessionOnly(s.handlePasskeyStepUpFinish))
 
 	// Passkey management (Session-only)
 	m.Handle("GET /api/v1/auth/passkeys", sessionOnly(s.handleListPasskeys))
@@ -162,6 +179,7 @@ func (s *Server) Handler() http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+	h = s.csrfSameOriginMiddleware(h)
 	h = s.corsMiddleware(h)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.panelAccessGate != nil && !s.panelAccessGate(r) {
@@ -169,6 +187,112 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		h.ServeHTTP(w, r)
+	})
+}
+
+func normalizeOriginKey(raw string) (scheme, hostPort string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", "", false
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	if u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return "", "", false
+	}
+	hostPort, ok = normalizeHostPort(scheme, u.Host)
+	return scheme, hostPort, ok
+}
+
+func normalizeHostPort(scheme, rawHost string) (string, bool) {
+	rawHost = strings.TrimSpace(rawHost)
+	if rawHost == "" {
+		return "", false
+	}
+	u, err := url.Parse(scheme + "://" + rawHost)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else if scheme == "http" {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(hostname, port), true
+}
+
+func (s *Server) csrfSameOriginMiddleware(next http.Handler) http.Handler {
+	allowedOrigins := make(map[string]struct{}, len(s.cfg.CORSAllowedOrigins))
+	for _, raw := range s.cfg.CORSAllowedOrigins {
+		if scheme, hp, ok := normalizeOriginKey(raw); ok {
+			allowedOrigins[scheme+"://"+hp] = struct{}{}
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == "/api/agent/ws" && r.Method == http.MethodGet {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Authorization"))), "bearer ") {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+		if sfs == "cross-site" || sfs == "same-site" {
+			apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "cross-site request rejected"))
+			return
+		}
+
+		if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+			oScheme, oHostPort, ok := normalizeOriginKey(rawOrigin)
+			if !ok {
+				apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "invalid Origin header"))
+				return
+			}
+			_, inWhitelist := allowedOrigins[oScheme+"://"+oHostPort]
+			if !inWhitelist {
+				if r.TLS != nil && oScheme != "https" {
+					apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "origin scheme mismatch"))
+					return
+				}
+				rHostPort, rOk := normalizeHostPort(oScheme, r.Host)
+				if !rOk || rHostPort != oHostPort {
+					apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "origin does not match request host"))
+					return
+				}
+			}
+		}
+
+		ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+		isMultipartUpload := r.Method == http.MethodPost && r.URL.Path == "/api/v1/decoy-templates/upload"
+		if isMultipartUpload {
+			if !strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
+				apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "request Content-Type must be multipart/form-data"))
+				return
+			}
+		} else if ct != "" || r.ContentLength != 0 {
+			if !strings.HasPrefix(strings.ToLower(ct), "application/json") {
+				apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "request Content-Type must be application/json"))
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
 	})
 }
 
