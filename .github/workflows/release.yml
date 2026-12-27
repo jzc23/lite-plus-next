@@ -70,8 +70,49 @@ jobs:
           # Package Web SPA
           tar -czf release-dist/lite-web-dist.tar.gz -C web/dist .
 
-          # Generate SHA256 checksums
-          (cd release-dist && sha256sum * > checksums.txt)
+          # Generate and strictly verify SHA256 checksums for all expected release artifacts
+          (
+            set -euo pipefail
+            cd release-dist
+            rm -f checksums.txt checksums.txt.tmp
+            EXPECTED_FILES=(
+              lite-agent-darwin-amd64
+              lite-agent-darwin-arm64
+              lite-agent-linux-amd64
+              lite-agent-linux-arm64
+              lite-agent-windows-amd64.exe
+              lite-ctl-linux-amd64
+              lite-ctl-linux-arm64
+              lite-panel-linux-amd64
+              lite-panel-linux-arm64
+              lite-web-dist.tar.gz
+            )
+            for f in "${EXPECTED_FILES[@]}"; do
+              if [ ! -s "$f" ]; then
+                echo "ERROR: missing or empty release artifact: $f" >&2
+                exit 1
+              fi
+            done
+            # Ensure no unexpected extra files (e.g. stale artifacts) exist in release-dist
+            ACTUAL_LIST="$(LC_ALL=C find . -maxdepth 1 -mindepth 1 -printf '%f\n' | LC_ALL=C sort)"
+            EXPECTED_LIST="$(printf '%s\n' "${EXPECTED_FILES[@]}" | LC_ALL=C sort)"
+            if [ "$ACTUAL_LIST" != "$EXPECTED_LIST" ]; then
+              echo "ERROR: release-dist contents do not match expected artifacts" >&2
+              echo "Expected:" >&2
+              echo "$EXPECTED_LIST" >&2
+              echo "Actual:" >&2
+              echo "$ACTUAL_LIST" >&2
+              exit 1
+            fi
+            LC_ALL=C sha256sum "${EXPECTED_FILES[@]}" > checksums.txt.tmp
+            LINE_COUNT="$(wc -l < checksums.txt.tmp | tr -d '[:space:]')"
+            if [ "$LINE_COUNT" -ne "${#EXPECTED_FILES[@]}" ]; then
+              echo "ERROR: checksums.txt line count ($LINE_COUNT) != expected (${#EXPECTED_FILES[@]})" >&2
+              exit 1
+            fi
+            sha256sum -c checksums.txt.tmp
+            mv checksums.txt.tmp checksums.txt
+          )
           ls -lh release-dist
 
       - name: Publish GitHub Release
@@ -80,4 +121,5 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: Lite-Plus Next ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: release-dist/*
