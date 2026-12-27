@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/lite-plus/lite-plus-next/shared/georule"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -64,13 +65,18 @@ func loadGeoSets(ctx context.Context, geodataDir string, p wsproto.FirewallApply
 			assetByCode[strings.ToLower(strings.TrimSpace(a.Code))] = a
 		}
 	}
+	enforceSafeClient := false
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 45 * time.Second}
+		httpClient = netguard.NewSafeHTTPSClient(45*time.Second, nil)
+		enforceSafeClient = true
 	}
 
 	result := make(map[string]GeoSetData, len(codes))
 	for _, code := range codes {
-		dest := filepath.Join(geodataDir, "srs", "geoip", sanitizeFileCode(code)+".srs")
+		if err := georule.ValidateGeoIPCode(code); err != nil {
+			return nil, fmt.Errorf("invalid geoip code %q: %w", code, err)
+		}
+		dest := filepath.Join(geodataDir, "srs", "geoip", code+".srs")
 		ref, hasRef := assetByCode[code]
 
 		needDownload := false
@@ -81,7 +87,7 @@ func loadGeoSets(ctx context.Context, geodataDir string, p wsproto.FirewallApply
 		}
 
 		if needDownload && hasRef && strings.TrimSpace(ref.URL) != "" {
-			if err := downloadSRSAsset(ctx, httpClient, ref.URL, dest, ref.SHA256); err != nil {
+			if err := downloadSRSAsset(ctx, httpClient, ref.URL, dest, ref.SHA256, enforceSafeClient); err != nil {
 				// Graceful fallback: keep existing cached file if present so temporary CDN outage never drops firewall.
 				if _, statErr := os.Stat(dest); statErr != nil {
 					return nil, fmt.Errorf("download geoip/%s.srs: %w", code, err)
@@ -102,16 +108,6 @@ func loadGeoSets(ctx context.Context, geodataDir string, p wsproto.FirewallApply
 	return result, nil
 }
 
-func sanitizeFileCode(s string) string {
-	s = strings.TrimSpace(strings.ToLower(s))
-	s = strings.ReplaceAll(s, "/", "_")
-	s = strings.ReplaceAll(s, "..", "_")
-	if s == "" {
-		return "default"
-	}
-	return s
-}
-
 func localFileMatchesSHA(path, expectedHex string) bool {
 	f, err := os.Open(path)
 	if err != nil {
@@ -125,7 +121,16 @@ func localFileMatchesSHA(path, expectedHex string) bool {
 	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), strings.TrimSpace(expectedHex))
 }
 
-func downloadSRSAsset(ctx context.Context, client *http.Client, url, dest, expectedSHA string) error {
+func downloadSRSAsset(ctx context.Context, client *http.Client, url, dest, expectedSHA string, enforceSafe bool) error {
+	want := strings.TrimSpace(expectedSHA)
+	if enforceSafe {
+		if _, err := netguard.ValidateHTTPSURL(ctx, url, nil); err != nil {
+			return fmt.Errorf("rejected geoip asset url: %w", err)
+		}
+		if want == "" {
+			return fmt.Errorf("geoip asset sha256 is required for remote download")
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -166,7 +171,7 @@ func downloadSRSAsset(ctx context.Context, client *http.Client, url, dest, expec
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if want := strings.TrimSpace(expectedSHA); want != "" {
+	if want != "" {
 		if got := hex.EncodeToString(h.Sum(nil)); !strings.EqualFold(got, want) {
 			return fmt.Errorf("sha256 mismatch: got %s want %s", got, want)
 		}

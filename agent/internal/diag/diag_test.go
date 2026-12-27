@@ -130,11 +130,11 @@ func TestOutboundProbeDirectHTTPConnectAndAllErrorCategories(t *testing.T) {
 	defer targetSrv.Close()
 
 	// 1. Direct outbound probe succeeds.
-	resDirect := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+	resDirect := runOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
 		Outbound:   wsproto.ProxyOutboundSpec{Tag: "direct", Protocol: "freedom"},
 		TestURL:    targetSrv.URL,
 		TimeoutSec: 3,
-	})
+	}, true)
 	if !resDirect.OK || resDirect.ErrorCategory != "" {
 		t.Fatalf("expected direct outbound probe OK, got %+v", resDirect)
 	}
@@ -176,21 +176,21 @@ func TestOutboundProbeDirectHTTPConnectAndAllErrorCategories(t *testing.T) {
 	}()
 
 	pAddr := proxyLn.Addr().(*net.TCPAddr)
-	resHTTPProxy := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+	resHTTPProxy := runOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
 		Outbound: wsproto.ProxyOutboundSpec{
 			Tag: "hp", Protocol: "http", Address: "127.0.0.1", Port: pAddr.Port,
 		},
 		TestURL:    targetSrv.URL,
 		TimeoutSec: 3,
-	})
+	}, true)
 	if !resHTTPProxy.OK || resHTTPProxy.TCPRTTMs == nil || *resHTTPProxy.TCPRTTMs < 0 || resHTTPProxy.HTTPRTTMs == nil || *resHTTPProxy.HTTPRTTMs < 0 {
 		t.Fatalf("expected HTTP CONNECT outbound probe OK, got %+v", resHTTPProxy)
 	}
 
 	// 3. Unsupported protocol returns standardized unsupported_protocol and nil RTTs.
-	resUnsup := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+	resUnsup := runOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
 		Outbound: wsproto.ProxyOutboundSpec{Tag: "wg", Protocol: "wireguard", Address: "1.1.1.1", Port: 51820},
-	})
+	}, true)
 	if resUnsup.OK || resUnsup.ErrorCategory != wsproto.ProbeErrUnsupportedProtocol || resUnsup.TCPRTTMs != nil || resUnsup.HTTPRTTMs != nil {
 		t.Fatalf("expected unsupported_protocol with nil RTTs, got %+v", resUnsup)
 	}
@@ -304,53 +304,53 @@ func TestOutboundProbeRealTunnelDialingAgainstEmbeddedInbounds(t *testing.T) {
 	}
 
 	// 1. Real VLESS tunnel outbound probe against embedded Xray VLESS inbound.
-	resVLESS := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+	resVLESS := runOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
 		Outbound: wsproto.ProxyOutboundSpec{
 			Tag: "ob-vless", Protocol: "vless", Address: "127.0.0.1", Port: vlessPort,
 			Settings: map[string]any{"uuid": vlessUUID, "security": "none"},
 		},
 		TestURL:    targetSrv.URL,
 		TimeoutSec: 5,
-	})
+	}, true)
 	if !resVLESS.OK || resVLESS.EgressIP != "203.0.113.42" || resVLESS.ErrorCategory != "" {
 		t.Fatalf("expected real VLESS outbound probe OK with egress_ip, got %+v", resVLESS)
 	}
 
 	// 2. Real Shadowsocks-2022 tunnel outbound probe against embedded sing-box inbound.
-	resSS := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+	resSS := runOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
 		Outbound: wsproto.ProxyOutboundSpec{
 			Tag: "ob-ss", Protocol: "shadowsocks", Address: "127.0.0.1", Port: ssPort,
 			Settings: map[string]any{"method": "2022-blake3-aes-128-gcm", "password": ssKey},
 		},
 		TestURL:    targetSrv.URL,
 		TimeoutSec: 5,
-	})
+	}, true)
 	if !resSS.OK || resSS.EgressIP != "203.0.113.42" || resSS.ErrorCategory != "" {
 		t.Fatalf("expected real Shadowsocks-2022 outbound probe OK with egress_ip, got %+v", resSS)
 	}
 
 	// 3. Real AnyTLS+TLS tunnel outbound probe against embedded sing-box inbound.
-	resAnyTLS := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+	resAnyTLS := runOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
 		Outbound: wsproto.ProxyOutboundSpec{
 			Tag: "ob-anytls", Protocol: "anytls", Address: "127.0.0.1", Port: anytlsPort,
 			Settings: map[string]any{"password": anytlsPass, "sni": "localhost", "security": "tls", "insecure": true},
 		},
 		TestURL:    targetSrv.URL,
 		TimeoutSec: 5,
-	})
+	}, true)
 	if !resAnyTLS.OK || resAnyTLS.EgressIP != "203.0.113.42" || resAnyTLS.ErrorCategory != "" {
 		t.Fatalf("expected real AnyTLS outbound probe OK with egress_ip, got %+v", resAnyTLS)
 	}
 
 	// 4. Negative check: AnyTLS with strict TLS verification against self-signed cert MUST fail with tls_handshake_failed!
-	resBadTLS := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+	resBadTLS := runOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
 		Outbound: wsproto.ProxyOutboundSpec{
 			Tag: "ob-anytls-badtls", Protocol: "anytls", Address: "127.0.0.1", Port: anytlsPort,
 			Settings: map[string]any{"password": anytlsPass, "sni": "localhost", "security": "tls", "insecure": false},
 		},
 		TestURL:    targetSrv.URL,
 		TimeoutSec: 5,
-	})
+	}, true)
 	if resBadTLS.OK || resBadTLS.ErrorCategory != wsproto.ProbeErrTLSHandshakeFailed {
 		t.Fatalf("expected tls_handshake_failed for untrusted self-signed cert, got %+v", resBadTLS)
 	}
@@ -728,5 +728,22 @@ func TestTraceProtocolAndPortAndPacketSizeAndMergeHops(t *testing.T) {
 	// Ensure input slice was not mutated.
 	if icmpHops[1].IP != "" || len(icmpHops) != 4 {
 		t.Fatalf("icmpHops input was mutated: %+v", icmpHops)
+	}
+}
+
+func TestRunOutboundProbeRejectsSSRF(t *testing.T) {
+	for _, target := range []string{
+		"http://127.0.0.1:8080/health",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/",
+		"file:///etc/passwd",
+	} {
+		res := RunOutboundProbe(context.Background(), wsproto.ProxyOutboundProbeRequest{
+			Outbound: wsproto.ProxyOutboundSpec{Protocol: "freedom"},
+			TestURL:  target,
+		})
+		if res.OK {
+			t.Fatalf("expected RunOutboundProbe(%q) to reject SSRF target", target)
+		}
 	}
 }

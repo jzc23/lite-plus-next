@@ -257,10 +257,12 @@ func allocateLoopbackPort() (int, error) {
 	return addr.Port, nil
 }
 
-func randomBridgeHex(nBytes int) string {
+func randomBridgeHex(nBytes int) (string, error) {
 	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate bridge random bytes: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // PlanCrossCoreBridges computes minimal on-demand 127.0.0.1 SOCKS5 bridges ONLY when:
@@ -424,13 +426,25 @@ func PlanCrossCoreBridges(p wsproto.ProxyConfigApplyPayload) (*BridgePlan, error
 		if err != nil {
 			return nil, err
 		}
+		tagSuffix, err := randomBridgeHex(3)
+		if err != nil {
+			return nil, err
+		}
+		userSuffix, err := randomBridgeHex(4)
+		if err != nil {
+			return nil, err
+		}
+		password, err := randomBridgeHex(12)
+		if err != nil {
+			return nil, err
+		}
 		b := &CrossCoreBridge{
 			TargetCore:  targetCore,
 			OutboundTag: tag,
-			InboundTag:  wsproto.InternalBridgeInboundPrefix + sanitizeCode(tag) + "_" + randomBridgeHex(3),
+			InboundTag:  wsproto.InternalBridgeInboundPrefix + sanitizeCode(tag) + "_" + tagSuffix,
 			Port:        port,
-			Username:    wsproto.InternalRelayAuthPrefix + "bridge_" + randomBridgeHex(4),
-			Password:    randomBridgeHex(12),
+			Username:    wsproto.InternalRelayAuthPrefix + "bridge_" + userSuffix,
+			Password:    password,
 		}
 		created[key] = b
 		if targetCore == CoreSingBox {

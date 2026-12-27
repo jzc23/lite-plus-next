@@ -68,19 +68,20 @@ func TestTopologyGeoFirewallRouteGroups1To1AndMultiHopTrace(t *testing.T) {
 		t.Fatalf("expected persisted firewall_geo_rules exclude:cn, got %+v", inbHK.FirewallGeoRules)
 	}
 
-	// Verify ops ListFirewallRules sees the generated geoip_not rule.
+	// Verify ops ListFirewallRules sees the generated positive geoip+deny rule for exclude:cn
+	// followed by a public/exclude-only allow tail rule (no implicit geoip_not shadowing).
 	hkRules, err := opsSvc.ListFirewallRules(ctx, "node-hk", "")
 	if err != nil {
 		t.Fatalf("list HK firewall rules: %v", err)
 	}
-	foundGeoNot := false
+	foundGeoDeny := false
 	for _, r := range hkRules {
-		if r.SourceKind == "geoip_not" && r.SourceRef == "cn" && r.Port == "443" {
-			foundGeoNot = true
+		if r.SourceKind == "geoip" && r.Action == "deny" && r.SourceRef == "cn" && r.Port == "443" {
+			foundGeoDeny = true
 		}
 	}
-	if !foundGeoNot {
-		t.Fatalf("expected geoip_not cn firewall rule for HK:443, got %+v", hkRules)
+	if !foundGeoDeny {
+		t.Fatalf("expected geoip deny cn firewall rule for HK:443, got %+v", hkRules)
 	}
 
 	vinbHK, err := svc.CreateVirtualInbound(ctx, inbHK.ID, "三层日常")
@@ -290,5 +291,130 @@ func TestTopologyGeoFirewallRouteGroups1To1AndMultiHopTrace(t *testing.T) {
 	}
 	if graph.Layout.Positions["srv:node-hk"] == nil {
 		t.Fatalf("expected persisted layout position for srv:node-hk, got %+v", graph.Layout)
+	}
+}
+
+func TestTopologyFirewallSecurityAndGeoIncludeExclude(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	var masterKey [32]byte
+	for i := range masterKey {
+		masterKey[i] = byte(i + 81)
+	}
+	keys, err := crypto.NewKeyRing(masterKey[:])
+	if err != nil {
+		t.Fatalf("keyring: %v", err)
+	}
+	svc := nodemgt.NewService(store.DB, keys, nil, nil)
+	opsSvc := ops.NewService(store.DB, keys, nil, nil, nil, nil)
+
+	now := db.FormatUTC(db.NowUTC())
+	capsJSON := `{"remote_protocol":2,"firewall":true,"firewall_version":1,"firewall_geoip":true}`
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO servers(uuid, name, token_hash, ipv4, ssh_port, capabilities_json, online, created_at, updated_at)
+		VALUES('srv-sec', 'SecNode', 'h-sec', '203.0.113.50', 2222, ?, 1, ?, ?)
+	`, capsJSON, now, now); err != nil {
+		t.Fatalf("seed server: %v", err)
+	}
+
+	// 1. Injected port expression must be rejected by ApplyTopologyBatch.
+	if _, err := svc.ApplyTopologyBatch(ctx, nodemgt.TopologyApplyRequest{
+		Operations: []nodemgt.TopologyOperation{{
+			Kind:     "create_manual_fw_rule",
+			NodeUUID: "srv-sec",
+			Port:     "80 accept\ntcp dport 2222 accept",
+			Protocol: "tcp",
+			Action:   "allow",
+			Stack:    "v4",
+		}},
+	}); err == nil {
+		t.Fatal("expected injected port to be rejected in create_manual_fw_rule")
+	}
+
+	// 2. SSH port rule must be rejected (Hard Red Line).
+	if _, err := svc.ApplyTopologyBatch(ctx, nodemgt.TopologyApplyRequest{
+		Operations: []nodemgt.TopologyOperation{{
+			Kind:     "create_manual_fw_rule",
+			NodeUUID: "srv-sec",
+			Port:     "2222",
+			Protocol: "tcp",
+			Action:   "allow",
+			Stack:    "v4",
+		}},
+	}); err == nil {
+		t.Fatal("expected SSH port rule to be rejected in create_manual_fw_rule")
+	}
+
+	// 3. Unknown draft- delete must NOT pop an unrelated draft rule created in the same batch.
+	if _, err := svc.ApplyTopologyBatch(ctx, nodemgt.TopologyApplyRequest{
+		Operations: []nodemgt.TopologyOperation{
+			{
+				Kind:     "create_manual_fw_rule",
+				RuleID:   "draft-fw-keep",
+				NodeUUID: "srv-sec",
+				Port:     "8080",
+				Protocol: "tcp",
+				Action:   "allow",
+				Stack:    "v4",
+			},
+			{
+				Kind:   "delete_manual_fw_rule",
+				RuleID: "draft-fw-nonexistent",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("batch with unmatched draft delete failed: %v", err)
+	}
+	rules, err := opsSvc.ListFirewallRules(ctx, "srv-sec", "")
+	if err != nil {
+		t.Fatalf("list rules: %v", err)
+	}
+	if len(rules) != 1 || rules[0].Port != "8080" {
+		t.Fatalf("expected draft-fw-keep (8080) to survive unmatched draft delete, got %+v", rules)
+	}
+
+	// 4. GeoIP include + exclude MUST emit geoip deny BEFORE geoip allow AND keep [deny-others] tail!
+	geoCombo := []nodemgt.FirewallGeoRule{
+		{Mode: "include", Code: "telegram"},
+		{Mode: "exclude", Code: "cn"},
+	}
+	if _, _, err := svc.CreateInbound(ctx, nodemgt.InboundInput{
+		NodeUUID:         "srv-sec",
+		Name:             "ComboGeo",
+		Protocol:         "shadowsocks",
+		Core:             "sing-box",
+		Port:             9443,
+		Stack:            "ipv4",
+		Security:         "none",
+		Transport:        "tcp",
+		FirewallGeoRules: &geoCombo,
+	}); err != nil {
+		t.Fatalf("create combo geo inbound: %v", err)
+	}
+	rules, err = opsSvc.ListFirewallRules(ctx, "srv-sec", "")
+	if err != nil {
+		t.Fatalf("list rules after combo geo: %v", err)
+	}
+	var denyCN, allowTG, denyOthers int = -1, -1, -1
+	for _, r := range rules {
+		if r.Port != "9443" {
+			continue
+		}
+		switch {
+		case r.SourceKind == "geoip" && r.Action == "deny" && r.SourceRef == "cn":
+			denyCN = r.Priority
+		case r.SourceKind == "geoip" && r.Action == "allow" && r.SourceRef == "telegram":
+			allowTG = r.Priority
+		case r.SourceKind == "any" && r.Action == "deny":
+			denyOthers = r.Priority
+		}
+	}
+	if !(denyCN > 0 && allowTG > denyCN && denyOthers > allowTG) {
+		t.Fatalf("expected priority order deny(cn) < allow(telegram) < deny(any), got denyCN=%d allowTG=%d denyOthers=%d rules=%+v", denyCN, allowTG, denyOthers, rules)
 	}
 }

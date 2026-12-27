@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,12 +13,15 @@ import (
 	"time"
 
 	"github.com/mhsanaei/mtg-multi/antireplay"
+	"github.com/mhsanaei/mtg-multi/essentials"
 	"github.com/mhsanaei/mtg-multi/events"
 	"github.com/mhsanaei/mtg-multi/ipblocklist"
 	"github.com/mhsanaei/mtg-multi/logger"
 	"github.com/mhsanaei/mtg-multi/mtglib"
 	"github.com/mhsanaei/mtg-multi/network"
 
+	"github.com/lite-plus/lite-plus-next/shared/georule"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -154,7 +158,11 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 	if defSec := strings.TrimSpace(strSetting(inb.Settings, "mtproto_secret")); defSec != "" {
 		parsed, err := mtglib.ParseSecret(defSec)
 		if err != nil {
-			return nil, fmt.Errorf("mtproto inbound %q invalid default secret: %w", inb.Tag, err)
+			// Do not wrap raw ParseSecret error because mtg-multi embeds raw secret text on empty-host errors.
+			return nil, fmt.Errorf("mtproto inbound %q has invalid default Fake-TLS secret format", inb.Tag)
+		}
+		if err := georule.ValidateFakeTLSDomain(parsed.Host); err != nil {
+			return nil, fmt.Errorf("mtproto inbound %q default secret has invalid camouflage domain: %w", inb.Tag, err)
 		}
 		secretsMap["default"] = parsed
 	}
@@ -167,7 +175,11 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 		}
 		parsed, err := mtglib.ParseSecret(rawSec)
 		if err != nil {
-			r.log.Warn("skip invalid per-user mtproto secret", "inbound", inb.Tag, "user", cred.AuthUser, "err", err)
+			r.log.Warn("skip invalid per-user mtproto secret (redacted)", "inbound", inb.Tag, "user", cred.AuthUser)
+			continue
+		}
+		if err := georule.ValidateFakeTLSDomain(parsed.Host); err != nil {
+			r.log.Warn("skip per-user mtproto secret with disallowed camouflage domain", "inbound", inb.Tag, "user", cred.AuthUser, "err", err)
 			continue
 		}
 		name := cred.AuthUser
@@ -198,6 +210,9 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 		if dom == "" {
 			dom = "www.cloudflare.com"
 		}
+		if err := georule.ValidateFakeTLSDomain(dom); err != nil {
+			return nil, fmt.Errorf("mtproto inbound %q invalid camouflage domain: %w", inb.Tag, err)
+		}
 		secretsMap["default"] = mtglib.GenerateSecret(dom)
 	}
 
@@ -206,36 +221,54 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 		return nil, fmt.Errorf("mtproto dialer init: %w", err)
 	}
 	var dialer network.Dialer = baseDialer
-	if outTag := strings.TrimSpace(strSetting(inb.Settings, "mtproto_outbound_tag")); outTag != "" && outTag != "direct" && outTag != "block" {
-		if bridges != nil {
-			if b, ok := bridges[outTag]; ok && b != nil && b.Port > 0 {
-				proxyURL := &url.URL{
-					Scheme: "socks5",
-					User:   url.UserPassword(b.Username, b.Password),
-					Host:   fmt.Sprintf("127.0.0.1:%d", b.Port),
-				}
-				sd, serr := network.NewSocks5Dialer(baseDialer, proxyURL)
-				if serr != nil {
-					return nil, fmt.Errorf("mtproto socks5 bridge dialer for %q: %w", outTag, serr)
-				}
-				dialer = sd
-			}
+	outTag := strings.TrimSpace(strSetting(inb.Settings, "mtproto_outbound_tag"))
+	restrictNativeFronting := false
+	switch outTag {
+	case "", "direct":
+		// Direct egress allowed; domain fronting NativeDialer is still restricted to public IPs only.
+	case "block":
+		// Fail closed: block all outbound connections instead of falling back to direct egress.
+		dialer = rejectMTProtoDialer{}
+		restrictNativeFronting = true
+	default:
+		if bridges == nil {
+			return nil, fmt.Errorf("mtproto inbound %q outbound bridge %q is unavailable", inb.Tag, outTag)
 		}
+		b, ok := bridges[outTag]
+		if !ok || b == nil || b.Port <= 0 {
+			return nil, fmt.Errorf("mtproto inbound %q outbound bridge %q is unavailable", inb.Tag, outTag)
+		}
+		proxyURL := &url.URL{
+			Scheme: "socks5",
+			User:   url.UserPassword(b.Username, b.Password),
+			Host:   fmt.Sprintf("127.0.0.1:%d", b.Port),
+		}
+		sd, serr := network.NewSocks5Dialer(baseDialer, proxyURL)
+		if serr != nil {
+			return nil, fmt.Errorf("mtproto socks5 bridge dialer for %q: %w", outTag, serr)
+		}
+		dialer = sd
+		restrictNativeFronting = true
 	}
 
 	mtgNet, err := network.NewNetwork(dialer, "lite-agent", "1.1.1.1", network.DefaultTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("mtproto network init: %w", err)
 	}
+	guardedNet := &guardedMTProtoNetwork{
+		Network:  mtgNet,
+		blockAll: restrictNativeFronting,
+	}
 
 	opts := mtglib.ProxyOpts{
-		Secrets:         secretsMap,
-		Network:         mtgNet,
-		AntiReplayCache: antireplay.NewStableBloomFilter(antireplay.DefaultStableBloomFilterMaxSize, antireplay.DefaultStableBloomFilterErrorRate),
-		IPBlocklist:     ipblocklist.NewNoop(),
-		IPAllowlist:     ipblocklist.NewNoop(),
-		EventStream:     events.NewNoopStream(),
-		Logger:          logger.NewNoopLogger(),
+		Secrets:                       secretsMap,
+		Network:                       guardedNet,
+		AntiReplayCache:               antireplay.NewStableBloomFilter(antireplay.DefaultStableBloomFilterMaxSize, antireplay.DefaultStableBloomFilterErrorRate),
+		IPBlocklist:                   ipblocklist.NewNoop(),
+		IPAllowlist:                   ipblocklist.NewNoop(),
+		EventStream:                   events.NewNoopStream(),
+		Logger:                        logger.NewNoopLogger(),
+		DomainFrontingRequireSNIMatch: true,
 	}
 
 	var globalAdTag *[mtglib.AdTagLength]byte
@@ -293,4 +326,35 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 		proxy:     px,
 		listeners: listeners,
 	}, nil
+}
+
+type rejectMTProtoDialer struct{}
+
+func (rejectMTProtoDialer) Dial(_, _ string) (essentials.Conn, error) {
+	return nil, errors.New("mtproto outbound blocked by policy")
+}
+
+func (rejectMTProtoDialer) DialContext(_ context.Context, _, _ string) (essentials.Conn, error) {
+	return nil, errors.New("mtproto outbound blocked by policy")
+}
+
+// guardedMTProtoNetwork wraps mtglib.Network so Fake-TLS domain fronting's NativeDialer()
+// either fails closed when an outbound proxy/block policy is set, or blocks all non-public IPs
+// at connect(2) time when direct egress is allowed.
+type guardedMTProtoNetwork struct {
+	mtglib.Network
+	blockAll bool
+}
+
+func (g *guardedMTProtoNetwork) NativeDialer() *net.Dialer {
+	var d net.Dialer
+	if base := g.Network.NativeDialer(); base != nil {
+		d = *base
+	}
+	if g.blockAll {
+		d.Control = netguard.RejectDialerControl("domain fronting disabled when mtproto outbound policy is set")
+		return &d
+	}
+	d.Control = netguard.PublicOnlyDialerControl()
+	return &d
 }

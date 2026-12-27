@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 )
 
 const (
@@ -121,9 +124,9 @@ func buildSilencedMarkup(nodeUUID, scopeCode, summary string) *tgInlineKeyboardM
 // 30-second long polling (allowed_updates=["callback_query"]) to handle inline silence buttons.
 // When Telegram notifications or inline actions are disabled, it idles with zero network calls.
 func (s *Service) StartCallbackPoller(ctx context.Context) {
-	pollClient := &http.Client{Timeout: 45 * time.Second}
-	if s.httpClient != nil && s.httpClient.Transport != nil {
-		pollClient.Transport = s.httpClient.Transport
+	pollClient := netguard.NewSafeHTTPSClient(45*time.Second, nil)
+	if s.customHTTPClient && s.httpClient != nil {
+		pollClient = &http.Client{Timeout: 45 * time.Second, Transport: s.httpClient.Transport}
 	}
 
 	go func() {
@@ -177,7 +180,7 @@ func (s *Service) StartCallbackPoller(ctx context.Context) {
 					}
 					continue
 				}
-				slog.Warn("telegram callback poller transient error", "err", pollErr)
+				slog.Warn("telegram callback poller transient error", "err", redactTelegramErr(pollErr, botToken))
 				if !sleepContext(ctx, 5*time.Second) {
 					return
 				}
@@ -185,11 +188,18 @@ func (s *Service) StartCallbackPoller(ctx context.Context) {
 			}
 
 			if len(updates) > 0 {
-				// Reload latest config before dispatching updates so a newly saved ChatID
-				// takes effect immediately instead of being checked against a 30s-old snapshot.
-				if fresh, freshErr := s.loadStoredConfig(ctx); freshErr == nil && fresh.cfg.Enabled && fresh.cfg.EnableInlineActions && fresh.cfg.ChatID != "" {
-					st = fresh
+				// Reload latest config before dispatching updates; fail closed if disabled,
+				// misconfigured, unreadable, or bot token rotated while the long poll was active.
+				fresh, freshErr := s.loadStoredConfig(ctx)
+				if freshErr != nil || !fresh.cfg.Enabled || !fresh.cfg.EnableInlineActions || strings.TrimSpace(fresh.cfg.ChatID) == "" || fresh.botTokenEnc != st.botTokenEnc {
+					for _, upd := range updates {
+						if upd.UpdateID >= offset {
+							offset = upd.UpdateID + 1
+						}
+					}
+					continue
 				}
+				st = fresh
 			}
 
 			for _, upd := range updates {
@@ -221,12 +231,12 @@ func (s *Service) fetchCallbackUpdates(ctx context.Context, client *http.Client,
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, redactTelegramErr(err, botToken)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("telegram getUpdates status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, resp.StatusCode, fmt.Errorf("telegram getUpdates status %d: %s", resp.StatusCode, truncateLogBody(body, botToken))
 	}
 	var parsed struct {
 		OK          bool       `json:"ok"`
@@ -302,13 +312,13 @@ func (s *Service) isTelegramChatAdmin(ctx context.Context, apiBase, botToken str
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		slog.Warn("telegram getChatMember request failed; denying action (fail-closed)", "chat_id", chatID, "user_id", userID, "err", err)
+		slog.Warn("telegram getChatMember request failed; denying action (fail-closed)", "chat_id", chatID, "user_id", userID, "err", redactTelegramErr(err, botToken))
 		return false
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		slog.Warn("telegram getChatMember non-2xx status; denying action (fail-closed)", "chat_id", chatID, "user_id", userID, "status", resp.StatusCode, "body", strings.TrimSpace(string(body)))
+		slog.Warn("telegram getChatMember non-2xx status; denying action (fail-closed)", "chat_id", chatID, "user_id", userID, "status", resp.StatusCode, "body", truncateLogBody(body, botToken))
 		return false
 	}
 	var parsed struct {
@@ -484,15 +494,46 @@ func (s *Service) postTelegramJSONResp(ctx context.Context, apiBase, botToken, m
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, redactTelegramErr(err, botToken)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		slog.Warn("telegram api call failed", "method", method, "status", resp.StatusCode, "body", strings.TrimSpace(string(body)))
-		return body, fmt.Errorf("telegram %s status %d: %s", method, resp.StatusCode, strings.TrimSpace(string(body)))
+		safeBody := truncateLogBody(body, botToken)
+		slog.Warn("telegram api call failed", "method", method, "status", resp.StatusCode, "body", safeBody)
+		return body, fmt.Errorf("telegram %s status %d: %s", method, resp.StatusCode, safeBody)
 	}
 	return body, nil
+}
+
+func redactTelegramErr(err error, botToken string) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		msg := fmt.Sprintf("%s request failed: %v", ue.Op, ue.Err)
+		if tok := normalizeTelegramBotToken(botToken); tok != "" {
+			msg = strings.ReplaceAll(msg, tok, "[REDACTED]")
+		}
+		return errors.New(msg)
+	}
+	msg := err.Error()
+	if tok := normalizeTelegramBotToken(botToken); tok != "" {
+		msg = strings.ReplaceAll(msg, tok, "[REDACTED]")
+	}
+	return errors.New(msg)
+}
+
+func truncateLogBody(body []byte, botToken string) string {
+	s := strings.TrimSpace(string(body))
+	if tok := normalizeTelegramBotToken(botToken); tok != "" {
+		s = strings.ReplaceAll(s, tok, "[REDACTED]")
+	}
+	if len(s) > 512 {
+		return s[:512] + "..."
+	}
+	return s
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

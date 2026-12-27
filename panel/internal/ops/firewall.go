@@ -20,6 +20,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -1328,8 +1329,8 @@ func validateFirewallRuleRequest(req UpsertFirewallRuleRequest, sshPort int) ([]
 			srcKind = "any"
 		}
 	case "geoip", "geoip_not":
-		if srcRef == "" {
-			return nil, nil, "", "", "", 0, false, apierr.BadRequest(apierr.CodeValidationFailed, "source_ref (geoip code) is required for geoip firewall rules").WithField("source_ref")
+		if err := georule.ValidateGeoIPCode(srcRef); err != nil {
+			return nil, nil, "", "", "", 0, false, apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).WithField("source_ref")
 		}
 	default:
 		return nil, nil, "", "", "", 0, false, apierr.BadRequest(apierr.CodeValidationFailed, "source_kind must be any, cidr, geoip, or geoip_not").WithField("source_kind")
@@ -1355,26 +1356,7 @@ func validateFirewallRuleRequest(req UpsertFirewallRuleRequest, sshPort int) ([]
 }
 
 func validatePortExpr(port string) error {
-	if port == "*" {
-		return nil
-	}
-	if strings.Contains(port, "-") {
-		parts := strings.Split(port, "-")
-		if len(parts) != 2 {
-			return fmt.Errorf("invalid port range %q", port)
-		}
-		lo, err1 := strconv.Atoi(parts[0])
-		hi, err2 := strconv.Atoi(parts[1])
-		if err1 != nil || err2 != nil || lo < 1 || hi > 65535 || lo > hi {
-			return fmt.Errorf("invalid port range %q", port)
-		}
-		return nil
-	}
-	p, err := strconv.Atoi(port)
-	if err != nil || p < 1 || p > 65535 {
-		return fmt.Errorf("port must be *, 1..65535, or lo-hi range")
-	}
-	return nil
+	return georule.ValidatePortExpr(port)
 }
 
 func (s *Service) isNodeConnected(nodeUUID string) bool {

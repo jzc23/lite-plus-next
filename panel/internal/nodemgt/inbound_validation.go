@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 )
 
 // Allowed 10 inbound protocols (wireguard explicitly excluded).
@@ -597,6 +598,9 @@ func (s *Service) validateAndNormalizeInbound(ctx context.Context, in *InboundIn
 		if st.MTProtoDomain == "" {
 			st.MTProtoDomain = "www.cloudflare.com"
 		}
+		if err := georule.ValidateFakeTLSDomain(st.MTProtoDomain); err != nil {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).WithField("settings.mtproto_domain")
+		}
 		if st.MTProtoOutboundTag != "" && !isBuiltinOutboundTag(st.MTProtoOutboundTag) {
 			if _, ok := s.findNodeOutboundProtocol(ctx, in.NodeUUID, st.MTProtoOutboundTag); !ok {
 				return nil, apierr.BadRequest(apierr.CodeValidationFailed,
@@ -979,7 +983,7 @@ func NormalizeAndValidateMTProtoSecret(raw string) (string, string, error) {
 			WithSuggestion("leave empty to auto-generate an ee... Fake-TLS secret from mtproto_domain, or paste an existing ee... secret")
 	}
 	dom := strings.ToLower(strings.TrimSpace(string(decoded[17:])))
-	if dom == "" || strings.ContainsAny(dom, " \t\r\n/:") {
+	if err := georule.ValidateFakeTLSDomain(dom); err != nil {
 		return "", "", apierr.BadRequest(apierr.CodeValidationFailed,
 			"mtproto Fake-TLS secret contains an invalid camouflage domain").
 			WithField("mtproto_secret")

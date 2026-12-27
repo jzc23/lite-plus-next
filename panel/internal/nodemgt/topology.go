@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -502,7 +504,6 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 		port     string
 	}
 	draftFwByKey := make(map[string]draftFwInfo)
-	draftFwQueue := make([]draftFwInfo, 0)
 	deletedManualRules := make(map[string]struct{})
 	// Track client-side draft outbounds (draft-ob-<landingInboundID>) created earlier in this same batch.
 	draftOutboundIDMap := make(map[string]string)
@@ -1081,22 +1082,55 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 				return nil, err
 			}
 			port := strings.TrimSpace(op.Port)
-			if port == "" {
-				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "port is required")
+			if err := georule.ValidatePortExpr(port); err != nil {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).WithField("port")
 			}
-			proto := strings.ToLower(strings.TrimSpace(op.Protocol))
-			if proto == "" {
-				proto = "tcp"
+			var protos []string
+			rawProto := strings.ToLower(strings.TrimSpace(op.Protocol))
+			switch rawProto {
+			case "", "tcp":
+				protos = []string{"tcp"}
+			case "udp":
+				protos = []string{"udp"}
+			case "both":
+				protos = []string{"tcp", "udp"}
+			default:
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "protocol must be tcp, udp, or both").WithField("protocol")
+			}
+			sshPort := srv.SSHPort
+			if sshPort <= 0 {
+				sshPort = 22
+			}
+			// Hard Red Line: SSH port rules MUST be managed exclusively under Tab 2 (/api/v1/firewall/ssh).
+			if port == strconv.Itoa(sshPort) {
+				for _, p := range protos {
+					if p == "tcp" {
+						return nil, apierr.BadRequest(apierr.CodeValidationFailed, "SSH port rules must be managed exclusively under Tab 2 (/api/v1/firewall/ssh)").WithField("port")
+					}
+				}
 			}
 			action := strings.ToLower(strings.TrimSpace(op.Action))
 			if action == "" {
 				action = "allow"
 			}
-			stack := strings.ToLower(strings.TrimSpace(op.Stack))
-			if stack == "" {
-				stack = "v4"
+			if action != "allow" && action != "deny" {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "action must be allow or deny").WithField("action")
+			}
+			var stacks []string
+			rawStack := strings.ToLower(strings.TrimSpace(op.Stack))
+			switch rawStack {
+			case "", "v4":
+				stacks = []string{"v4"}
+			case "v6":
+				stacks = []string{"v6"}
+			case "dual", "both":
+				stacks = []string{"v4", "v6"}
+			default:
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "stack must be v4, v6, or dual").WithField("stack")
 			}
 			srcKind := strings.ToLower(strings.TrimSpace(op.SourceKind))
+			srcRef := strings.ToLower(strings.TrimSpace(op.SourceRef))
+			normSource := ""
 			if srcKind == "" {
 				if strings.TrimSpace(op.SourceCIDR) != "" {
 					srcKind = "cidr"
@@ -1104,27 +1138,86 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 					srcKind = "any"
 				}
 			}
-			if (srcKind == "geoip" || srcKind == "geoip_not") && op.SourceRef != "" {
+			switch srcKind {
+			case "any":
+				srcRef = ""
+			case "cidr":
+				srcRef = ""
+				rawCIDR := strings.TrimSpace(op.SourceCIDR)
+				if rawCIDR == "" {
+					srcKind = "any"
+				} else {
+					if len(stacks) > 1 {
+						return nil, apierr.BadRequest(apierr.CodeValidationFailed, "dual stack cannot be combined with a single-family source IP/CIDR").WithField("stack")
+					}
+					var pfx netip.Prefix
+					var perr error
+					if strings.Contains(rawCIDR, "/") {
+						pfx, perr = netip.ParsePrefix(rawCIDR)
+					} else {
+						var addr netip.Addr
+						addr, perr = netip.ParseAddr(rawCIDR)
+						if perr == nil {
+							addr = addr.Unmap()
+							if addr.Is4() {
+								pfx = netip.PrefixFrom(addr, 32)
+							} else {
+								pfx = netip.PrefixFrom(addr, 128)
+							}
+						}
+					}
+					if perr != nil {
+						return nil, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid source CIDR %q", rawCIDR)).WithField("source_cidr")
+					}
+					pfx = pfx.Masked()
+					if (stacks[0] == "v4" && !pfx.Addr().Is4()) || (stacks[0] == "v6" && !pfx.Addr().Is6()) {
+						return nil, apierr.BadRequest(apierr.CodeValidationFailed, "source IP/CIDR stack does not match rule stack").WithField("source_cidr")
+					}
+					normSource = pfx.String()
+				}
+			case "geoip", "geoip_not":
+				if err := georule.ValidateGeoIPCode(srcRef); err != nil {
+					return nil, apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).WithField("source_ref")
+				}
 				if err := checkServerFirewallGeoIPCapability(srv); err != nil {
 					return nil, err
 				}
+			default:
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "source_kind must be any, cidr, geoip, or geoip_not").WithField("source_kind")
+			}
+			comment := strings.TrimSpace(op.Comment)
+			if len([]rune(comment)) > 120 {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "comment must be <= 120 characters").WithField("comment")
+			}
+			var existingCount int
+			if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM firewall_rules WHERE node_uuid = ?`, srv.UUID).Scan(&existingCount); err != nil {
+				return nil, err
+			}
+			if existingCount+len(protos)*len(stacks) > 200 {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "firewall rules limit (200) exceeded for node")
 			}
 			var createdFwID string
 			if !req.DryRun {
-				rid, err := crypto.NewUUIDv4()
-				if err != nil {
-					return nil, err
-				}
-				createdFwID = rid
 				nowStr := db.FormatUTC(s.now())
-				if _, err := s.db.ExecContext(ctx, `
-					INSERT INTO firewall_rules(
-						id, node_uuid, origin, inbound_id, action, protocol, port,
-						source, source_kind, source_ref, stack, priority, enabled, comment, created_at, updated_at
-					) VALUES(?, ?, 'web', NULL, ?, ?, ?, ?, ?, ?, ?, 100, 1, ?, ?, ?)
-				`, rid, srv.UUID, action, proto, port, strings.TrimSpace(op.SourceCIDR), srcKind, strings.ToLower(strings.TrimSpace(op.SourceRef)),
-					stack, strings.TrimSpace(op.Comment), nowStr, nowStr); err != nil {
-					return nil, err
+				for _, stack := range stacks {
+					for _, proto := range protos {
+						rid, err := crypto.NewUUIDv4()
+						if err != nil {
+							return nil, err
+						}
+						if createdFwID == "" {
+							createdFwID = rid
+						}
+						if _, err := s.db.ExecContext(ctx, `
+							INSERT INTO firewall_rules(
+								id, node_uuid, origin, inbound_id, action, protocol, port,
+								source, source_kind, source_ref, stack, priority, enabled, comment, created_at, updated_at
+							) VALUES(?, ?, 'web', NULL, ?, ?, ?, ?, ?, ?, ?, 100, 1, ?, ?, ?)
+						`, rid, srv.UUID, action, proto, port, normSource, srcKind, srcRef,
+							stack, comment, nowStr, nowStr); err != nil {
+							return nil, err
+						}
+					}
 				}
 				_, _ = s.db.ExecContext(ctx, `
 					INSERT INTO firewall_node_policies(node_uuid, revision, updated_at) VALUES(?, 1, ?)
@@ -1136,12 +1229,11 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 			if rawKey := strings.TrimSpace(op.RuleID); rawKey != "" {
 				draftFwByKey[rawKey] = fwInfo
 			}
-			draftFwQueue = append(draftFwQueue, fwInfo)
 			addAffected(srv.UUID)
 			res.Changes = append(res.Changes, TopologyDiffItem{
 				Index:         idx + 1,
 				Kind:          kind,
-				Summary:       fmt.Sprintf("节点「%s」新增宿主机端口防火墙规则 :%s/%s (%s)", srv.Name, port, proto, srcKind),
+				Summary:       fmt.Sprintf("节点「%s」新增宿主机端口防火墙规则 :%s/%s (%s)", srv.Name, port, strings.Join(protos, "+"), srcKind),
 				AffectedNodes: []string{srv.UUID},
 			})
 
@@ -1155,17 +1247,23 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 				})
 				break
 			}
-			// Handle deletion of a draft firewall rule created earlier in this same batch (or stale draft-fw-* ID).
+			// Handle deletion of a draft firewall rule created earlier in this same batch (exact key match only).
 			if strings.HasPrefix(rawRuleID, "draft-") {
 				info, ok := draftFwByKey[rawRuleID]
 				if ok {
 					delete(draftFwByKey, rawRuleID)
-				} else if len(draftFwQueue) > 0 {
-					info = draftFwQueue[0]
-					draftFwQueue = draftFwQueue[1:]
-					ok = true
+				} else {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("暂存的宿主机防火墙规则 %s 不存在或已取消，跳过删除", rawRuleID))
+					deletedManualRules[rawRuleID] = struct{}{}
+					res.Changes = append(res.Changes, TopologyDiffItem{
+						Index:   idx + 1,
+						Kind:    kind,
+						Summary: "跳过未匹配的暂存宿主机防火墙规则",
+						Detail:  rawRuleID,
+					})
+					break
 				}
-				if ok && !req.DryRun && info.realID != "" {
+				if !req.DryRun && info.realID != "" {
 					if _, err := s.db.ExecContext(ctx, `DELETE FROM firewall_rules WHERE id = ?`, info.realID); err != nil {
 						return nil, err
 					}
@@ -1185,9 +1283,10 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 				})
 				break
 			}
-			var nodeUUID, origin, port string
-			err := s.db.QueryRowContext(ctx, `SELECT node_uuid, origin, port FROM firewall_rules WHERE id = ?`, rawRuleID).
-				Scan(&nodeUUID, &origin, &port)
+			var nodeUUID, origin, protocol, port, comment string
+			var priority int
+			err := s.db.QueryRowContext(ctx, `SELECT node_uuid, origin, protocol, port, priority, comment FROM firewall_rules WHERE id = ?`, rawRuleID).
+				Scan(&nodeUUID, &origin, &protocol, &port, &priority, &comment)
 			if errors.Is(err, sql.ErrNoRows) {
 				deletedManualRules[rawRuleID] = struct{}{}
 				res.Warnings = append(res.Warnings, fmt.Sprintf("宿主机防火墙规则 %s 已不存在，将自动跳过删除", rawRuleID))
@@ -1204,6 +1303,13 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 			}
 			if origin == "inbound" || origin == "outbound" {
 				return nil, apierr.Conflict(apierr.CodeConflict, "linked inbound/outbound rules must be unlinked via inbound/outbound operations")
+			}
+			sshPort := 22
+			if srv, serr := s.loadServer(ctx, nodeUUID); serr == nil && srv.SSHPort > 0 {
+				sshPort = srv.SSHPort
+			}
+			if strings.EqualFold(origin, "ssh") || (strings.EqualFold(protocol, "tcp") && port == strconv.Itoa(sshPort)) || (priority == 1 && strings.Contains(strings.ToLower(comment), "ssh")) {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "SSH port rules must be managed exclusively under Tab 2 (/api/v1/firewall/ssh)")
 			}
 			deletedManualRules[rawRuleID] = struct{}{}
 			if !req.DryRun {

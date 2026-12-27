@@ -133,9 +133,15 @@ func formatNFTRuleLines(r wsproto.FirewallRuleSpec) []string {
 	portExpr := strings.TrimSpace(r.Port)
 	var l4Part string
 	if portExpr != "" && portExpr != "*" {
+		if err := georule.ValidatePortExpr(portExpr); err != nil {
+			return nil
+		}
 		l4Part = fmt.Sprintf("%s dport %s", r.Protocol, portExpr)
 	} else {
 		l4Part = "meta l4proto " + r.Protocol
+	}
+	if r.Protocol != "tcp" && r.Protocol != "udp" {
+		return nil
 	}
 
 	commentSuffix := ""
@@ -179,13 +185,21 @@ func formatNFTRuleLines(r wsproto.FirewallRuleSpec) []string {
 	var srcPart string
 	if r.Stack == "v4" {
 		if r.Source != "" {
-			srcPart = "ip saddr " + r.Source
+			pfx, err := netip.ParsePrefix(r.Source)
+			if err != nil || !pfx.Addr().Is4() {
+				return nil
+			}
+			srcPart = "ip saddr " + pfx.Masked().String()
 		} else {
 			srcPart = "meta nfproto ipv4"
 		}
 	} else {
 		if r.Source != "" {
-			srcPart = "ip6 saddr " + r.Source
+			pfx, err := netip.ParsePrefix(r.Source)
+			if err != nil || !pfx.Addr().Is6() {
+				return nil
+			}
+			srcPart = "ip6 saddr " + pfx.Masked().String()
 		} else {
 			srcPart = "meta nfproto ipv6"
 		}
@@ -258,10 +272,17 @@ func BuildWindowsNetshCommands(p wsproto.FirewallApplyPayload) [][]string {
 			"protocol=" + r.Protocol,
 		}
 		if r.Port != "" && r.Port != "*" {
+			if err := georule.ValidatePortExpr(r.Port); err != nil {
+				continue
+			}
 			args = append(args, "localport="+r.Port)
 		}
 		if r.Source != "" {
-			args = append(args, "remoteip="+r.Source)
+			pfx, err := netip.ParsePrefix(r.Source)
+			if err != nil {
+				continue
+			}
+			args = append(args, "remoteip="+pfx.Masked().String())
 		}
 		cmds = append(cmds, args)
 	}
