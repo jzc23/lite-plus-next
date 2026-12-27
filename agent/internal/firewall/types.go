@@ -131,6 +131,13 @@ func ValidateAndNormalizePayload(p wsproto.FirewallApplyPayload) (wsproto.Firewa
 		if r.Stack != "v4" && r.Stack != "v6" {
 			return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid rule stack %q", r.Stack))
 		}
+		r.Port = strings.TrimSpace(r.Port)
+		if r.Port == "" {
+			r.Port = "*"
+		}
+		if err := georule.ValidatePortExpr(r.Port); err != nil {
+			return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid rule port %q: %v", r.Port, err))
+		}
 		if len([]rune(r.Comment)) > MaxCommentLen {
 			return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("rule comment exceeds %d chars", MaxCommentLen))
 		}

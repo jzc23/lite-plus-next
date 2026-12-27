@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -132,6 +133,16 @@ func (m *Manager) Apply(ctx context.Context, raw wsproto.FirewallApplyPayload) (
 	geoSets, err := loadGeoSets(ctx, m.layout.GeodataDir(), norm, nil)
 	if err != nil {
 		return wsproto.GenericAckResponse{}, fmt.Errorf("load firewall geoip sets: %w", err)
+	}
+	for _, r := range norm.Rules {
+		if !r.Enabled || strings.ToLower(strings.TrimSpace(r.SourceKind)) != "geoip_not" || strings.ToLower(strings.TrimSpace(r.Action)) != "allow" {
+			continue
+		}
+		code := strings.ToLower(strings.TrimSpace(r.SourceRef))
+		gs := geoSets[code]
+		if (r.Stack == "v4" && len(gs.V4) == 0) || (r.Stack == "v6" && len(gs.V6) == 0) {
+			return wsproto.GenericAckResponse{}, fmt.Errorf("refusing geoip_not allow rule for %q (%s): resolved GeoIP set is empty (would fail open)", code, r.Stack)
+		}
 	}
 	script := RenderNFTablesScriptWithGeoSets(norm, geoSets)
 

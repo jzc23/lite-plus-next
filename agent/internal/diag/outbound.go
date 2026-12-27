@@ -29,6 +29,7 @@ import (
 	confserial "github.com/xtls/xray-core/infra/conf/serial"
 
 	"github.com/lite-plus/lite-plus-next/agent/internal/proxy"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -56,6 +57,10 @@ var supportedOutboundProtocols = map[string]struct{}{
 // probe through an in-memory sing-box / xray-core outbound tunnel, returning egress_ip
 // when available and one of the 8 standardized error_category values on failure.
 func RunOutboundProbe(ctx context.Context, req wsproto.ProxyOutboundProbeRequest) wsproto.ProxyOutboundProbeResponse {
+	return runOutboundProbe(ctx, req, false)
+}
+
+func runOutboundProbe(ctx context.Context, req wsproto.ProxyOutboundProbeRequest, allowLoopbackForTest bool) wsproto.ProxyOutboundProbeResponse {
 	proto := strings.ToLower(strings.TrimSpace(req.Outbound.Protocol))
 	if proto == "" {
 		proto = "freedom"
@@ -79,6 +84,16 @@ func RunOutboundProbe(ctx context.Context, req wsproto.ProxyOutboundProbeRequest
 
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	if !allowLoopbackForTest {
+		if _, err := netguard.ValidateURL(probeCtx, testURL, nil); err != nil {
+			return wsproto.ProxyOutboundProbeResponse{
+				OK:            false,
+				ErrorCategory: wsproto.ProbeErrHTTPTimeout,
+				ErrorDetail:   fmt.Sprintf("probe test_url rejected: %v", err),
+			}
+		}
+	}
 
 	var tcpRTT *float64
 	if proto != "freedom" && proto != "direct" {
@@ -133,6 +148,9 @@ func RunOutboundProbe(ctx context.Context, req wsproto.ProxyOutboundProbeRequest
 			ErrorDetail:   err.Error(),
 		}
 	}
+	if !allowLoopbackForTest && (proto == "freedom" || proto == "direct") {
+		dialFn = netguard.DialValidatedContext(&net.Dialer{Timeout: timeout}, nil)
+	}
 
 	tr := &http.Transport{
 		DialContext:           dialFn,
@@ -173,6 +191,9 @@ func RunOutboundProbe(ctx context.Context, req wsproto.ProxyOutboundProbeRequest
 			ErrorDetail:   err.Error(),
 		}
 	}
+	if !allowLoopbackForTest && (proto == "freedom" || proto == "direct") {
+		dialFn = netguard.DialValidatedContext(&net.Dialer{Timeout: timeout}, nil)
+	}
 	httpVal := round2(float64(time.Since(tHTTP).Microseconds()) / 1000.0)
 	httpRTT := &httpVal
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -190,7 +211,7 @@ func RunOutboundProbe(ctx context.Context, req wsproto.ProxyOutboundProbeRequest
 
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
 	egressIP := extractEgressIP(resp.Header, bodyBytes)
-	if ok && egressIP == "" && !isLoopbackURL(testURL) {
+	if ok && egressIP == "" && (!allowLoopbackForTest || !isLoopbackURL(testURL)) {
 		egressIP = bestEffortProbeEgressIP(probeCtx, client)
 	}
 

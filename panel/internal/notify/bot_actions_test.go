@@ -3,8 +3,10 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -549,5 +551,27 @@ func TestTelegramBotMenuAutoDelete(t *testing.T) {
 	mu.Unlock()
 	if !has777 {
 		t.Fatalf("expected bot menu msg 777 deleted after idle TTL, deleted=%v", deleted)
+	}
+}
+
+func TestRedactTelegramErrAndProductionHTTPSValidation(t *testing.T) {
+	tok := "123456:SECRET_BOT_TOKEN"
+	urlErr := &url.Error{
+		Op:  "Get",
+		URL: "https://api.telegram.org/bot" + tok + "/getUpdates?offset=1",
+		Err: errors.New("connection reset"),
+	}
+	redacted := redactTelegramErr(urlErr, tok)
+	if redacted == nil || strings.Contains(redacted.Error(), tok) {
+		t.Fatalf("expected bot token redacted from url.Error, got %v", redacted)
+	}
+
+	store, keys, _ := setupNotifyTest(t)
+	prodSvc := NewService(store.DB, keys)
+	if err := prodSvc.validateAPIBaseURL(context.Background(), "http://api.telegram.org"); err == nil {
+		t.Fatal("expected production validateAPIBaseURL to reject http://")
+	}
+	if err := prodSvc.validateAPIBaseURL(context.Background(), "https://127.0.0.1"); err == nil {
+		t.Fatal("expected production validateAPIBaseURL to reject loopback IP")
 	}
 }

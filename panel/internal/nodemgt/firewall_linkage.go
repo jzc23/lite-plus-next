@@ -369,6 +369,16 @@ func (s *Service) syncInboundFirewall(ctx context.Context, inb *Inbound, srv *se
 				}
 
 				// 4. Dynamic GeoData rules (strictly AFTER explicit whitelists so whitelisted relays are never dropped).
+				// Emit all excludes as positive geoip+deny FIRST (no implicit catch-all accept), so multiple excludes
+				// and include+exclude combinations never shadow later rules or fail open.
+				for _, gr := range inb.FirewallGeoRules {
+					if gr.Mode == "exclude" {
+						comment := fmt.Sprintf("入站 %s · GeoIP排除 !geoip:%s · %s/%s · %s", inb.Name, gr.Code, portStr, proto, stack)
+						if err := insertRule("inbound", "", "", "deny", proto, "", "geoip", gr.Code, stack, comment); err != nil {
+							return err
+						}
+					}
+				}
 				for _, gr := range inb.FirewallGeoRules {
 					if gr.Mode == "include" {
 						comment := fmt.Sprintf("入站 %s · GeoIP放行 geoip:%s · %s/%s · %s", inb.Name, gr.Code, portStr, proto, stack)
@@ -377,22 +387,16 @@ func (s *Service) syncInboundFirewall(ctx context.Context, inb *Inbound, srv *se
 						}
 					}
 				}
-				for _, gr := range inb.FirewallGeoRules {
-					if gr.Mode == "exclude" {
-						comment := fmt.Sprintf("入站 %s · GeoIP排除 !geoip:%s · %s/%s · %s", inb.Name, gr.Code, portStr, proto, stack)
-						if err := insertRule("inbound", "", "", "allow", proto, "", "geoip_not", gr.Code, stack, comment); err != nil {
-							return err
-						}
-					}
-				}
 
-				// 5. Tail rule: public allow-all OR catch-all [deny-others] (skipped if geoip_not already emits catch-all accept).
-				if inb.FirewallPublic {
+				// 5. Single deterministic tail rule:
+				// - Public OR exclude-only (no whitelist & no include): allow remaining traffic.
+				// - Otherwise (has whitelist or include): deny remaining traffic [deny-others].
+				if inb.FirewallPublic || (!hasAnyWhitelist && !hasIncludeGeo && hasExcludeGeo) {
 					comment := fmt.Sprintf("入站 %s · %s · %s/%s · %s", inb.Name, inb.Protocol, portStr, proto, stack)
 					if err := insertRule("inbound", "", "", "allow", proto, "", "any", "", stack, comment); err != nil {
 						return err
 					}
-				} else if !hasExcludeGeo && (hasAnyWhitelist || hasIncludeGeo) {
+				} else if hasAnyWhitelist || hasIncludeGeo {
 					denyComment := fmt.Sprintf("入站 %s · %s · %s/%s · %s [deny-others]", inb.Name, inb.Protocol, portStr, proto, stack)
 					if err := insertRule("inbound", "", "", "deny", proto, "", "any", "", stack, denyComment); err != nil {
 						return err

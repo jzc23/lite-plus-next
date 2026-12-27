@@ -280,6 +280,9 @@ func extractBinarySRSIPRanges(data []byte) ([]SRSIPRange, error) {
 	return out, nil
 }
 
+const maxTotalSRSRanges = 2_000_000
+const minBytesPerSRSIPRange = 10
+
 func readSRSRuleForIP(r *bytes.Reader, version uint8, out *[]SRSIPRange, depth int) error {
 	if depth > 16 {
 		return errors.New("srs logical rule nesting too deep")
@@ -352,6 +355,9 @@ func readSRSDefaultRuleForIP(r *bytes.Reader, version uint8, out *[]SRSIPRange) 
 			if err != nil {
 				return err
 			}
+			if len(*out)+len(rgs) > maxTotalSRSRanges {
+				return errors.New("srs total ipset range count exceeds limit")
+			}
 			*out = append(*out, rgs...)
 		case srsItemNetworkType:
 			cnt, err := binary.ReadUvarint(r)
@@ -370,6 +376,9 @@ func readSRSDefaultRuleForIP(r *bytes.Reader, version uint8, out *[]SRSIPRange) 
 			cnt, err := binary.ReadUvarint(r)
 			if err != nil {
 				return err
+			}
+			if cnt > 1024 {
+				return errors.New("network_interface_addrs slice too large")
 			}
 			for i := uint64(0); i < cnt; i++ {
 				if _, err := r.ReadByte(); err != nil {
@@ -401,10 +410,17 @@ func readSRSIPSet(r *bytes.Reader) ([]SRSIPRange, error) {
 	if err := binary.Read(r, binary.BigEndian, &length); err != nil {
 		return nil, err
 	}
-	if length > 2_000_000 {
+	if length > maxTotalSRSRanges {
 		return nil, errors.New("srs ipset range count exceeds limit")
 	}
-	out := make([]SRSIPRange, 0, length)
+	if length > uint64(r.Len())/minBytesPerSRSIPRange {
+		return nil, errors.New("srs ipset range count exceeds remaining payload size")
+	}
+	initCap := length
+	if initCap > 4096 {
+		initCap = 4096
+	}
+	out := make([]SRSIPRange, 0, initCap)
 	for i := uint64(0); i < length; i++ {
 		from, err := readSRSIPBytes(r)
 		if err != nil {

@@ -115,3 +115,81 @@ func TestDynamicGeoIPNFTablesRenderingAndOrder(t *testing.T) {
 		t.Fatalf("rule order invalid: wl=%d dropCN=%d acceptAll=%d\n%s", idxWL, idxDropCN, idxAcceptAll, script)
 	}
 }
+
+func TestFirewallRejectsInjectedPortAndEmptyGeoIPNot(t *testing.T) {
+	_, err := ValidateAndNormalizePayload(wsproto.FirewallApplyPayload{
+		Revision: 1,
+		SSHPort:  22,
+		Rules: []wsproto.FirewallRuleSpec{
+			{
+				ID:       "r-inj",
+				Action:   "allow",
+				Protocol: "tcp",
+				Port:     "80 accept\n        tcp dport 22 accept\n        #",
+				Stack:    "v4",
+				Enabled:  true,
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected ValidateAndNormalizePayload to reject injected port expression")
+	}
+
+	// Defense-in-depth at renderer level.
+	if lines := formatNFTRuleLines(wsproto.FirewallRuleSpec{
+		Action:   "allow",
+		Protocol: "tcp",
+		Port:     "443\naccept",
+		Stack:    "v4",
+	}); len(lines) != 0 {
+		t.Fatalf("expected formatNFTRuleLines to drop invalid port rule, got %v", lines)
+	}
+
+	// Empty GeoIP set for geoip_not allow must fail closed instead of emitting catch-all accept.
+	dir := t.TempDir()
+	layout := agentrt.NewLayout(dir)
+	if err := layout.EnsureDirs(); err != nil {
+		t.Fatalf("ensure dirs: %v", err)
+	}
+	geoDir := filepath.Join(layout.GeodataDir(), "srs", "geoip")
+	if err := os.MkdirAll(geoDir, 0o750); err != nil {
+		t.Fatalf("mkdir geoip: %v", err)
+	}
+	// IPv4-only SRS file referenced by a v6 geoip_not rule -> empty V6 set!
+	if err := os.WriteFile(filepath.Join(geoDir, "v4only.srs"), []byte(`{"version":1,"rules":[{"ip_cidr":["1.2.3.0/24"]}]}`), 0o640); err != nil {
+		t.Fatalf("write v4only.srs: %v", err)
+	}
+	bk := &mockBackend{kind: BackendNFTables}
+	mgr := NewManager(Config{Layout: layout, Backend: bk})
+	_, err = mgr.Apply(context.Background(), wsproto.FirewallApplyPayload{
+		Revision: 3,
+		SSHPort:  22,
+		Rules: []wsproto.FirewallRuleSpec{
+			{
+				ID:         "r-empty-v6",
+				Action:     "allow",
+				Protocol:   "tcp",
+				Port:       "443",
+				SourceKind: "geoip_not",
+				SourceRef:  "v4only",
+				Stack:      "v6",
+				Priority:   100,
+				Enabled:    true,
+			},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected geoip_not allow rule with empty v6 set to fail closed")
+	}
+
+	// Remote SRS download with enforceSafe=true must reject http://, private IPs, and empty SHA256.
+	if err := downloadSRSAsset(context.Background(), nil, "http://1.1.1.1/cn.srs", filepath.Join(geoDir, "x.srs"), "deadbeef", true); err == nil {
+		t.Fatal("expected http:// geoip download to be rejected")
+	}
+	if err := downloadSRSAsset(context.Background(), nil, "https://127.0.0.1/cn.srs", filepath.Join(geoDir, "x.srs"), "deadbeef", true); err == nil {
+		t.Fatal("expected loopback geoip download to be rejected")
+	}
+	if err := downloadSRSAsset(context.Background(), nil, "https://1.1.1.1/cn.srs", filepath.Join(geoDir, "x.srs"), "", true); err == nil {
+		t.Fatal("expected geoip download without sha256 to be rejected")
+	}
+}
