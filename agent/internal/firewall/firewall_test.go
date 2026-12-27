@@ -213,3 +213,62 @@ func TestWatchdogAutoRollbackBootFileSSHTempAndTamperSelfHeal(t *testing.T) {
 		t.Fatalf("expected 1 tamper event, got %d", tamperEvents)
 	}
 }
+
+func TestICMPv6EssentialRulesBeforeDefaultDenyNFT(t *testing.T) {
+	p, err := ValidateAndNormalizePayload(wsproto.FirewallApplyPayload{
+		Revision:            1,
+		DefaultDenyV4:       true,
+		BlockPingV4:         true,
+		SSHPort:             22,
+		SSHWhitelistEnabled: false,
+	})
+	if err != nil {
+		t.Fatalf("ValidateAndNormalizePayload failed: %v", err)
+	}
+	script := RenderNFTablesScript(p)
+
+	errRule := `icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept comment "allow-icmpv6-errors"`
+	ndpRule := `icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect } ip6 hoplimit 255 accept comment "allow-icmpv6-ndp"`
+	denyV6 := `meta nfproto ipv6 drop comment "default-deny-v6"`
+	blockPingV6 := `icmpv6 type echo-request drop comment "block-ping-v6"`
+
+	errIdx := strings.Index(script, errRule)
+	if errIdx < 0 {
+		t.Fatalf("missing ICMPv6 error rule %q in nftables script:\n%s", errRule, script)
+	}
+	if strings.Contains(errRule, "hoplimit 255") || strings.Contains(errRule, "echo-request") {
+		t.Fatalf("ICMPv6 error rule must not restrict hoplimit or match echo-request: %q", errRule)
+	}
+	ndpIdx := strings.Index(script, ndpRule)
+	if ndpIdx < 0 {
+		t.Fatalf("missing ICMPv6 NDP rule %q in nftables script:\n%s", ndpRule, script)
+	}
+	if strings.Contains(ndpRule, "echo-request") {
+		t.Fatalf("ICMPv6 NDP rule must not match echo-request: %q", ndpRule)
+	}
+	denyIdx := strings.Index(script, denyV6)
+	if denyIdx < 0 {
+		t.Fatalf("missing default-deny-v6 rule in nftables script:\n%s", script)
+	}
+	if errIdx >= denyIdx || ndpIdx >= denyIdx {
+		t.Fatalf("expected ICMPv6 error (%d) and NDP (%d) rules strictly before default-deny-v6 (%d):\n%s",
+			errIdx, ndpIdx, denyIdx, script)
+	}
+	if !strings.Contains(script, blockPingV6) {
+		t.Fatalf("expected block-ping-v6 rule %q to remain when BlockPingV6 is true:\n%s", blockPingV6, script)
+	}
+	// Verify the established,related line immediately precedes the essential ICMPv6 rules
+	estIdx := strings.Index(script, "ct state established,related accept")
+	if estIdx < 0 || errIdx <= estIdx || ndpIdx <= estIdx {
+		t.Fatalf("expected ICMPv6 rules after ct state established,related accept:\n%s", script)
+	}
+	// Verify none of the allow-icmpv6 lines match hoplimit 255 on errors or echo-request
+	for _, line := range strings.Split(script, "\n") {
+		if strings.Contains(line, `comment "allow-icmpv6-errors"`) && strings.Contains(line, "hoplimit 255") {
+			t.Fatalf("allow-icmpv6-errors line must not contain hoplimit 255: %q", line)
+		}
+		if strings.Contains(line, "allow-icmpv6-") && strings.Contains(line, "echo-request") {
+			t.Fatalf("allow-icmpv6 rule must not allow echo-request: %q", line)
+		}
+	}
+}

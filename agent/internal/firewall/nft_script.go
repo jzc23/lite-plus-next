@@ -50,6 +50,11 @@ func RenderNFTablesScriptWithGeoSets(p wsproto.FirewallApplyPayload, geoSets map
 	b.WriteString("        iif lo accept\n")
 	b.WriteString("        ct state established,related accept\n")
 
+	// Essential RFC 4890 ICMPv6 rules: error messages have no hop-limit restriction
+	// (sent by remote routers), while NDP messages require hop limit 255.
+	b.WriteString("        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept comment \"allow-icmpv6-errors\"\n")
+	b.WriteString("        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, nd-redirect } ip6 hoplimit 255 accept comment \"allow-icmpv6-ndp\"\n")
+
 	// Priority-1 manual SSH port protection (Spec Section 3.1 & 7.4).
 	sshPort := p.SSHPort
 	if sshPort <= 0 {

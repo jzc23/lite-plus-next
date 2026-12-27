@@ -128,3 +128,81 @@ func TestManager_PolicyAwareBackend_WatchdogRollbackAndSSHTemp(t *testing.T) {
 		t.Fatalf("expected PolicyAwareBackend ApplySSHTempPolicy, got ack=%+v reqs=%d err=%v", sshAck, len(mb.sshReqs), err)
 	}
 }
+
+func TestRenderIPTablesScripts_ICMPv6EssentialRules(t *testing.T) {
+	payload := wsproto.FirewallApplyPayload{
+		DefaultDenyV4: true,
+		DefaultDenyV6: true,
+		BlockPingV4:   true,
+		BlockPingV6:   true,
+		SSHPort:       22,
+	}
+
+	v4, v6 := RenderIPTablesScripts(payload)
+
+	if strings.Contains(v4, "ipv6-icmp") {
+		t.Fatalf("v4 iptables script must not contain ipv6-icmp rules:\n%s", v4)
+	}
+
+	denyIdx := strings.Index(v6, "-A LITEPLUS_INPUT -j DROP")
+	if denyIdx < 0 {
+		t.Fatalf("missing default-deny rule in v6 ip6tables script:\n%s", v6)
+	}
+
+	estIdx := strings.Index(v6, "-A LITEPLUS_INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT")
+	if estIdx < 0 {
+		t.Fatalf("missing established,related rule in v6 ip6tables script:\n%s", v6)
+	}
+
+	errorRules := []string{
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type destination-unreachable -j ACCEPT",
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type packet-too-big -j ACCEPT",
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type time-exceeded -j ACCEPT",
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type parameter-problem -j ACCEPT",
+	}
+	for _, rule := range errorRules {
+		idx := strings.Index(v6, rule)
+		if idx < 0 {
+			t.Fatalf("v6 ip6tables script missing ICMPv6 error rule %q:\n%s", rule, v6)
+		}
+		if idx <= estIdx || idx >= denyIdx {
+			t.Fatalf("expected ICMPv6 error rule %q between established,related (%d) and DROP (%d), got %d:\n%s",
+				rule, estIdx, denyIdx, idx, v6)
+		}
+	}
+
+	// Ensure none of the error type lines contain --hl-eq 255
+	for _, line := range strings.Split(v6, "\n") {
+		for _, typ := range []string{"destination-unreachable", "packet-too-big", "time-exceeded", "parameter-problem"} {
+			if strings.Contains(line, "--icmpv6-type "+typ) && strings.Contains(line, "--hl-eq 255") {
+				t.Fatalf("ICMPv6 error rule must not require --hl-eq 255: %q", line)
+			}
+		}
+		if strings.Contains(line, "echo-request") && strings.Contains(line, "-j ACCEPT") {
+			t.Fatalf("ICMPv6 echo-request must not be accepted: %q", line)
+		}
+	}
+
+	ndpRules := []string{
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type neighbor-solicitation -m hl --hl-eq 255 -j ACCEPT",
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type neighbor-advertisement -m hl --hl-eq 255 -j ACCEPT",
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type router-solicitation -m hl --hl-eq 255 -j ACCEPT",
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type router-advertisement -m hl --hl-eq 255 -j ACCEPT",
+		"-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type redirect -m hl --hl-eq 255 -j ACCEPT",
+	}
+	for _, rule := range ndpRules {
+		idx := strings.Index(v6, rule)
+		if idx < 0 {
+			t.Fatalf("v6 ip6tables script missing ICMPv6 NDP rule %q:\n%s", rule, v6)
+		}
+		if idx <= estIdx || idx >= denyIdx {
+			t.Fatalf("expected ICMPv6 NDP rule %q between established,related (%d) and DROP (%d), got %d:\n%s",
+				rule, estIdx, denyIdx, idx, v6)
+		}
+	}
+
+	blockPingV6 := "-A LITEPLUS_INPUT -p ipv6-icmp --icmpv6-type echo-request -j DROP"
+	if !strings.Contains(v6, blockPingV6) {
+		t.Fatalf("expected block-ping-v6 rule %q in v6 ip6tables script:\n%s", blockPingV6, v6)
+	}
+}
