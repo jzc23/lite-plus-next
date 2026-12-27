@@ -91,7 +91,7 @@ esac
 AGENT_ASSET="lite-agent-linux-${GOARCH}"
 USE_OFFICIAL_CHECKSUM="0"
 if [ -z "$DOWNLOAD_URL" ]; then
-  DOWNLOAD_URL="https://github.com/xiaoyonghaoe/lite-plus-next/releases/latest/download/${AGENT_ASSET}"
+  DOWNLOAD_URL="https://github.com/jzc23/lite-plus-next/releases/latest/download/${AGENT_ASSET}"
   USE_OFFICIAL_CHECKSUM="1"
 fi
 
@@ -104,7 +104,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 if [ "$USE_OFFICIAL_CHECKSUM" = "1" ]; then
-  curl -fsSL "https://github.com/xiaoyonghaoe/lite-plus-next/releases/latest/download/checksums.txt" -o "${TMP_DIR}/checksums.txt" || {
+  curl -fsSL "https://github.com/jzc23/lite-plus-next/releases/latest/download/checksums.txt" -o "${TMP_DIR}/checksums.txt" || {
     echo "ERROR: failed to download checksums.txt; aborting unverified install" >&2
     exit 1
   }
@@ -342,7 +342,7 @@ mkdir -p "$INSTALL_DIR"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 AGENT_ASSET="lite-agent-darwin-${GOARCH}"
-curl -fsSL "https://github.com/xiaoyonghaoe/lite-plus-next/releases/latest/download/checksums.txt" -o "${TMP_DIR}/checksums.txt" || {
+curl -fsSL "https://github.com/jzc23/lite-plus-next/releases/latest/download/checksums.txt" -o "${TMP_DIR}/checksums.txt" || {
   echo "ERROR: failed to download checksums.txt; aborting unverified install" >&2
   exit 1
 }
@@ -351,7 +351,7 @@ if [ -z "$EXPECTED_SHA256" ]; then
   echo "ERROR: checksums.txt missing entry for ${AGENT_ASSET}; aborting install" >&2
   exit 1
 fi
-curl -fsSL "https://github.com/xiaoyonghaoe/lite-plus-next/releases/latest/download/${AGENT_ASSET}" -o "${TMP_DIR}/${AGENT_ASSET}"
+curl -fsSL "https://github.com/jzc23/lite-plus-next/releases/latest/download/${AGENT_ASSET}" -o "${TMP_DIR}/${AGENT_ASSET}"
 ACTUAL_SHA256="$(shasum -a 256 "${TMP_DIR}/${AGENT_ASSET}" | awk '{print $1}')"
 if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
   echo "ERROR: SHA256 mismatch for ${AGENT_ASSET} (expected=${EXPECTED_SHA256} actual=${ACTUAL_SHA256})" >&2
@@ -394,7 +394,7 @@ func renderPublicWindowsInstallScript() string {
 		"        [Parameter(Mandatory=$true)][string]$Token,\n" +
 		"        [string]$ServiceName = \"lite-plus-agent\",\n" +
 		"        [string]$DataDir = \"C:\\ProgramData\\lite-plus-agent\",\n" +
-		"        [string]$DownloadUrl = \"https://github.com/xiaoyonghaoe/lite-plus-next/releases/latest/download/lite-agent-windows-amd64.exe\"\n" +
+		"        [string]$DownloadUrl = \"https://github.com/jzc23/lite-plus-next/releases/latest/download/lite-agent-windows-amd64.exe\"\n" +
 		"    )\n" +
 		"    $HostPath = ($Panel -replace '^[a-zA-Z]+://', '').TrimEnd('/') -replace '/api/agent/ws$', ''\n" +
 		"    $WsEndpoint = \"wss://$HostPath/api/agent/ws\"\n" +
