@@ -172,9 +172,15 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SetPasswordEnabledResponse"
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "401":
+          $ref: "#/components/responses/ApiErrorResponse"
         "403":
           $ref: "#/components/responses/ApiErrorResponse"
         "409":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "429":
           $ref: "#/components/responses/ApiErrorResponse"
 
   /api/v1/auth/username:

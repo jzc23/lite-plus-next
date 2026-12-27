@@ -230,20 +230,21 @@ func normalizeHostPort(scheme, rawHost string) (string, bool) {
 	return net.JoinHostPort(hostname, port), true
 }
 
-func (s *Server) csrfSameOriginMiddleware(next http.Handler) http.Handler {
-	allowedOrigins := make(map[string]struct{}, len(s.cfg.CORSAllowedOrigins))
-	for _, raw := range s.cfg.CORSAllowedOrigins {
+func buildAllowedOriginSet(origins []string) map[string]struct{} {
+	allowed := make(map[string]struct{}, len(origins))
+	for _, raw := range origins {
 		if scheme, hp, ok := normalizeOriginKey(raw); ok {
-			allowedOrigins[scheme+"://"+hp] = struct{}{}
+			allowed[scheme+"://"+hp] = struct{}{}
 		}
 	}
+	return allowed
+}
+
+func (s *Server) csrfSameOriginMiddleware(next http.Handler) http.Handler {
+	allowedOrigins := buildAllowedOriginSet(s.cfg.CORSAllowedOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions:
-			next.ServeHTTP(w, r)
-			return
-		}
-		if r.URL.Path == "/api/agent/ws" && r.Method == http.MethodGet {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -252,29 +253,35 @@ func (s *Server) csrfSameOriginMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-		if sfs == "cross-site" || sfs == "same-site" {
-			apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "cross-site request rejected"))
-			return
-		}
-
-		if rawOrigin := strings.TrimSpace(r.Header.Get("Origin")); rawOrigin != "" {
+		rawOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+		originTrusted := false
+		if rawOrigin != "" {
 			oScheme, oHostPort, ok := normalizeOriginKey(rawOrigin)
 			if !ok {
 				apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "invalid Origin header"))
 				return
 			}
-			_, inWhitelist := allowedOrigins[oScheme+"://"+oHostPort]
-			if !inWhitelist {
+			if _, inWhitelist := allowedOrigins[oScheme+"://"+oHostPort]; inWhitelist {
+				originTrusted = true
+			} else {
 				if r.TLS != nil && oScheme != "https" {
 					apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "origin scheme mismatch"))
 					return
 				}
-				rHostPort, rOk := normalizeHostPort(oScheme, r.Host)
-				if !rOk || rHostPort != oHostPort {
+				if rHostPort, rOk := normalizeHostPort(oScheme, r.Host); rOk && rHostPort == oHostPort {
+					originTrusted = true
+				} else {
 					apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "origin does not match request host"))
 					return
 				}
+			}
+		}
+
+		if !originTrusted {
+			sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+			if sfs == "cross-site" || sfs == "same-site" {
+				apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "cross-site request rejected"))
+				return
 			}
 		}
 
@@ -297,19 +304,18 @@ func (s *Server) csrfSameOriginMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
-	allowed := make(map[string]struct{}, len(s.cfg.CORSAllowedOrigins))
-	for _, origin := range s.cfg.CORSAllowedOrigins {
-		allowed[origin] = struct{}{}
-	}
+	allowed := buildAllowedOriginSet(s.cfg.CORSAllowedOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
-			if _, ok := allowed[origin]; ok {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Lite-Client, X-Passkey-Challenge-ID, Idempotency-Key")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				w.Header().Set("Vary", "Origin")
+			if scheme, hp, ok := normalizeOriginKey(origin); ok {
+				if _, match := allowed[scheme+"://"+hp]; match {
+					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
+					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Lite-Client, X-Passkey-Challenge-ID, Idempotency-Key")
+					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+					w.Header().Set("Vary", "Origin")
+				}
 			}
 		}
 		if r.Method == http.MethodOptions {

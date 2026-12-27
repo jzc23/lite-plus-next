@@ -15,7 +15,10 @@ import (
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 )
 
-const maxAuthJSONBodyBytes int64 = 16 * 1024
+const (
+	maxAuthJSONBodyBytes    int64 = 16 * 1024
+	maxPasskeyJSONBodyBytes int64 = 64 * 1024
+)
 
 func decodeAuthJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxAuthJSONBodyBytes)
@@ -337,6 +340,7 @@ func (s *Server) handlePasskeyStepUpFinish(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	ip := auth.ClientIP(r)
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasskeyJSONBodyBytes)
 	if err := s.auth.FinishPasskeyStepUp(r.Context(), p.AdminID, p.SessionID, ip, challengeID, r); err != nil {
 		_ = s.audit.RecordMap(r.Context(), audit.Entry{
 			ActorType:    audit.ActorAdmin,
@@ -389,6 +393,7 @@ func (s *Server) handlePasskeyLoginFinish(w http.ResponseWriter, r *http.Request
 		return
 	}
 	ip := auth.ClientIP(r)
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasskeyJSONBodyBytes)
 	admin, err := s.auth.FinishDiscoverablePasskeyLogin(r.Context(), ip, challengeID, r)
 	if err != nil {
 		_ = s.audit.RecordMap(r.Context(), audit.Entry{
@@ -443,6 +448,7 @@ func (s *Server) handleListPasskeys(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePasskeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	var req passkeyBeginRegisterRequest
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthJSONBodyBytes)
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	challengeID, creation, err := s.auth.BeginPasskeyRegistration(r.Context(), p.AdminID, req.Name)
 	if err != nil {
@@ -465,6 +471,7 @@ func (s *Server) handlePasskeyRegisterFinish(w http.ResponseWriter, r *http.Requ
 		apierr.WriteError(w, apierr.BadRequest(apierr.CodeValidationFailed, "challenge_id is required").WithField("challenge_id"))
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPasskeyJSONBodyBytes)
 	summary, err := s.auth.FinishPasskeyRegistration(r.Context(), p.AdminID, challengeID, r)
 	if err != nil {
 		apierr.WriteError(w, err)
@@ -487,7 +494,7 @@ func (s *Server) handlePasskeyRename(w http.ResponseWriter, r *http.Request) {
 	p, _ := auth.PrincipalFromContext(r.Context())
 	id := r.PathValue("id")
 	var req passkeyRenameRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeAuthJSON(w, r, &req); err != nil {
 		apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
 		return
 	}
@@ -532,6 +539,16 @@ func (s *Server) handleSetPasswordEnabled(w http.ResponseWriter, r *http.Request
 	}
 	ip := auth.ClientIP(r)
 	if err := s.auth.CheckPasswordLoginToggleAuth(r.Context(), p.AdminID, p.SessionID, req.CurrentPassword, ip); err != nil {
+		_ = s.audit.RecordMap(r.Context(), audit.Entry{
+			ActorType:    audit.ActorAdmin,
+			ActorID:      p.AdminID,
+			ClientName:   p.ClientName,
+			Action:       "auth.password_login.update",
+			ResourceType: "admin",
+			ResourceID:   p.AdminID,
+			IP:           ip,
+			Status:       audit.StatusDenied,
+		}, map[string]any{"reason": safeAuditReason(err)})
 		apierr.WriteError(w, err)
 		return
 	}

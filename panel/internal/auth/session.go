@@ -88,6 +88,7 @@ type Service struct {
 
 	mu                 sync.Mutex
 	onLoginEvent       LoginEventHook
+	onSecurityEvent    func(ctx context.Context, ev SecurityEvent)
 	onActivity         func()
 	totpChallenges     map[string]pendingTOTPChallenge
 	webauthnChallenges map[string]pendingWebAuthn

@@ -5,12 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
-	"weak"
 
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
@@ -66,28 +63,11 @@ type RevokeSessionsResult struct {
 	CurrentRevoked bool  `json:"current_revoked"`
 }
 
-var (
-	securityEventHooksMu sync.RWMutex
-	securityEventHooks   = make(map[weak.Pointer[Service]]func(ctx context.Context, ev SecurityEvent))
-)
-
 // SetSecurityEventHook registers a callback invoked asynchronously on account security events.
 func (s *Service) SetSecurityEventHook(fn func(ctx context.Context, ev SecurityEvent)) {
-	wp := weak.Make(s)
-	securityEventHooksMu.Lock()
-	defer securityEventHooksMu.Unlock()
-	if fn == nil {
-		delete(securityEventHooks, wp)
-		return
-	}
-	if _, exists := securityEventHooks[wp]; !exists {
-		runtime.AddCleanup(s, func(key weak.Pointer[Service]) {
-			securityEventHooksMu.Lock()
-			delete(securityEventHooks, key)
-			securityEventHooksMu.Unlock()
-		}, wp)
-	}
-	securityEventHooks[wp] = fn
+	s.mu.Lock()
+	s.onSecurityEvent = fn
+	s.mu.Unlock()
 }
 
 // EmitSecurityEvent dispatches a security event asynchronously to the registered hook, if any.
@@ -96,10 +76,9 @@ func (s *Service) EmitSecurityEvent(ev SecurityEvent) {
 }
 
 func (s *Service) emitSecurityEvent(ev SecurityEvent) {
-	wp := weak.Make(s)
-	securityEventHooksMu.RLock()
-	fn := securityEventHooks[wp]
-	securityEventHooksMu.RUnlock()
+	s.mu.Lock()
+	fn := s.onSecurityEvent
+	s.mu.Unlock()
 	if fn == nil {
 		return
 	}
@@ -398,9 +377,9 @@ func (s *Service) ChangePassword(ctx context.Context, adminID, sessionID, curren
 			UPDATE admin_sessions
 			SET id = ?, token_hash = ?, ip = ?, user_agent = ?, last_seen_at = ?,
 			    expires_at = ?, idle_expires_at = ?, step_up_verified_at = NULL
-			WHERE id = ? AND admin_id = ?
+			WHERE id = ? AND admin_id = ? AND expires_at > ? AND idle_expires_at > ?
 		`, newSessID, newTokenHash, ip, truncateUTF8(userAgent, maxSessionUserAgentBytes), nowStr,
-			db.FormatUTC(absExp), db.FormatUTC(idleExp), sessionID, adminID)
+			db.FormatUTC(absExp), db.FormatUTC(idleExp), sessionID, adminID, nowStr, nowStr)
 		if err != nil {
 			return nil, fmt.Errorf("rotate current session: %w", err)
 		}

@@ -429,14 +429,29 @@ func TestCSRFSameOriginGuard(t *testing.T) {
 		t.Fatalf("expected default-port normalized Origin to pass CSRF, got 403: %s", rec.Body.String())
 	}
 
-	// Whitelisted CORS origin passes CSRF.
+	// Whitelisted CORS origin passes CSRF even when Sec-Fetch-Site is cross-site (F3).
 	req = httptest.NewRequest(http.MethodPost, "https://panel.local/api/v1/auth/logout", nil)
 	req.Host = "panel.local"
 	req.Header.Set("Origin", "https://console.example.com:443")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code == http.StatusForbidden {
-		t.Fatalf("expected whitelisted Origin to pass CSRF, got 403: %s", rec.Body.String())
+		t.Fatalf("expected whitelisted Origin with Sec-Fetch-Site: cross-site to pass CSRF, got 403: %s", rec.Body.String())
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "https://console.example.com:443" {
+		t.Fatalf("expected normalized CORS header echoed for whitelisted origin, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Non-whitelisted Origin with Sec-Fetch-Site: cross-site is still blocked with 403 (F3).
+	req = httptest.NewRequest(http.MethodPost, "https://panel.local/api/v1/auth/logout", nil)
+	req.Host = "panel.local"
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-whitelisted Origin with Sec-Fetch-Site: cross-site, got %d", rec.Code)
 	}
 
 	// Bearer token bypasses CSRF guard even with cross-site Origin.
@@ -549,6 +564,21 @@ func TestSEC06TOTPGatesMaxBytesAndLoginRulings(t *testing.T) {
 		t.Fatalf("expire step-up: %v", err)
 	}
 
+	// MaxBytesReader > 64 KiB rejected on /api/v1/auth/passkey/login/finish (F2).
+	resp, raw = doAPIReq(t, client, http.MethodPost, ts.URL+"/api/v1/auth/passkey/login/begin", nil, nil, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("passkey login begin failed: %d %s", resp.StatusCode, raw)
+	}
+	var pkBegin struct {
+		ChallengeID string `json:"challenge_id"`
+	}
+	_ = json.Unmarshal(raw, &pkBegin)
+	hugePK := `{"id":"` + strings.Repeat("a", 65*1024) + `"}`
+	resp, raw = doAPIReq(t, client, http.MethodPost, ts.URL+"/api/v1/auth/passkey/login/finish?challenge_id="+pkBegin.ChallengeID, hugePK, nil, "", nil)
+	if resp.StatusCode == http.StatusOK || (resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusRequestEntityTooLarge) {
+		t.Fatalf("expected oversized passkey/login/finish body rejected, got %d %s", resp.StatusCode, raw)
+	}
+
 	// SEC-06: password-login and totp/setup must reject with 403 AUTH_STEP_UP_REQUIRED.
 	resp, raw = doAPIReq(t, client, http.MethodPut, ts.URL+"/api/v1/auth/password-login", map[string]any{
 		"enabled":          false,
@@ -558,6 +588,14 @@ func TestSEC06TOTPGatesMaxBytesAndLoginRulings(t *testing.T) {
 	_ = json.Unmarshal(raw, &ae)
 	if resp.StatusCode != http.StatusForbidden || ae.Code != apierr.CodeAuthStepUpRequired {
 		t.Fatalf("expected 403 AUTH_STEP_UP_REQUIRED on password-login, got %d %s", resp.StatusCode, raw)
+	}
+	// F6: denied password-login toggle must emit denied audit without current_password.
+	pwLoginLogs, _, _ := auditSvc.List(ctx, audit.QueryFilter{Action: "auth.password_login.update", Status: audit.StatusDenied, Limit: 5})
+	if len(pwLoginLogs) == 0 {
+		t.Fatalf("expected denied audit log for password-login toggle")
+	}
+	if strings.Contains(string(pwLoginLogs[0].Detail), "StrongPass#2026") {
+		t.Fatalf("denied password-login audit must not leak current_password: %s", string(pwLoginLogs[0].Detail))
 	}
 
 	resp, raw = doAPIReq(t, client, http.MethodPost, ts.URL+"/api/v1/auth/totp/setup", nil, cookie, "", nil)
