@@ -59,6 +59,26 @@ func (s *Service) BeginTOTPSetup(ctx context.Context, adminID, username string) 
 			delete(s.pendingTOTPSecrets, id)
 		}
 	}
+	for len(s.pendingTOTPSecrets) >= maxChallengeEntries {
+		if _, exists := s.pendingTOTPSecrets[adminID]; exists && len(s.pendingTOTPSecrets) == maxChallengeEntries {
+			break
+		}
+		var oldestID string
+		var oldestExp time.Time
+		for id, p := range s.pendingTOTPSecrets {
+			if id == adminID {
+				continue
+			}
+			if oldestID == "" || p.ExpiresAt.Before(oldestExp) {
+				oldestID = id
+				oldestExp = p.ExpiresAt
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.pendingTOTPSecrets, oldestID)
+	}
 	s.pendingTOTPSecrets[adminID] = pendingTOTPSecret{
 		SecretEnc: enc,
 		ExpiresAt: now.Add(totpSetupTTL),
@@ -113,6 +133,7 @@ func (s *Service) ConfirmTOTPSetup(ctx context.Context, adminID, code string) er
 	if err != nil {
 		return fmt.Errorf("decrypt pending totp secret: %w", err)
 	}
+	defer clear(secretBytes)
 	matchedCounter, ok := matchTOTPWindow(string(secretBytes), trimmed, s.now())
 	if !ok {
 		return apierr.Unauthorized(apierr.CodeAuthTOTPInvalid, "invalid TOTP verification code").
@@ -192,6 +213,7 @@ func (s *Service) DisableTOTP(ctx context.Context, adminID string) error {
 	if err != nil {
 		return fmt.Errorf("disable totp: %w", err)
 	}
+	s.clearChallengesForAdmin(adminID)
 	return nil
 }
 
@@ -257,6 +279,7 @@ func (s *Service) verifyAndConsumeTOTP(ctx context.Context, adminID, rawCode str
 	if err != nil {
 		return fmt.Errorf("decrypt totp secret: %w", err)
 	}
+	defer clear(secretBytes)
 	secret := string(secretBytes)
 
 	matchedCounter, ok := matchTOTPWindow(secret, code, s.now())

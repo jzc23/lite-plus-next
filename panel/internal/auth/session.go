@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	SessionCookieName    = "lite_session"
-	totpChallengeTTL     = 3 * time.Minute
+	SessionCookieName   = "lite_session"
+	totpChallengeTTL    = 3 * time.Minute
+	maxChallengeEntries = 4096
 )
 
 // AdminInfo summarizes the authenticated administrator account.
@@ -177,7 +178,7 @@ func (s *Service) InitializeAdmin(ctx context.Context, username, password string
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidatePasswordPolicy(password); err != nil {
+	if err := ValidateNewPassword(password); err != nil {
 		return nil, err
 	}
 
@@ -368,6 +369,12 @@ func (s *Service) LoginWithPassword(ctx context.Context, username, password, ip,
 // CompleteTOTPLogin verifies the 6-digit TOTP code for a pending login challenge and issues a session
 // (with step-up marked freshly verified because TOTP was just proven).
 func (s *Service) CompleteTOTPLogin(ctx context.Context, challengeToken, code, ip string) (*LoginResult, error) {
+	if allowed, retryAfter := s.limiter.CheckLoginIPAllowed(ip); !allowed {
+		return nil, apierr.TooManyRequests(apierr.CodeAuthRateLimited,
+			fmt.Sprintf("too many failed login attempts from this IP, locked for %ds", int(retryAfter.Seconds()))).
+			WithSuggestion("wait 3 minutes before retrying")
+	}
+
 	ch, ok := s.peekTOTPChallenge(challengeToken)
 	if !ok {
 		return nil, apierr.Unauthorized(apierr.CodeAuthTOTPInvalid, "login TOTP challenge expired or invalid").
@@ -380,6 +387,7 @@ func (s *Service) CompleteTOTPLogin(ctx context.Context, challengeToken, code, i
 	}
 
 	if err := s.VerifyTOTP(ctx, ch.AdminID, code); err != nil {
+		s.limiter.RecordLoginIPFailure(ip)
 		if s.limiter.RecordLoginFailure(ip, ch.Username) {
 			s.EmitLoginEvent(ctx, LoginEvent{
 				Success:  false,
@@ -568,11 +576,12 @@ func (s *Service) TouchSession(ctx context.Context, sessionID string) (*SessionI
 	if newIdle.After(expiresAt) {
 		newIdle = expiresAt
 	}
+	nowStr := db.FormatUTC(now)
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE admin_sessions
 		SET last_seen_at = ?, idle_expires_at = ?
-		WHERE id = ?
-	`, db.FormatUTC(now), db.FormatUTC(newIdle), sessionID)
+		WHERE id = ? AND expires_at > ? AND idle_expires_at > ?
+	`, nowStr, db.FormatUTC(newIdle), sessionID, nowStr, nowStr)
 	if err != nil {
 		return nil, fmt.Errorf("touch session: %w", err)
 	}
@@ -605,9 +614,12 @@ func (s *Service) TouchSession(ctx context.Context, sessionID string) (*SessionI
 
 // MarkStepUpVerified updates step_up_verified_at for sessionID after TOTP/Passkey step-up confirmation.
 func (s *Service) MarkStepUpVerified(ctx context.Context, sessionID string) error {
+	nowStr := db.FormatUTC(s.now())
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE admin_sessions SET step_up_verified_at = ? WHERE id = ?
-	`, db.FormatUTC(s.now()), sessionID)
+		UPDATE admin_sessions
+		SET step_up_verified_at = ?
+		WHERE id = ? AND expires_at > ? AND idle_expires_at > ?
+	`, nowStr, sessionID, nowStr, nowStr)
 	if err != nil {
 		return err
 	}
@@ -661,6 +673,26 @@ func (s *Service) storeTOTPChallenge(token string, ch pendingTOTPChallenge) {
 		if !v.ExpiresAt.After(now) {
 			delete(s.totpChallenges, k)
 		}
+	}
+	for len(s.totpChallenges) >= maxChallengeEntries {
+		if _, exists := s.totpChallenges[token]; exists && len(s.totpChallenges) == maxChallengeEntries {
+			break
+		}
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range s.totpChallenges {
+			if k == token {
+				continue
+			}
+			if oldestKey == "" || v.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.totpChallenges, oldestKey)
 	}
 	s.totpChallenges[token] = ch
 }

@@ -149,12 +149,18 @@ func VerifyPassword(ctx context.Context, password, encodedHash string) (bool, er
 	if mem == 0 || mem > maxArgonMemoryKiB || timeCost < 1 || timeCost > maxArgonTime || threads < 1 || threads > maxArgonThreads {
 		return false, fmt.Errorf("argon2 params out of allowed bounds")
 	}
+	if len(parts[4]) < base64.RawStdEncoding.EncodedLen(minArgonSaltLen) || len(parts[4]) > base64.RawStdEncoding.EncodedLen(maxArgonSaltLen) {
+		return false, fmt.Errorf("argon2 salt length out of allowed bounds")
+	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
 		return false, fmt.Errorf("decode argon2 salt: %w", err)
 	}
 	if len(salt) < minArgonSaltLen || len(salt) > maxArgonSaltLen {
 		return false, fmt.Errorf("argon2 salt length out of allowed bounds")
+	}
+	if len(parts[5]) < base64.RawStdEncoding.EncodedLen(minArgonHashLen) || len(parts[5]) > base64.RawStdEncoding.EncodedLen(maxArgonHashLen) {
+		return false, fmt.Errorf("argon2 hash length out of allowed bounds")
 	}
 	expectedHash, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil {

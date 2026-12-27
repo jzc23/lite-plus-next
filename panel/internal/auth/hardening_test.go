@@ -2,8 +2,13 @@ package auth
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,12 +17,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/argon2"
 
+	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
+	"github.com/lite-plus/lite-plus-next/shared/crypto"
 )
 
 func TestValidateUsername(t *testing.T) {
@@ -504,5 +512,379 @@ func TestPasskeyPurposeWhitelistAndStepUp(t *testing.T) {
 	svc.mu.Unlock()
 	if stored.Purpose != "step_up" || stored.AdminID != admin.ID || stored.SessionID != sess.ID {
 		t.Fatalf("unexpected stored step_up challenge: %+v", stored)
+	}
+}
+
+func encodeCOSEEC2ES256(pub *ecdsa.PublicKey) []byte {
+	x := make([]byte, 32)
+	y := make([]byte, 32)
+	pub.X.FillBytes(x)
+	pub.Y.FillBytes(y)
+	// CBOR map(5): {1: 2, 3: -7, -1: 1, -2: bstr(32), -3: bstr(32)}
+	out := []byte{
+		0xa5,
+		0x01, 0x02,
+		0x03, 0x26,
+		0x20, 0x01,
+		0x21, 0x58, 0x20,
+	}
+	out = append(out, x...)
+	out = append(out, 0x22, 0x58, 0x20)
+	out = append(out, y...)
+	return out
+}
+
+func buildSoftAssertionRequest(t *testing.T, priv *ecdsa.PrivateKey, credID []byte, adminID, challengeB64, origin, rpID string, signCount uint32) *http.Request {
+	t.Helper()
+	clientData, err := json.Marshal(map[string]any{
+		"type":      "webauthn.get",
+		"challenge": challengeB64,
+		"origin":    origin,
+	})
+	if err != nil {
+		t.Fatalf("marshal clientData: %v", err)
+	}
+	rpHash := sha256.Sum256([]byte(rpID))
+	authData := make([]byte, 0, 37)
+	authData = append(authData, rpHash[:]...)
+	authData = append(authData, 0x01|0x04) // UP | UV
+	var cnt [4]byte
+	binary.BigEndian.PutUint32(cnt[:], signCount)
+	authData = append(authData, cnt[:]...)
+
+	cdHash := sha256.Sum256(clientData)
+	signed := make([]byte, 0, len(authData)+len(cdHash))
+	signed = append(signed, authData...)
+	signed = append(signed, cdHash[:]...)
+	digest := sha256.Sum256(signed)
+	sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("sign assertion: %v", err)
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"id":    base64.RawURLEncoding.EncodeToString(credID),
+		"rawId": base64.RawURLEncoding.EncodeToString(credID),
+		"type":  "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientData),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+			"signature":         base64.RawURLEncoding.EncodeToString(sig),
+			"userHandle":        base64.RawURLEncoding.EncodeToString([]byte(adminID)),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal assertion body: %v", err)
+	}
+	return httptest.NewRequest(http.MethodPost, "/api/v1/auth/step-up/passkey/finish", strings.NewReader(string(body)))
+}
+
+func TestPasskeyStepUpAndLoginEndToEndCloneWarningAndUpdateError(t *testing.T) {
+	ctx := context.Background()
+	svc, store, _ := newTestAuthService(t)
+
+	admin, err := svc.InitializeAdmin(ctx, "admin", "StrongPass2026")
+	if err != nil {
+		t.Fatalf("init admin: %v", err)
+	}
+	_, sess, err := svc.CreateSession(ctx, admin.ID, "127.0.0.1", "ua", false)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen ecdsa key: %v", err)
+	}
+	credID := []byte("soft-ecdsa-cred-01")
+	credIDB64 := base64.RawURLEncoding.EncodeToString(credID)
+	cred := webauthn.Credential{
+		ID:        credID,
+		PublicKey: encodeCOSEEC2ES256(&priv.PublicKey),
+		Authenticator: webauthn.Authenticator{
+			SignCount: 5,
+		},
+	}
+	credJSON, _ := json.Marshal(cred)
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO admin_passkeys(id, admin_id, name, credential_id, credential_json, created_at)
+		VALUES('pk-e2e', ?, 'SoftKey', ?, ?, '2026-12-27T00:00:00Z')
+	`, admin.ID, credIDB64, string(credJSON)); err != nil {
+		t.Fatalf("insert passkey: %v", err)
+	}
+
+	// updatePasskeyCredential must error on missing/mismatched adminID.
+	if err := svc.updatePasskeyCredential(ctx, "wrong-admin", credIDB64, &cred); err == nil {
+		t.Fatalf("expected updatePasskeyCredential error for wrong adminID")
+	}
+	if err := svc.updatePasskeyCredential(ctx, admin.ID, "missing-cred", &cred); err == nil {
+		t.Fatalf("expected updatePasskeyCredential error for missing credential")
+	}
+
+	// 1. Valid step-up with signCount=6 succeeds and updates SignCount, last_used_at, step_up_verified_at.
+	chID, rawAssert, err := svc.BeginPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.10")
+	if err != nil {
+		t.Fatalf("BeginPasskeyStepUp: %v", err)
+	}
+	assertion := rawAssert.(*protocol.CredentialAssertion)
+	req := buildSoftAssertionRequest(t, priv, credID, admin.ID, assertion.Response.Challenge.String(), "http://localhost:5173", "localhost", 6)
+	if err := svc.FinishPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.10", chID, req); err != nil {
+		t.Fatalf("FinishPasskeyStepUp valid assertion failed: %v", err)
+	}
+
+	var storedJSON, lastUsed string
+	if err := store.DB.QueryRowContext(ctx, `SELECT credential_json, last_used_at FROM admin_passkeys WHERE id = 'pk-e2e'`).Scan(&storedJSON, &lastUsed); err != nil {
+		t.Fatalf("read updated passkey: %v", err)
+	}
+	var updatedCred webauthn.Credential
+	if err := json.Unmarshal([]byte(storedJSON), &updatedCred); err != nil {
+		t.Fatalf("unmarshal updated cred: %v", err)
+	}
+	if updatedCred.Authenticator.SignCount != 6 || lastUsed == "" {
+		t.Fatalf("expected SignCount=6 and non-empty last_used_at, got %d / %q", updatedCred.Authenticator.SignCount, lastUsed)
+	}
+	var stepUpAt string
+	if err := store.DB.QueryRowContext(ctx, `SELECT step_up_verified_at FROM admin_sessions WHERE id = ?`, sess.ID).Scan(&stepUpAt); err != nil || stepUpAt == "" {
+		t.Fatalf("expected step_up_verified_at updated, got %q err=%v", stepUpAt, err)
+	}
+
+	// Replaying the same challenge must fail.
+	reqReplay := buildSoftAssertionRequest(t, priv, credID, admin.ID, assertion.Response.Challenge.String(), "http://localhost:5173", "localhost", 7)
+	if err := svc.FinishPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.10", chID, reqReplay); err == nil {
+		t.Fatalf("expected replayed step-up challenge to fail")
+	}
+
+	// Wrong adminID must fail.
+	chIDWrongAdmin, rawWrongAdmin, err := svc.BeginPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.11")
+	if err != nil {
+		t.Fatalf("BeginPasskeyStepUp wrong-admin setup: %v", err)
+	}
+	assertWA := rawWrongAdmin.(*protocol.CredentialAssertion)
+	reqWA := buildSoftAssertionRequest(t, priv, credID, admin.ID, assertWA.Response.Challenge.String(), "http://localhost:5173", "localhost", 7)
+	if err := svc.FinishPasskeyStepUp(ctx, "other-admin", sess.ID, "198.51.100.11", chIDWrongAdmin, reqWA); err == nil {
+		t.Fatalf("expected FinishPasskeyStepUp with wrong adminID to fail")
+	}
+
+	// 2. CloneWarning in FinishPasskeyStepUp (signCount=4 <= stored 6) must reject and NOT overwrite SignCount.
+	chIDClone, rawClone, err := svc.BeginPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.12")
+	if err != nil {
+		t.Fatalf("BeginPasskeyStepUp clone setup: %v", err)
+	}
+	assertClone := rawClone.(*protocol.CredentialAssertion)
+	reqClone := buildSoftAssertionRequest(t, priv, credID, admin.ID, assertClone.Response.Challenge.String(), "http://localhost:5173", "localhost", 4)
+	err = svc.FinishPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.12", chIDClone, reqClone)
+	var ae *apierr.Error
+	if !errors.As(err, &ae) || ae.Code != apierr.CodeAuthInvalidCredentials || !strings.Contains(ae.Message, "clone") {
+		t.Fatalf("expected clone detected 401 on step-up, got %v", err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT credential_json FROM admin_passkeys WHERE id = 'pk-e2e'`).Scan(&storedJSON); err != nil {
+		t.Fatalf("read passkey after clone attempt: %v", err)
+	}
+	_ = json.Unmarshal([]byte(storedJSON), &updatedCred)
+	if updatedCred.Authenticator.SignCount != 6 {
+		t.Fatalf("clone attempt must not overwrite SignCount=6, got %d", updatedCred.Authenticator.SignCount)
+	}
+
+	// 3. CloneWarning in FinishDiscoverablePasskeyLogin must reject and NOT overwrite SignCount.
+	chLogin, loginAssert, err := svc.BeginDiscoverablePasskeyLogin(ctx, "198.51.100.13")
+	if err != nil {
+		t.Fatalf("BeginDiscoverablePasskeyLogin: %v", err)
+	}
+	reqLoginClone := buildSoftAssertionRequest(t, priv, credID, admin.ID, loginAssert.Response.Challenge.String(), "http://localhost:5173", "localhost", 4)
+	_, err = svc.FinishDiscoverablePasskeyLogin(ctx, "198.51.100.13", chLogin, reqLoginClone)
+	if !errors.As(err, &ae) || ae.Code != apierr.CodeAuthInvalidCredentials || !strings.Contains(ae.Message, "clone") {
+		t.Fatalf("expected clone detected 401 on discoverable login, got %v", err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT credential_json FROM admin_passkeys WHERE id = 'pk-e2e'`).Scan(&storedJSON); err != nil {
+		t.Fatalf("read passkey after login clone attempt: %v", err)
+	}
+	_ = json.Unmarshal([]byte(storedJSON), &updatedCred)
+	if updatedCred.Authenticator.SignCount != 6 {
+		t.Fatalf("login clone attempt must not overwrite SignCount=6, got %d", updatedCred.Authenticator.SignCount)
+	}
+
+	// 4. Valid step-up on a revoked session returns 401 AUTH_REQUIRED.
+	chRevoked, rawRevoked, err := svc.BeginPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.14")
+	if err != nil {
+		t.Fatalf("BeginPasskeyStepUp revoked setup: %v", err)
+	}
+	if err := svc.DestroySession(ctx, sess.ID); err != nil {
+		t.Fatalf("destroy session: %v", err)
+	}
+	assertRevoked := rawRevoked.(*protocol.CredentialAssertion)
+	reqRevoked := buildSoftAssertionRequest(t, priv, credID, admin.ID, assertRevoked.Response.Challenge.String(), "http://localhost:5173", "localhost", 7)
+	err = svc.FinishPasskeyStepUp(ctx, admin.ID, sess.ID, "198.51.100.14", chRevoked, reqRevoked)
+	if !errors.As(err, &ae) || ae.Code != apierr.CodeAuthRequired {
+		t.Fatalf("expected AUTH_REQUIRED for step-up on revoked session, got %v", err)
+	}
+}
+
+func TestReviewFindingsRegressions(t *testing.T) {
+	ctx := context.Background()
+	svc, store, now := newTestAuthService(t)
+
+	// F-02: InitializeAdmin rejects >128B password.
+	tooLong := "Aa1" + strings.Repeat("x", MaxPasswordBytes-2)
+	if _, err := svc.InitializeAdmin(ctx, "admin", tooLong); err == nil {
+		t.Fatalf("expected InitializeAdmin to reject >128B password")
+	}
+
+	admin, err := svc.InitializeAdmin(ctx, "admin", "StrongPass2026")
+	if err != nil {
+		t.Fatalf("init admin: %v", err)
+	}
+
+	// F-03: DisableTOTP clears pendingTOTPSecrets so subsequent ConfirmTOTPSetup fails.
+	setup, err := svc.BeginTOTPSetup(ctx, admin.ID, admin.Username)
+	if err != nil {
+		t.Fatalf("begin totp setup: %v", err)
+	}
+	if err := svc.DisableTOTP(ctx, admin.ID); err != nil {
+		t.Fatalf("disable totp: %v", err)
+	}
+	code, _ := totp.GenerateCodeCustom(setup.Secret, *now, totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	err = svc.ConfirmTOTPSetup(ctx, admin.ID, code)
+	var ae *apierr.Error
+	if !errors.As(err, &ae) || ae.Code != apierr.CodeAuthTOTPInvalid || !strings.Contains(ae.Message, "expired") {
+		t.Fatalf("expected expired setup error after DisableTOTP, got %v", err)
+	}
+
+	// F-05: ConfirmTOTPSetup legacy DB fallback (totp_enabled=0, totp_secret_enc!='') with empty memory.
+	legacyKey, err := totp.Generate(totp.GenerateOpts{
+		Issuer: "Test", AccountName: "admin", Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	if err != nil {
+		t.Fatalf("gen legacy totp: %v", err)
+	}
+	legacyEnc, err := svc.keys.Encrypt(crypto.PurposeTOTPSecret, []byte(legacyKey.Secret()), totpAAD(admin.ID))
+	if err != nil {
+		t.Fatalf("encrypt legacy totp: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx, `
+		UPDATE admins SET totp_enabled = 0, totp_secret_enc = ?, totp_last_counter = 0 WHERE id = ?
+	`, legacyEnc, admin.ID); err != nil {
+		t.Fatalf("seed legacy pending totp: %v", err)
+	}
+	legacyCode, _ := totp.GenerateCodeCustom(legacyKey.Secret(), *now, totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	if err := svc.ConfirmTOTPSetup(ctx, admin.ID, legacyCode); err != nil {
+		t.Fatalf("legacy DB fallback ConfirmTOTPSetup failed: %v", err)
+	}
+
+	// F-04: CompleteTOTPLogin enforces IP-wide rate limit.
+	svc.storeTOTPChallenge("ch-ip-1", pendingTOTPChallenge{
+		AdminID: admin.ID, Username: admin.Username, IP: "203.0.113.50", ExpiresAt: now.Add(3 * time.Minute),
+	})
+	for i := 0; i < loginIPMaxFailures-1; i++ {
+		svc.limiter.RecordLoginIPFailure("203.0.113.50")
+	}
+	_, err = svc.CompleteTOTPLogin(ctx, "ch-ip-1", "000000", "203.0.113.50")
+	if err == nil {
+		t.Fatalf("expected invalid TOTP code to fail")
+	}
+	// The failure above must push IP count to 20, locking the next CompleteTOTPLogin at entry.
+	*now = now.Add(30 * time.Second)
+	validNext, _ := totp.GenerateCodeCustom(legacyKey.Secret(), *now, totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	_, err = svc.CompleteTOTPLogin(ctx, "ch-ip-1", validNext, "203.0.113.50")
+	if !errors.As(err, &ae) || ae.Code != apierr.CodeAuthRateLimited {
+		t.Fatalf("expected AUTH_RATE_LIMITED on CompleteTOTPLogin after IP limit reached, got %v", err)
+	}
+
+	// F-05: enforceCap prunes expired entries before evicting active entries.
+	rl := NewRateLimiter()
+	rlNow := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	rl.nowFn = func() time.Time { return rlNow }
+	// Fill half with expired entries, half with active entries.
+	expiredTime := rlNow.Add(-loginWindow - time.Second)
+	for i := 0; i < 6000; i++ {
+		rl.loginIPFails[fmt.Sprintf("expired-%d", i)] = []time.Time{expiredTime}
+	}
+	for i := 0; i < 4000; i++ {
+		rl.loginIPFails[fmt.Sprintf("active-%d", i)] = []time.Time{rlNow}
+	}
+	rl.RecordLoginIPFailure("active-new")
+	if _, ok := rl.loginIPFails["active-0"]; !ok {
+		t.Fatalf("enforceCap must prune expired entries instead of evicting active entry active-0")
+	}
+	if _, ok := rl.loginIPFails["expired-0"]; ok {
+		t.Fatalf("expected expired-0 to be pruned")
+	}
+
+	// F-06: verify base64 encoded-length check rejects oversized salt/hash before decoding.
+	oversizedSalt := strings.Repeat("A", base64.RawStdEncoding.EncodedLen(64)+1)
+	oversizedHash := strings.Repeat("A", base64.RawStdEncoding.EncodedLen(128)+1)
+	validSalt := strings.Repeat("A", base64.RawStdEncoding.EncodedLen(16))
+	validHashB64 := strings.Repeat("A", base64.RawStdEncoding.EncodedLen(32))
+	if ok, err := VerifyPassword(ctx, "StrongPass2026", fmt.Sprintf("$argon2id$v=19$m=32768,t=3,p=1$%s$%s", oversizedSalt, validHashB64)); err == nil || ok {
+		t.Fatalf("expected oversized base64 salt rejected")
+	}
+	if ok, err := VerifyPassword(ctx, "StrongPass2026", fmt.Sprintf("$argon2id$v=19$m=32768,t=3,p=1$%s$%s", validSalt, oversizedHash)); err == nil || ok {
+		t.Fatalf("expected oversized base64 hash rejected")
+	}
+
+	// F-07: challenge map capacity cap (maxChallengeEntries=4096).
+	svc.mu.Lock()
+	for i := 0; i < maxChallengeEntries; i++ {
+		svc.totpChallenges[fmt.Sprintf("tok-%d", i)] = pendingTOTPChallenge{
+			AdminID:   admin.ID,
+			ExpiresAt: now.Add(time.Duration(i+1) * time.Second),
+		}
+	}
+	svc.mu.Unlock()
+	svc.storeTOTPChallenge("tok-newest", pendingTOTPChallenge{
+		AdminID:   admin.ID,
+		ExpiresAt: now.Add(24 * time.Hour),
+	})
+	svc.mu.Lock()
+	totpMapLen := len(svc.totpChallenges)
+	_, oldestStillThere := svc.totpChallenges["tok-0"]
+	svc.mu.Unlock()
+	if totpMapLen > maxChallengeEntries || oldestStillThere {
+		t.Fatalf("expected totpChallenges capped at %d with tok-0 evicted, got len=%d oldest=%v", maxChallengeEntries, totpMapLen, oldestStillThere)
+	}
+
+	// F-07: TouchSession and MarkStepUpVerified enforce expires_at > now AND idle_expires_at > now in SQL.
+	_, expSess, err := svc.CreateSession(ctx, admin.ID, "127.0.0.1", "ua", false)
+	if err != nil {
+		t.Fatalf("create session for expiry check: %v", err)
+	}
+	pastStr := db.FormatUTC(now.Add(-time.Minute))
+	if _, err := store.DB.ExecContext(ctx, `UPDATE admin_sessions SET idle_expires_at = ? WHERE id = ?`, pastStr, expSess.ID); err != nil {
+		t.Fatalf("force idle expiry: %v", err)
+	}
+	if _, err := svc.TouchSession(ctx, expSess.ID); err == nil {
+		t.Fatalf("expected TouchSession to reject idle-expired session")
+	}
+	if err := svc.MarkStepUpVerified(ctx, expSess.ID); err == nil {
+		t.Fatalf("expected MarkStepUpVerified to reject idle-expired session")
+	}
+
+	// F-05: concurrent VerifyTOTP with the same valid code allows exactly one winner.
+	*now = now.Add(60 * time.Second)
+	raceCode, _ := totp.GenerateCodeCustom(legacyKey.Secret(), *now, totp.ValidateOpts{
+		Period: 30, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+	})
+	errCh := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { errCh <- svc.VerifyTOTP(ctx, admin.ID, raceCode) }()
+	}
+	var raceOK, raceReplay int
+	for i := 0; i < 2; i++ {
+		e := <-errCh
+		if e == nil {
+			raceOK++
+		} else if errors.As(e, &ae) && ae.Code == apierr.CodeAuthTOTPReplayed {
+			raceReplay++
+		} else {
+			t.Fatalf("unexpected concurrent VerifyTOTP error: %v", e)
+		}
+	}
+	if raceOK != 1 || raceReplay != 1 {
+		t.Fatalf("expected exactly 1 success and 1 AUTH_TOTP_REPLAYED, got ok=%d replay=%d", raceOK, raceReplay)
 	}
 }

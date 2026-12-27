@@ -241,20 +241,39 @@ func (s *Service) FinishDiscoverablePasskeyLogin(ctx context.Context, ip, challe
 	if err != nil {
 		return nil, apierr.Unauthorized(apierr.CodeAuthPasskeyFailed, "passkey login verification failed")
 	}
+	if cred.Authenticator.CloneWarning {
+		return nil, apierr.Unauthorized(apierr.CodeAuthInvalidCredentials, "passkey clone detected")
+	}
 
-	s.updatePasskeyCredential(ctx, cred)
+	credIDB64 := base64.RawURLEncoding.EncodeToString(cred.ID)
+	if err := s.updatePasskeyCredential(ctx, matchedAdminID, credIDB64, cred); err != nil {
+		return nil, err
+	}
 	return s.GetAdminByID(ctx, matchedAdminID)
 }
 
-func (s *Service) updatePasskeyCredential(ctx context.Context, cred *webauthn.Credential) {
-	credIDB64 := base64.RawURLEncoding.EncodeToString(cred.ID)
-	credJSON, _ := json.Marshal(cred)
+func (s *Service) updatePasskeyCredential(ctx context.Context, adminID, credIDB64 string, cred *webauthn.Credential) error {
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		return fmt.Errorf("marshal passkey credential: %w", err)
+	}
 	nowStr := db.FormatUTC(s.now())
-	_, _ = s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE admin_passkeys
 		SET credential_json = ?, last_used_at = ?
-		WHERE credential_id = ?
-	`, string(credJSON), nowStr, credIDB64)
+		WHERE credential_id = ? AND admin_id = ?
+	`, string(credJSON), nowStr, credIDB64, adminID)
+	if err != nil {
+		return fmt.Errorf("update passkey credential: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check passkey update rows: %w", err)
+	}
+	if affected != 1 {
+		return apierr.Unauthorized(apierr.CodeAuthPasskeyFailed, "passkey credential not found")
+	}
+	return nil
 }
 
 // BeginPasskeyStepUp initiates WebAuthn step-up verification bound to adminID and sessionID.
@@ -316,7 +335,13 @@ func (s *Service) FinishPasskeyStepUp(ctx context.Context, adminID, sessionID, i
 	if err != nil {
 		return apierr.Unauthorized(apierr.CodeAuthPasskeyFailed, "passkey step-up verification failed")
 	}
-	s.updatePasskeyCredential(ctx, cred)
+	if cred.Authenticator.CloneWarning {
+		return apierr.Unauthorized(apierr.CodeAuthInvalidCredentials, "passkey clone detected")
+	}
+	credIDB64 := base64.RawURLEncoding.EncodeToString(cred.ID)
+	if err := s.updatePasskeyCredential(ctx, adminID, credIDB64, cred); err != nil {
+		return err
+	}
 	return s.MarkStepUpVerified(ctx, sessionID)
 }
 
@@ -443,6 +468,26 @@ func (s *Service) storeWebAuthnChallenge(id string, data pendingWebAuthn) {
 		if !v.ExpiresAt.After(now) {
 			delete(s.webauthnChallenges, k)
 		}
+	}
+	for len(s.webauthnChallenges) >= maxChallengeEntries {
+		if _, exists := s.webauthnChallenges[id]; exists && len(s.webauthnChallenges) == maxChallengeEntries {
+			break
+		}
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range s.webauthnChallenges {
+			if k == id {
+				continue
+			}
+			if oldestKey == "" || v.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.webauthnChallenges, oldestKey)
 	}
 	s.webauthnChallenges[id] = data
 }
