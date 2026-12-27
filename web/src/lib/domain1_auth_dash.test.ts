@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { authKeys, clearAuthenticatedQueryCache } from '../api/auth';
-import { apiRequest, setUnauthorizedHandler } from '../api/client';
+import { ApiClientError, apiRequest, setUnauthorizedHandler } from '../api/client';
 import {
   ChangePasswordSchema,
   ChangeUsernameSchema,
@@ -212,22 +212,26 @@ describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cyc
   });
 
   it('validates ChangePasswordSchema policy, 128B UTF-8 limit, confirmation, optional current_password, and revoke_all', () => {
-    expect(
-      ChangePasswordSchema.safeParse({
-        new_password: 'Password1',
-        confirmPassword: 'Password1',
-        revoke_all: false,
-      }).success,
-    ).toBe(true); // password_enabled=false omits current_password
+    const parsedFalse = ChangePasswordSchema.safeParse({
+      new_password: 'Password1',
+      confirmPassword: 'Password1',
+      revoke_all: false,
+    });
+    expect(parsedFalse.success).toBe(true); // password_enabled=false omits current_password
+    if (parsedFalse.success) {
+      expect(parsedFalse.data.revoke_all).toBe(false);
+    }
 
-    expect(
-      ChangePasswordSchema.safeParse({
-        current_password: 'OldPassword1',
-        new_password: 'NewPassword2',
-        confirmPassword: 'NewPassword2',
-        revoke_all: true,
-      }).success,
-    ).toBe(true);
+    const parsedTrue = ChangePasswordSchema.safeParse({
+      current_password: 'OldPassword1',
+      new_password: 'NewPassword2',
+      confirmPassword: 'NewPassword2',
+      revoke_all: true,
+    });
+    expect(parsedTrue.success).toBe(true);
+    if (parsedTrue.success) {
+      expect(parsedTrue.data.revoke_all).toBe(true);
+    }
 
     // 4 policy rules
     expect(
@@ -296,13 +300,26 @@ describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cyc
       );
     vi.stubGlobal('fetch', fetchMock);
 
-    await expect(apiRequest('/api/v1/auth/username', { method: 'PUT', body: {} })).rejects.toThrow();
+    await expect(apiRequest('/api/v1/auth/username', { method: 'PUT', body: {} })).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiClientError &&
+        err.status === 403 &&
+        err.code === 'AUTH_STEP_UP_REQUIRED',
+    );
     expect(onUnauth).not.toHaveBeenCalled();
 
-    await expect(apiRequest('/api/v1/auth/password', { method: 'PUT', body: {} })).rejects.toThrow();
+    await expect(apiRequest('/api/v1/auth/password', { method: 'PUT', body: {} })).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiClientError &&
+        err.status === 401 &&
+        err.code === 'AUTH_INVALID_CREDENTIALS',
+    );
     expect(onUnauth).not.toHaveBeenCalled();
 
-    await expect(apiRequest('/api/v1/auth/me')).rejects.toThrow();
+    await expect(apiRequest('/api/v1/auth/me')).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ApiClientError && err.status === 401 && err.code === 'AUTH_REQUIRED',
+    );
     expect(onUnauth).toHaveBeenCalledTimes(1);
   });
 
@@ -458,7 +475,7 @@ describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cyc
       expect(block).not.toMatch(/password|pwd|current_password|new_password/i);
     }
 
-    // No native browser dialogs
-    expect(settingsCfPageSource).not.toMatch(/\bwindow\.(alert|confirm|prompt)\s*\(/);
+    // No native browser dialogs (bare or window-qualified)
+    expect(settingsCfPageSource).not.toMatch(/(?:\bwindow\.|(?<![\w.$]))(?:alert|confirm|prompt)\s*\(/);
   });
 });

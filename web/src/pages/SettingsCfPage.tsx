@@ -57,6 +57,7 @@ import {
   useRevokeSessionsMutation,
   useSetPasswordEnabledMutation,
   useStepUpTotpMutation,
+  type MeResponse,
 } from '../api/auth';
 import { ApiClientError } from '../api/client';
 import { ChangePasswordSchema, ChangeUsernameSchema } from '../api/schemas';
@@ -95,6 +96,9 @@ type PendingStepUpAction =
   | { kind: 'password_login'; nextEnabled: boolean }
   | { kind: 'totp_setup' }
   | null;
+
+const STEP_UP_RETRY_FAILED_MSG =
+  '二次验证已通过但免验状态未生效，请检查系统时间或重新登录后重试';
 
 function isStepUpRequiredError(err: unknown): boolean {
   return err instanceof ApiClientError && err.status === 403 && err.code === 'AUTH_STEP_UP_REQUIRED';
@@ -370,28 +374,31 @@ export function SettingsCfPage() {
     setModalStepUpPasskeyBusy(false);
   };
 
-  const submitChangeUsername = async () => {
+  const submitChangeUsername = async (isStepUpRetry = false) => {
     setUsernameFormError(null);
+    const latestMe = qc.getQueryData<MeResponse>(authKeys.me);
+    const latestPasswordEnabled = latestMe?.admin?.password_enabled ?? passwordEnabled;
+    const latestUsername = latestMe?.admin?.username ?? adminUsername;
     const parsed = ChangeUsernameSchema.safeParse({
       new_username: newUsername,
-      current_password: passwordEnabled ? usernameCurrentPassword : undefined,
+      current_password: latestPasswordEnabled ? usernameCurrentPassword : undefined,
     });
     if (!parsed.success) {
       setUsernameFormError(parsed.error.issues[0]?.message ?? '请检查输入的新账号');
       return;
     }
-    if (parsed.data.new_username === adminUsername.trim()) {
+    if (parsed.data.new_username === latestUsername.trim()) {
       setUsernameFormError('新账号不能与当前账号相同');
       return;
     }
-    if (passwordEnabled && !usernameCurrentPassword) {
+    if (latestPasswordEnabled && !usernameCurrentPassword) {
       setUsernameFormError('请输入当前登录密码以确认修改');
       return;
     }
     try {
       await changeUsernameMutation.mutateAsync({
         new_username: parsed.data.new_username,
-        ...(passwordEnabled ? { current_password: usernameCurrentPassword } : {}),
+        ...(latestPasswordEnabled ? { current_password: usernameCurrentPassword } : {}),
       });
       closeUsernameModal();
       const msg = '管理员账号已更新，请同步更新密码管理器';
@@ -400,7 +407,7 @@ export function SettingsCfPage() {
     } catch (err) {
       if (isStepUpRequiredError(err)) {
         setUsernameStepUpActive(true);
-        setUsernameFormError(null);
+        setUsernameFormError(isStepUpRetry ? STEP_UP_RETRY_FAILED_MSG : null);
         return;
       }
       setUsernameFormError(formatApiError(err));
@@ -423,8 +430,7 @@ export function SettingsCfPage() {
     try {
       await stepUpTotpMutation.mutateAsync(code);
       setUsernameStepUpCode('');
-      setUsernameStepUpActive(false);
-      await submitChangeUsername();
+      await submitChangeUsername(true);
     } catch (err) {
       setUsernameFormError(formatApiError(err));
     }
@@ -436,8 +442,7 @@ export function SettingsCfPage() {
     try {
       await stepUpWithPasskey();
       await qc.invalidateQueries({ queryKey: authKeys.me });
-      setUsernameStepUpActive(false);
-      await submitChangeUsername();
+      await submitChangeUsername(true);
     } catch (err) {
       setUsernameFormError(formatApiError(err, 'Passkey 验证失败'));
     } finally {
@@ -445,14 +450,16 @@ export function SettingsCfPage() {
     }
   };
 
-  const submitChangePassword = async () => {
+  const submitChangePassword = async (isStepUpRetry = false) => {
     setPwdFormError(null);
-    if (passwordEnabled && !pwdCurrent) {
+    const latestMe = qc.getQueryData<MeResponse>(authKeys.me);
+    const latestPasswordEnabled = latestMe?.admin?.password_enabled ?? passwordEnabled;
+    if (latestPasswordEnabled && !pwdCurrent) {
       setPwdFormError('请输入当前登录密码');
       return;
     }
     const parsed = ChangePasswordSchema.safeParse({
-      current_password: passwordEnabled ? pwdCurrent : undefined,
+      current_password: latestPasswordEnabled ? pwdCurrent : undefined,
       new_password: pwdNew,
       confirmPassword: pwdConfirm,
       revoke_all: pwdRevokeAll,
@@ -463,7 +470,7 @@ export function SettingsCfPage() {
     }
     try {
       const res = await changePasswordMutation.mutateAsync({
-        ...(passwordEnabled ? { current_password: pwdCurrent } : {}),
+        ...(latestPasswordEnabled ? { current_password: pwdCurrent } : {}),
         new_password: parsed.data.new_password,
         revoke_all: pwdRevokeAll,
       });
@@ -480,7 +487,7 @@ export function SettingsCfPage() {
     } catch (err) {
       if (isStepUpRequiredError(err)) {
         setPwdStepUpActive(true);
-        setPwdFormError(null);
+        setPwdFormError(isStepUpRetry ? STEP_UP_RETRY_FAILED_MSG : null);
         return;
       }
       setPwdFormError(formatApiError(err));
@@ -503,8 +510,7 @@ export function SettingsCfPage() {
     try {
       await stepUpTotpMutation.mutateAsync(code);
       setPwdStepUpCode('');
-      setPwdStepUpActive(false);
-      await submitChangePassword();
+      await submitChangePassword(true);
     } catch (err) {
       setPwdFormError(formatApiError(err));
     }
@@ -516,8 +522,7 @@ export function SettingsCfPage() {
     try {
       await stepUpWithPasskey();
       await qc.invalidateQueries({ queryKey: authKeys.me });
-      setPwdStepUpActive(false);
-      await submitChangePassword();
+      await submitChangePassword(true);
     } catch (err) {
       setPwdFormError(formatApiError(err, 'Passkey 验证失败'));
     } finally {
@@ -525,7 +530,11 @@ export function SettingsCfPage() {
     }
   };
 
-  const runSetPasswordEnabled = async (next: boolean, currentPassword?: string) => {
+  const runSetPasswordEnabled = async (
+    next: boolean,
+    currentPassword?: string,
+    isStepUpRetry = false,
+  ) => {
     setErrorState(null);
     setNotice(null);
     try {
@@ -534,38 +543,50 @@ export function SettingsCfPage() {
           ? { enabled: next, current_password: currentPassword }
           : next,
       );
+      if (isStepUpRetry) closeSharedStepUpModal();
       setNotice(next ? '已重新开启密码登录' : '已关闭密码登录，当前为纯 Passkey 无密模式');
       return true;
     } catch (err) {
       if (isStepUpRequiredError(err)) {
-        setModalStepUpError(null);
-        setModalStepUpTotp('');
-        setModalStepUpPassword('');
-        setModalStepUpShowPassword(false);
+        if (isStepUpRetry) {
+          setModalStepUpError(STEP_UP_RETRY_FAILED_MSG);
+        } else {
+          setModalStepUpError(null);
+          setModalStepUpTotp('');
+          setModalStepUpPassword('');
+          setModalStepUpShowPassword(false);
+        }
         setPendingStepUp({ kind: 'password_login', nextEnabled: next });
         return false;
       }
+      if (isStepUpRetry) closeSharedStepUpModal();
       setErrorState(err);
       return false;
     }
   };
 
-  const runTotpSetup = async () => {
+  const runTotpSetup = async (isStepUpRetry = false) => {
     setErrorState(null);
     setNotice(null);
     try {
       const res = await totpSetupMutation.mutateAsync();
+      if (isStepUpRetry) closeSharedStepUpModal();
       setAdminTotpSetup(res);
       return true;
     } catch (err) {
       if (isStepUpRequiredError(err)) {
-        setModalStepUpError(null);
-        setModalStepUpTotp('');
-        setModalStepUpPassword('');
-        setModalStepUpShowPassword(false);
+        if (isStepUpRetry) {
+          setModalStepUpError(STEP_UP_RETRY_FAILED_MSG);
+        } else {
+          setModalStepUpError(null);
+          setModalStepUpTotp('');
+          setModalStepUpPassword('');
+          setModalStepUpShowPassword(false);
+        }
         setPendingStepUp({ kind: 'totp_setup' });
         return false;
       }
+      if (isStepUpRetry) closeSharedStepUpModal();
       setErrorState(err);
       return false;
     }
@@ -573,9 +594,9 @@ export function SettingsCfPage() {
 
   const retryPendingStepUpAction = async (action: NonNullable<PendingStepUpAction>) => {
     if (action.kind === 'password_login') {
-      await runSetPasswordEnabled(action.nextEnabled);
+      await runSetPasswordEnabled(action.nextEnabled, undefined, true);
     } else if (action.kind === 'totp_setup') {
-      await runTotpSetup();
+      await runTotpSetup(true);
     }
   };
 
@@ -590,9 +611,8 @@ export function SettingsCfPage() {
     }
     try {
       await stepUpTotpMutation.mutateAsync(code);
-      const action = pendingStepUp;
-      closeSharedStepUpModal();
-      await retryPendingStepUpAction(action);
+      setModalStepUpTotp('');
+      await retryPendingStepUpAction(pendingStepUp);
     } catch (err) {
       setModalStepUpError(formatApiError(err));
     }
@@ -605,9 +625,7 @@ export function SettingsCfPage() {
     try {
       await stepUpWithPasskey();
       await qc.invalidateQueries({ queryKey: authKeys.me });
-      const action = pendingStepUp;
-      closeSharedStepUpModal();
-      await retryPendingStepUpAction(action);
+      await retryPendingStepUpAction(pendingStepUp);
     } catch (err) {
       setModalStepUpError(formatApiError(err, 'Passkey 验证失败'));
     } finally {
@@ -2266,6 +2284,108 @@ export function SettingsCfPage() {
                         查看 SSH 2FA →
                       </button>
                     </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground">
+                        更换设备时可重新绑定（确认新动态码前旧 2FA 仍保持有效）
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={totpSetupMutation.isPending}
+                        onClick={() => void runTotpSetup()}
+                        className="shrink-0"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${totpSetupMutation.isPending ? 'animate-spin' : ''}`}
+                        />
+                        <span>重新绑定 2FA</span>
+                      </Button>
+                    </div>
+                    {adminTotpSetup && (
+                      <div className="p-3.5 rounded-xl bg-muted/40 border border-border space-y-3">
+                        <div className="flex flex-col sm:flex-row items-center sm:items-start gap-3.5">
+                          <QrCodeSvg
+                            value={adminTotpSetup.otpauth_url}
+                            size={148}
+                            label="管理员 TOTP 绑定二维码"
+                          />
+                          <div className="space-y-2 min-w-0 flex-1 w-full">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between">
+                                <span className="text-muted-foreground">Base32 密钥</span>
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  onClick={() =>
+                                    void handleCopy(adminTotpSetup.secret, 'admin-totp', '管理员 2FA 密钥')
+                                  }
+                                >
+                                  {copiedKey === 'admin-totp' ? (
+                                    <Check className="h-3 w-3" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  <span>{copiedKey === 'admin-totp' ? '已复制' : '复制密钥'}</span>
+                                </Button>
+                              </div>
+                              <div className="font-mono font-bold select-all break-all">
+                                {adminTotpSetup.secret}
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="text-muted-foreground">
+                                otpauth URI（扫码或导入验证器 App）
+                              </div>
+                              <div className="font-mono text-[11px] break-all select-all text-muted-foreground">
+                                {adminTotpSetup.otpauth_url}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <Input
+                            type="text"
+                            maxLength={6}
+                            inputMode="numeric"
+                            autoComplete="one-time-code"
+                            value={adminTotpCode}
+                            onChange={(e) => setAdminTotpCode(e.target.value)}
+                            placeholder="输入新 6 位动态码确认替换"
+                            className="flex-1 font-mono"
+                          />
+                          <Button
+                            disabled={totpConfirmMutation.isPending || adminTotpCode.trim().length !== 6}
+                            onClick={() => {
+                              setErrorState(null);
+                              setNotice(null);
+                              totpConfirmMutation.mutate(adminTotpCode.trim(), {
+                                onSuccess: () => {
+                                  setAdminTotpSetup(null);
+                                  setAdminTotpCode('');
+                                  setNotice(
+                                    '管理员 TOTP 2FA 已更新（若已配置 SSH 隔离 KV 将自动同步）✓',
+                                  );
+                                },
+                                onError: (err) => setErrorState(err),
+                              });
+                            }}
+                            className="shrink-0 w-full sm:w-auto"
+                          >
+                            确认替换
+                          </Button>
+                          <Button
+                            variant="outline"
+                            onClick={() => {
+                              setAdminTotpSetup(null);
+                              setAdminTotpCode('');
+                            }}
+                            className="shrink-0 w-full sm:w-auto"
+                          >
+                            取消重绑
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                     <div className="flex flex-col sm:flex-row gap-2">
                       <Input
                         type="text"
@@ -2436,6 +2556,7 @@ export function SettingsCfPage() {
                           <Button
                             variant="ghost"
                             size="xs"
+                            disabled={deletePasskeyMutation.isPending}
                             onClick={() => {
                               void (async () => {
                                 const ok = await confirmAction({
@@ -2749,6 +2870,7 @@ export function SettingsCfPage() {
                 variant="outline"
                 onClick={() => {
                   setUsernameStepUpActive(false);
+                  setUsernameStepUpCode('');
                   setUsernameFormError(null);
                 }}
               >
@@ -2902,6 +3024,7 @@ export function SettingsCfPage() {
                 variant="outline"
                 onClick={() => {
                   setPwdStepUpActive(false);
+                  setPwdStepUpCode('');
                   setPwdFormError(null);
                 }}
               >
