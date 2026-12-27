@@ -186,4 +186,30 @@ func TestXrayAssetLocationEnv(t *testing.T) {
 			t.Fatalf("expected XRAY_LOCATION_ASSET=%q, got %q", layout.GeodataDir(), got)
 		}
 	})
+
+	t.Run("OverridesEmptyXrayLocationAssetEnv", func(t *testing.T) {
+		t.Setenv("xray.location.asset", "")
+		t.Setenv("XRAY_LOCATION_ASSET", "")
+
+		layout := agentrt.NewLayout(t.TempDir())
+		if err := layout.EnsureDirs(); err != nil {
+			t.Fatalf("EnsureDirs: %v", err)
+		}
+		writeMinimalGeodata(t, layout.GeodataDir(), "liteplustestempty", "liteplustestempty")
+
+		mgr := NewManager(ManagerConfig{Layout: layout})
+		defer mgr.Stop(context.Background())
+
+		port := reserveFreeTCPPort(t)
+		_, err := mgr.ApplyConfig(context.Background(), makeXrayGeodataPayload(port, "liteplustestempty", "liteplustestempty"))
+		if err != nil {
+			t.Fatalf("ApplyConfig with empty xray.location.asset failed: %v", err)
+		}
+		if got := os.Getenv("XRAY_LOCATION_ASSET"); got != layout.GeodataDir() {
+			t.Fatalf("expected XRAY_LOCATION_ASSET=%q, got %q", layout.GeodataDir(), got)
+		}
+		if v, found := os.LookupEnv("xray.location.asset"); found {
+			t.Fatalf("expected empty xray.location.asset to be unset, got %q", v)
+		}
+	})
 }

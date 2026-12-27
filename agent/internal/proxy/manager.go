@@ -73,7 +73,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		xr := NewXrayRunner(interceptor)
 		xr.SetGeodataDir(layout.GeodataDir())
 		cfg.XrayRunner = xr
-	} else if xr, ok := cfg.XrayRunner.(*XrayRunner); ok && xr.getGeodataDir() == "" {
+	} else if xr, ok := cfg.XrayRunner.(*XrayRunner); ok && xr != nil && xr.getGeodataDir() == "" {
 		xr.SetGeodataDir(layout.GeodataDir())
 	}
 	m := &Manager{

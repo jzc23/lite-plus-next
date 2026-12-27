@@ -57,7 +57,15 @@ func ensureAssetEnv(dir string) error {
 	}
 	assetEnvMu.Lock()
 	defer assetEnvMu.Unlock()
-	if os.Getenv("xray.location.asset") != "" || os.Getenv("XRAY_LOCATION_ASSET") != "" {
+	if v, found := os.LookupEnv("xray.location.asset"); found {
+		if strings.TrimSpace(v) != "" {
+			return nil
+		}
+		if err := os.Unsetenv("xray.location.asset"); err != nil {
+			return err
+		}
+	}
+	if v, found := os.LookupEnv("XRAY_LOCATION_ASSET"); found && strings.TrimSpace(v) != "" {
 		return nil
 	}
 	return os.Setenv("XRAY_LOCATION_ASSET", dir)
