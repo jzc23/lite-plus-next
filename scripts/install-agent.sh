@@ -240,7 +240,7 @@ install_binary() {
 
 if [ "$ACTION" = "upgrade" ]; then
   install_binary
-  if systemctl list-unit-files | grep -q "^${SERVICE_NAME}.service"; then
+  if systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1 || [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
     systemctl restart "${SERVICE_NAME}.service"
     log_ok "Lite-Plus Agent (${SERVICE_NAME}) 已原地升级并重启完成"
     exit 0
