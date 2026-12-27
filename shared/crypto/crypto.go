@@ -108,6 +108,38 @@ func LoadOrGenerateMasterKey(filePath, envHex string) ([]byte, error) {
 	return key, nil
 }
 
+// LoadExistingMasterKey resolves the 32-byte master key from envHex if provided,
+// otherwise verifies filePath is an existing regular non-symlink file and reads it
+// (raw 32 bytes or hex-encoded). It never creates directories or writes files.
+func LoadExistingMasterKey(filePath, envHex string) ([]byte, error) {
+	if trimmed := strings.TrimSpace(envHex); trimmed != "" {
+		return decodeMasterKeyBytes([]byte(trimmed))
+	}
+	if strings.TrimSpace(filePath) == "" {
+		return nil, errors.New("master key file path or hex env is required")
+	}
+
+	info, err := os.Lstat(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("stat master key file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink master key file: %s", filePath)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("refusing directory as master key file: %s", filePath)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular master key file: %s", filePath)
+	}
+
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("read master key file: %w", err)
+	}
+	return decodeMasterKeyBytes(raw)
+}
+
 func decodeMasterKeyBytes(raw []byte) ([]byte, error) {
 	if len(raw) == MasterKeyLen {
 		out := make([]byte, MasterKeyLen)
