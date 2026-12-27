@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	_ "golang.org/x/crypto/x509roots/fallback"
+
 	"github.com/lite-plus/lite-plus-next/panel/internal/api"
 	"github.com/lite-plus/lite-plus-next/panel/internal/app"
 	"github.com/lite-plus/lite-plus-next/panel/internal/config"

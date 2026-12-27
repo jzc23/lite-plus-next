@@ -197,7 +197,7 @@ ProtectSystem=strict
 ReadWritePaths=${INSTALL_DIR}
 ProtectHome=true
 PrivateTmp=true
-Environment=GODEBUG=disablethp=1
+Environment=GODEBUG=disablethp=1,multipathtcp=0
 Environment=GOGC=50
 Environment=AGENT_DATA_DIR=${INSTALL_DIR}
 Environment=XRAY_LOCATION_ASSET=${INSTALL_DIR}/geodata

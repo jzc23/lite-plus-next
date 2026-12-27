@@ -289,7 +289,7 @@ write_env_and_service() {
         echo "LITE_PANEL_URL=${PANEL_URL}"
       fi
       echo "GOGC=50"
-      echo "GODEBUG=disablethp=1"
+      echo "GODEBUG=disablethp=1,multipathtcp=0"
     } >"$ENV_FILE"
     chown "${RUN_USER}:${RUN_USER}" "$ENV_FILE"
     chmod 0600 "$ENV_FILE"

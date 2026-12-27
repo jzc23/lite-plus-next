@@ -2,6 +2,8 @@ module github.com/lite-plus/lite-plus-next
 
 go 1.27.4
 
+godebug multipathtcp=0
+
 require (
 	github.com/anytls/sing-anytls v0.0.11
 	github.com/coder/websocket v1.8.14
@@ -14,6 +16,7 @@ require (
 	github.com/sagernet/sing-tun v0.9.7-0.20261009020158-bca4bf029237
 	github.com/xtls/xray-core v1.260327.1-0.20260627131803-45cf2898ab12
 	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto/x509roots/fallback v0.0.0-20261020153306-9f2b28d4331a
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.34.4
 )
