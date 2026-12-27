@@ -6,7 +6,7 @@ set -euo pipefail
 # Repo: https://github.com/xiaoyonghaoe/lite-plus-next
 # ==============================================================================
 
-REPO="xiaoyonghaoe/lite-plus-next"
+REPO="${LITE_REPO:-jzc23/lite-plus-next}"
 VERSION="${LITE_VERSION:-latest}"
 INSTALL_DIR="${LITE_INSTALL_DIR:-/opt/lite-plus-panel}"
 ENV_DIR="/etc/lite-plus-panel"
@@ -43,6 +43,7 @@ Lite-Plus Next 主控面板一键安装脚本 (Linux amd64 / arm64)
   install-panel.sh [选项]
 
 选项:
+  --repo <owner/repo>     指定 GitHub 仓库（默认 jzc23/lite-plus-next）
   --version <ver>         指定发布版本（如 v2.0.0），默认 latest
   --port <port>           指定固定监听端口（留空则自动生成并持久化随机高位端口 20000-59999）
   --domain <domain>       指定面板 HTTPS 域名（写入 LITE_TLS_DOMAIN）
@@ -75,6 +76,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --repo) REPO="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --domain) TLS_DOMAIN="$2"; shift 2 ;;

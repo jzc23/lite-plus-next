@@ -6,7 +6,7 @@ set -euo pipefail
 # Repo: https://github.com/xiaoyonghaoe/lite-plus-next
 # ==============================================================================
 
-REPO="xiaoyonghaoe/lite-plus-next"
+REPO="${LITE_REPO:-jzc23/lite-plus-next}"
 VERSION="${LITE_VERSION:-latest}"
 PANEL_URL=""
 AGENT_TOKEN=""
@@ -51,6 +51,7 @@ Lite-Plus Next 节点探针（非 root Agent）一键安装脚本 (Linux amd64 /
 常用选项:
   --panel <url>             主控面板地址（如 https://panel.example.com:27902）
   --token <token>           在面板「节点管理」中为该节点生成的专属 Agent Token
+  --repo <owner/repo>       指定 GitHub 仓库（默认 jzc23/lite-plus-next）
   --version <ver>           指定发布版本（如 v2.0.0），默认 latest
   --ignore-cert             忽略主控自签证书校验（--insecure-tls）
   --no-tuning               跳过 BBR / sysctl / journald / swap 内核调优
@@ -85,6 +86,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --panel) PANEL_URL="$2"; shift 2 ;;
     --token) AGENT_TOKEN="$2"; shift 2 ;;
+    --repo) REPO="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --user) RUN_USER="$2"; shift 2 ;;
     --dir) INSTALL_DIR="$2"; shift 2 ;;
