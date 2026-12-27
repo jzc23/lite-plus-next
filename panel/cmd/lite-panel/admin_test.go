@@ -243,8 +243,9 @@ func TestResetPasswordStdinBehaviorAndNoEcho(t *testing.T) {
 		t.Fatalf("expected new password with internal spaces to verify, ok=%v err=%v", ok, err)
 	}
 
-	// Weak and empty passwords must be rejected.
-	for _, bad := range []string{"", "\r\n", "weak\n", "alllowercase123\n"} {
+	// Weak, empty, and oversized (>4096 bytes) passwords must be rejected.
+	oversized := strings.Repeat("Aa1", 1366) + "\n" // 4098 bytes
+	for _, bad := range []string{"", "\r\n", "weak\n", "alllowercase123\n", oversized} {
 		stdout.Reset()
 		stderr.Reset()
 		code = runAdminCLI([]string{
@@ -256,7 +257,7 @@ func TestResetPasswordStdinBehaviorAndNoEcho(t *testing.T) {
 			"--no-notify",
 		}, strings.NewReader(bad), &stdout, &stderr)
 		if code == 0 {
-			t.Fatalf("expected non-zero exit for bad password %q", bad)
+			t.Fatalf("expected non-zero exit for bad password len=%d", len(bad))
 		}
 	}
 }
@@ -295,6 +296,7 @@ func TestMissingDBMasterKeyAndSymlinkZeroSideEffects(t *testing.T) {
 	})
 
 	t.Run("missing master key errors without creating file or panel.port", func(t *testing.T) {
+		t.Setenv("LITE_MASTER_KEY_HEX", "")
 		fx := setupAdminTestFixture(t)
 		fx.seedTelegram(t, "123456:ABCDEF-secret-token", "https://127.0.0.1:1", true, true)
 		missingKey := filepath.Join(fx.dir, "does-not-exist.key")
@@ -545,29 +547,96 @@ func TestOfflineTelegramNotificationSingleAttemptNoLeakNoDuplicateAlerts(t *test
 			t.Fatalf("expected exit 0 on TG timeout, got %d", code)
 		}
 		combined := stdout.String() + "\n" + stderr.String()
+		if !strings.Contains(strings.ToLower(stderr.String()), "warning") {
+			t.Fatalf("expected warning in stderr on TG timeout, got: %s", stderr.String())
+		}
 		if strings.Contains(combined, secretToken) {
 			t.Fatalf("timeout error leaked bot token: %s", combined)
 		}
 	})
 }
 
-func TestStrictHex64ValidationForMasterKeyEnv(t *testing.T) {
+func TestInvalidBackupDirAbortsWrite(t *testing.T) {
 	fx := setupAdminTestFixture(t)
-	fx.seedTelegram(t, "123456:TOKEN", "http://127.0.0.1:1", true, true)
-	t.Setenv("LITE_MASTER_KEY_HEX", "12345678901234567890123456789012") // 32 ASCII bytes, NOT 64 hex!
-
+	missingBackupDir := filepath.Join(fx.dir, "does-not-exist-dir")
 	var stdout, stderr bytes.Buffer
 	code := runAdminCLI([]string{
-		"revoke-sessions",
+		"set-username",
 		"--db", fx.dbPath,
-		"--master-key-file", fx.masterKeyFile,
-		"--yes",
-		"--no-backup",
+		"--username", "should-not-apply",
+		"--backup-dir", missingBackupDir,
+		"--no-notify",
 	}, strings.NewReader(""), &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("expected exit 0 (commit not rolled back), got %d stderr=%s", code, stderr.String())
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when --backup-dir is invalid")
 	}
-	if !strings.Contains(stderr.String(), "64") {
-		t.Fatalf("expected 64-hex validation error in stderr, got: %s", stderr.String())
+
+	ctx := context.Background()
+	store, err := db.OpenExisting(ctx, fx.dbPath, true, 5000)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
 	}
+	defer store.Close()
+	st, err := auth.GetRecoveryStatus(ctx, store.DB)
+	if err != nil {
+		t.Fatalf("GetRecoveryStatus: %v", err)
+	}
+	if st.Username != "admin" {
+		t.Fatalf("write must be aborted when pre-write backup fails; got username=%q", st.Username)
+	}
+}
+
+func TestStrictHex64ValidationForMasterKeyEnv(t *testing.T) {
+	t.Run("rejects 32-byte ASCII env value", func(t *testing.T) {
+		fx := setupAdminTestFixture(t)
+		fx.seedTelegram(t, "123456:TOKEN", "http://127.0.0.1:1", true, true)
+		t.Setenv("LITE_MASTER_KEY_HEX", "12345678901234567890123456789012") // 32 ASCII bytes, NOT 64 hex!
+
+		var stdout, stderr bytes.Buffer
+		code := runAdminCLI([]string{
+			"revoke-sessions",
+			"--db", fx.dbPath,
+			"--master-key-file", fx.masterKeyFile,
+			"--yes",
+			"--no-backup",
+		}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit 0 (commit not rolled back), got %d stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "64") {
+			t.Fatalf("expected 64-hex validation error in stderr, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("accepts valid 64-hex env value and sends notification", func(t *testing.T) {
+		fx := setupAdminTestFixture(t)
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		fx.seedTelegram(t, "123456:VALID_HEX_TOKEN", srv.URL, true, true)
+		t.Setenv("LITE_MASTER_KEY_HEX", hex.EncodeToString(fx.masterKey))
+		missingKeyFile := filepath.Join(fx.dir, "unused-master.key")
+
+		var stdout, stderr bytes.Buffer
+		code := runAdminCLIWithDeps([]string{
+			"revoke-sessions",
+			"--db", fx.dbPath,
+			"--master-key-file", missingKeyFile,
+			"--yes",
+			"--no-backup",
+		}, strings.NewReader(""), &stdout, &stderr, adminCLIDeps{
+			httpClient: &http.Client{Timeout: 5 * time.Second},
+		})
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d stderr=%s", code, stderr.String())
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("expected 1 telegram notification using LITE_MASTER_KEY_HEX, got %d (stderr=%s)", hits.Load(), stderr.String())
+		}
+	})
 }

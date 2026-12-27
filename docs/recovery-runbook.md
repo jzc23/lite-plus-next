@@ -3,7 +3,7 @@
 本手册用于管理员忘记用户名/密码、丢失 TOTP 设备或需要紧急吊销全部 Web 会话时，通过**受控本地 CLI** 安全恢复访问权限。
 
 > **安全边界说明**
-> - `lite-panel admin` 是严格独立的本地入口，**不会**启动 HTTP/TLS 服务、**不会**加载/生成 `master.key`、**不会**创建 `panel.port` 或自动建库迁移。
+> - `lite-panel admin` 是严格独立的本地入口，**不会**启动 HTTP/TLS 服务、**不会**生成 `master.key`（仅在发送离线 Telegram 通知时**只读加载**既有 `master.key`）、**不会**创建 `panel.port` 或自动建库迁移。
 > - **严禁**通过 `--password`、`--password-env` 或位置参数传递明文密码，CLI 会直接拒绝。
 > - 写操作默认在修改前通过 `VACUUM INTO` 生成 `panel.db.bak-<UTC时间戳>` 快照；磁盘空间紧张时才应使用 `--no-backup`。
 > - 离线 Telegram 通知仅在写操作提交成功后单次发送（0 重试、5s 超时），失败不会回滚已提交的数据库变更；若使用 `LITE_MASTER_KEY_HEX` 环境变量，其值必须为**严格 64 位十六进制字符**。
@@ -52,6 +52,9 @@ read -rs NEW_PW && printf '%s\n' "$NEW_PW" | \
   sudo -u lite-panel /opt/lite-plus-panel/lite-panel admin reset-password \
     --data-dir /opt/lite-plus-panel/data --password-stdin; unset NEW_PW
 ```
+常用可选参数：
+- `--enable-password=false`：仅更新密码哈希，不自动开启密码登录（默认为 `true`）。
+- `--revoke-sessions=false`：保留当前活跃 Web 会话（默认为 `true`，即吊销全部会话）。
 
 ### 3. 修改管理员用户名
 ```bash
@@ -71,6 +74,7 @@ sudo -u lite-panel /opt/lite-plus-panel/lite-panel admin enable-password \
 sudo -u lite-panel /opt/lite-plus-panel/lite-panel admin disable-totp \
   --data-dir /opt/lite-plus-panel/data
 ```
+可选参数：`--keep-sessions`（默认会吊销全部活跃 Web 会话；附加此旗标可保留现有会话）。
 > 若输出提示 `WARNING: Cloudflare SSH_SECRET_KV still retains the old TOTP secret`，请在恢复登录后台后立即前往 Cloudflare / SSH 相关设置页清理或重新同步 `SSH_SECRET_KV`。
 
 ### 6. 吊销全部 Web 会话（保留 API Token）
@@ -146,3 +150,46 @@ sudo systemctl restart lite-panel
 
 ### 4. 跳过离线 Telegram 通知
 在无外网或排查通知问题时，可附加 `--no-notify` 避免等待 5s 超时。
+
+### 5. 从 `.bak-*` 快照回滚恢复
+如果恢复操作后出现异常，需要回滚到写前生成的 `panel.db.bak-<UTC>-<rand4>` 快照，请严格按以下步骤操作：
+
+1. **停止面板服务**（防止回滚期间并发写入）：
+   ```bash
+   sudo systemctl stop lite-panel
+   # Docker 环境：docker stop lite-plus-next-panel
+   ```
+2. **隔离当前数据库文件及其 `-wal` / `-shm`（不要直接删除）**：
+   ```bash
+   DATA_DIR=/opt/lite-plus-panel/data
+   ISO_DIR="$DATA_DIR/rollback-isolated-$(date -u +%Y%m%dT%H%M%SZ)"
+   sudo mkdir -m 700 -p "$ISO_DIR"
+   sudo find "$DATA_DIR" -maxdepth 1 -type f \( -name 'panel.db' -o -name 'panel.db-wal' -o -name 'panel.db-shm' \) -exec mv -t "$ISO_DIR" {} +
+   ```
+3. **校验备份快照完整性并复制为 `panel.db`**（将 `<BAK_FILE>` 替换为实际备份文件名）：
+   ```bash
+   BAK_FILE="$DATA_DIR/panel.db.bak-<UTC>-<rand4>"
+   # 若系统安装了 sqlite3，可先执行完整性校验：
+   sqlite3 "$BAK_FILE" "PRAGMA integrity_check;"
+   sudo cp "$BAK_FILE" "$DATA_DIR/panel.db"
+   ```
+4. **修正属主与权限为 `0600`**（SEC-12：严禁裸 `chown ... panel.db*`）：
+   ```bash
+   sudo chmod 600 "$DATA_DIR/panel.db"
+   sudo find "$DATA_DIR" -maxdepth 1 -type f -name 'panel.db*' -exec chown lite-panel:lite-panel {} +
+   ```
+5. **重启面板服务**：
+   ```bash
+   sudo systemctl start lite-panel
+   # Docker 环境：docker start lite-plus-next-panel
+   ```
+6. **验证登录与业务状态正常**：
+   ```bash
+   sudo -u lite-panel /opt/lite-plus-panel/lite-panel admin status --data-dir "$DATA_DIR"
+   ```
+7. **确认无误后清理隔离目录与旧备份文件**：
+   ```bash
+   sudo rm -rf "$ISO_DIR"
+   sudo rm -f "$DATA_DIR"/panel.db.bak-*
+   sudo rm -rf "$DATA_DIR"/.recovery-bak-*
+   ```

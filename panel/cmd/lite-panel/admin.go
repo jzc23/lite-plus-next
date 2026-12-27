@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,7 +71,10 @@ func runAdminCLIWithDeps(args []string, stdin io.Reader, stdout, stderr io.Write
 		deps.now = func() time.Time { return time.Now().UTC() }
 	}
 	if deps.httpClient == nil {
-		deps.httpClient = &http.Client{Timeout: defaultTelegramTimeout}
+		deps.httpClient = &http.Client{
+			Timeout:       defaultTelegramTimeout,
+			CheckRedirect: refuseTelegramRedirect,
+		}
 	}
 
 	opts := defaultAdminOptions()
@@ -548,7 +554,7 @@ func withWritableRecoveryDB(ctx context.Context, opts *adminOptions, subcmd stri
 	}()
 
 	if !opts.noBackup {
-		backupName := fmt.Sprintf("panel.db.bak-%s", deps.now().UTC().Format("20060102T150405Z"))
+		backupName := fmt.Sprintf("panel.db.bak-%s-%s", deps.now().UTC().Format("20060102T150405Z"), randomHex4())
 		createdPath, err := store.BackupVACUUMInto(ctx, opts.backupDir, backupName)
 		if err != nil {
 			return nil, fmt.Errorf("pre-write backup failed (aborted; if disk is full you may re-run with --no-backup): %w", err)
@@ -668,10 +674,12 @@ func sendOfflineTelegramOnce(ctx context.Context, masterKeyFile string, cfg *off
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := deps.httpClient
-	if client == nil {
-		client = &http.Client{Timeout: defaultTelegramTimeout}
+	baseClient := deps.httpClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: defaultTelegramTimeout}
 	}
+	client := *baseClient
+	client.CheckRedirect = refuseTelegramRedirect
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("telegram request failed: %s", sanitizeTelegramText(err.Error(), botToken))
@@ -699,9 +707,27 @@ func sendOfflineTelegramOnce(ctx context.Context, masterKeyFile string, cfg *off
 	return nil
 }
 
+func refuseTelegramRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func randomHex4() string {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%04x", time.Now().UTC().UnixNano()&0xffff)
+}
+
 func sanitizeTelegramText(s, botToken string) string {
 	if botToken != "" {
 		s = strings.ReplaceAll(s, botToken, "[REDACTED]")
+		if q := url.QueryEscape(botToken); q != botToken {
+			s = strings.ReplaceAll(s, q, "[REDACTED]")
+		}
+		if p := url.PathEscape(botToken); p != botToken {
+			s = strings.ReplaceAll(s, p, "[REDACTED]")
+		}
 	}
 	return botTokenPathPattern.ReplaceAllString(s, "/bot[REDACTED]")
 }
@@ -765,32 +791,38 @@ func confirmAction(prompt string, stdin io.Reader, stderr io.Writer) (bool, erro
 }
 
 func readBoundedLine(r io.Reader, maxBytes int) ([]byte, error) {
-	buf := make([]byte, 0, 128)
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	buf := make([]byte, maxBytes)
+	defer clear(buf)
+	n := 0
 	var b [1]byte
 	for {
-		n, err := r.Read(b[:])
-		if n > 0 {
+		readN, err := r.Read(b[:])
+		if readN > 0 {
 			if b[0] == '\n' {
 				break
 			}
-			if len(buf) >= maxBytes {
-				clear(buf)
+			if n >= maxBytes {
 				return nil, fmt.Errorf("input exceeds maximum length of %d bytes", maxBytes)
 			}
-			buf = append(buf, b[0])
+			buf[n] = b[0]
+			n++
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			clear(buf)
 			return nil, err
 		}
 	}
-	if len(buf) > 0 && buf[len(buf)-1] == '\r' {
-		buf = buf[:len(buf)-1]
+	if n > 0 && buf[n-1] == '\r' {
+		n--
 	}
-	return buf, nil
+	out := make([]byte, n)
+	copy(out, buf[:n])
+	return out, nil
 }
 
 func isReadonlyOrPermError(err error) bool {
@@ -802,6 +834,7 @@ func isReadonlyOrPermError(err error) bool {
 	}
 	msg := strings.ToUpper(err.Error())
 	return strings.Contains(msg, "SQLITE_READONLY") ||
+		strings.Contains(msg, "SQLITE_CANTOPEN") ||
 		strings.Contains(msg, "READONLY DATABASE") ||
 		strings.Contains(msg, "PERMISSION DENIED")
 }
