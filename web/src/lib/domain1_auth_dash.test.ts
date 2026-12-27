@@ -54,6 +54,8 @@ describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cyc
     qc.setQueryData(authKeys.installStatus, { installed: true });
     qc.setQueryData(authKeys.health, { status: 'ok' });
     qc.setQueryData(authKeys.me, null);
+    qc.setQueryData(authKeys.sessions, { items: [{ id: 'sess-1' }] });
+    qc.setQueryData(['auth', 'passkeys'], { items: [{ id: 'pk-1' }] });
     qc.setQueryData(['servers'], [{ uuid: 's1' }]);
     qc.setQueryData(['dashboard', 'summary'], { total: 1 });
 
@@ -61,6 +63,9 @@ describe('Domain 1 auth 401 redirect, offline FX fallback, and short billing cyc
 
     expect(qc.getQueryData(authKeys.installStatus)).toEqual({ installed: true });
     expect(qc.getQueryData(authKeys.health)).toEqual({ status: 'ok' });
+    expect(qc.getQueryData(authKeys.me)).toBeNull();
+    expect(qc.getQueryData(authKeys.sessions)).toBeUndefined();
+    expect(qc.getQueryData(['auth', 'passkeys'])).toBeUndefined();
     expect(qc.getQueryData(['servers'])).toBeUndefined();
     expect(qc.getQueryData(['dashboard', 'summary'])).toBeUndefined();
   });

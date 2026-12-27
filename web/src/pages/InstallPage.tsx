@@ -3,6 +3,7 @@ import { Check, ChevronDown, Copy, Loader2, Moon, Palette, RefreshCw, Sun } from
 import { useEffect, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useNavigate } from 'react-router-dom';
+import { toast } from 'sonner';
 import { useInstallSetupMutation } from '@/api/auth';
 import { ApiClientError } from '@/api/client';
 import {
@@ -71,7 +72,10 @@ export function InstallPage() {
     const text = usernameValue.trim();
     if (!text) return;
     const ok = await copyText(text);
-    if (!ok) return;
+    if (!ok) {
+      toast.error('复制失败，请手动选中复制');
+      return;
+    }
     setCopied(true);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
@@ -84,7 +88,10 @@ export function InstallPage() {
 
   const handleRegenerateUsername = () => {
     const next = generateInitialAdminUsername();
-    if (!next) return;
+    if (!next) {
+      toast.error('当前环境不支持安全随机生成，请手动输入账号');
+      return;
+    }
     setValue('username', next, { shouldDirty: true, shouldValidate: true });
     setCopied(false);
   };

@@ -37,12 +37,15 @@ export const authKeys = {
 
 /**
  * Cancels and removes all cached authenticated queries (including stale 401 errors
- * left over from an expired session) without disturbing public install/health/auth state.
+ * and sensitive auth sub-queries like sessions/passkeys) without disturbing public
+ * install/health state or the auth/me gate query itself.
  */
 export function clearAuthenticatedQueryCache(qc: QueryClient): void {
   const isProtectedQuery = (query: { queryKey: readonly unknown[] }) => {
-    const root = query.queryKey[0];
-    return root !== 'install' && root !== 'health' && root !== 'auth';
+    const [root, sub] = query.queryKey;
+    if (root === 'install' || root === 'health') return false;
+    if (root === 'auth') return sub !== 'me';
+    return true;
   };
   void qc.cancelQueries({ predicate: isProtectedQuery });
   qc.removeQueries({ predicate: isProtectedQuery });

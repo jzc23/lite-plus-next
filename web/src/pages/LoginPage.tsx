@@ -359,6 +359,7 @@ export function LoginPage() {
                     className="h-10 sm:h-9 shrink-0"
                     onClick={() => {
                       totpForm.reset();
+                      setChallengeToken('');
                       setStep('password');
                       setFeedback(null);
                     }}
