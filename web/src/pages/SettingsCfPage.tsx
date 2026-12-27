@@ -170,6 +170,8 @@ export function SettingsCfPage() {
     admin_proxy_only: boolean;
     admin_proxy_user_ids: string[];
     panel_host_override: string;
+    trust_proxy_headers: boolean;
+    trusted_proxy_cidrs: string;
   } | null>(null);
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -207,6 +209,8 @@ export function SettingsCfPage() {
     admin_proxy_only: panelAccess?.admin_proxy_only ?? false,
     admin_proxy_user_ids: panelAccess?.admin_proxy_user_ids ?? [],
     panel_host_override: panelAccess?.panel_host_override ?? '',
+    trust_proxy_headers: panelAccess?.trust_proxy_headers ?? false,
+    trusted_proxy_cidrs: panelAccess?.trusted_proxy_cidrs ?? '',
   };
   const passkeys = passkeysQuery.data ?? [];
   const allProxyUsers = useMemo(() => proxyUsersQuery.data ?? [], [proxyUsersQuery.data]);
@@ -270,6 +274,8 @@ export function SettingsCfPage() {
         admin_proxy_only: effectivePanelAccess.admin_proxy_only,
         admin_proxy_user_ids: effectivePanelAccess.admin_proxy_user_ids,
         panel_host_override: effectivePanelAccess.panel_host_override.trim(),
+        trust_proxy_headers: effectivePanelAccess.trust_proxy_headers,
+        trusted_proxy_cidrs: effectivePanelAccess.trusted_proxy_cidrs.trim(),
       });
       setPanelAccessDraft(null);
       setNotice('面板访问安全策略已保存并同步下发至全部代理节点 ✓');
@@ -1480,6 +1486,48 @@ export function SettingsCfPage() {
                     : '无'}
                 </div>
               </div>
+            </div>
+
+            <div className="p-3.5 rounded-lg border border-border bg-muted/20 space-y-3">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="text-xs font-medium text-foreground">
+                    信任反向代理请求头（X-Forwarded-For / X-Real-IP / CF-Connecting-IP）
+                  </div>
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                    当面板通过 Nginx / Caddy / 1Panel 等反向代理接入公网时开启，自动解析访问者真实公网 IP（用于登录限流、审计日志、SSH 仅放行本机 IP 等），不再识别为 127.0.0.1；面板直接暴露公网时请保持关闭以防请求头伪造。
+                  </p>
+                </div>
+                <Switch
+                  checked={effectivePanelAccess.trust_proxy_headers}
+                  onChange={(next) =>
+                    setPanelAccessDraft({
+                      ...effectivePanelAccess,
+                      trust_proxy_headers: next,
+                    })
+                  }
+                  ariaLabel="切换信任反向代理请求头"
+                />
+              </div>
+              {effectivePanelAccess.trust_proxy_headers && (
+                <div className="space-y-1.5 pt-2 border-t border-border/70">
+                  <Label className="text-[11px] text-muted-foreground">
+                    受信任反代 IP / CIDR（可选，逗号分隔；留空默认信任本机回环与内网反代 127.0.0.1/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16）
+                  </Label>
+                  <Input
+                    type="text"
+                    value={effectivePanelAccess.trusted_proxy_cidrs}
+                    onChange={(e) =>
+                      setPanelAccessDraft({
+                        ...effectivePanelAccess,
+                        trusted_proxy_cidrs: e.target.value,
+                      })
+                    }
+                    placeholder="留空使用默认本机/内网反代，或填写如：127.0.0.1, 10.0.0.0/8"
+                    className="font-mono"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-border">
