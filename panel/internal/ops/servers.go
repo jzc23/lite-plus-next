@@ -10,15 +10,18 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/lite-plus/lite-plus-next/panel/internal/audit"
+	"github.com/lite-plus/lite-plus-next/panel/internal/auth"
 	"github.com/lite-plus/lite-plus-next/panel/internal/billing"
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -1165,14 +1168,15 @@ func (s *Service) ApplyDeploymentProfile(ctx context.Context, uuid string) (*Dep
 // GenerateInstallCommands produces 4-platform non-root install commands (linux/windows/macos/docker).
 // All generated URLs strictly enforce https:// for script fetching and wss:// for agent WebSocket transport.
 func (s *Service) GenerateInstallCommands(ctx context.Context, uuid string, rawTokenPlaceholder string) (*InstallCommandsResult, error) {
+	return s.generateInstallCommandsWithHost(ctx, uuid, rawTokenPlaceholder, "")
+}
+
+func (s *Service) generateInstallCommandsWithHost(ctx context.Context, uuid string, rawTokenPlaceholder string, reqHost string) (*InstallCommandsResult, error) {
 	prof, err := s.GetDeploymentProfile(ctx, uuid)
 	if err != nil {
 		return nil, err
 	}
-	rawPanelURL := prof.Config.CustomPanelURL
-	if strings.TrimSpace(rawPanelURL) == "" {
-		rawPanelURL = s.panelURL
-	}
+	rawPanelURL := s.resolveInstallPanelURL(ctx, prof.Config.CustomPanelURL, reqHost)
 	httpsBase := enforceHTTPSPanelBase(rawPanelURL)
 	wssEndpoint := enforceWSSAgentEndpoint(rawPanelURL)
 
@@ -1241,6 +1245,74 @@ func (s *Service) GenerateInstallCommands(ctx context.Context, uuid string, rawT
 	}, nil
 }
 
+// resolveInstallPanelURL selects the public panel URL for agent install commands in priority order:
+//  1. Per-node deployment profile custom_panel_url
+//  2. Explicit LITE_PANEL_URL (panelURLExplicit == true)
+//  3. Global custom panel domain from panel_host_override (preferring domain over IP)
+//  4. Reverse-proxy / incoming request Host (trusted X-Forwarded-Host / r.Host)
+//  5. Service fallback auto-detected TLS endpoint
+func (s *Service) resolveInstallPanelURL(ctx context.Context, customNodeURL string, reqHost string) string {
+	if v := strings.TrimSpace(customNodeURL); v != "" {
+		return v
+	}
+	if s.panelURLExplicit && s.panelURL != "" {
+		return s.panelURL
+	}
+	if override := s.loadPanelHostOverride(ctx); override != "" {
+		if preferred := pickPreferredPanelHost(override); preferred != "" {
+			return preferred
+		}
+	}
+	if host := netguard.SanitizePanelHost(reqHost); host != "" {
+		return host
+	}
+	return s.panelURL
+}
+
+func (s *Service) loadPanelHostOverride(ctx context.Context) string {
+	s.mu.RLock()
+	fn := s.panelHostOverrideLookup
+	s.mu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return strings.TrimSpace(fn(ctx))
+}
+
+func pickPreferredPanelHost(override string) string {
+	var firstIP string
+	for _, piece := range strings.Split(override, ",") {
+		entry := strings.TrimSpace(piece)
+		if entry == "" {
+			continue
+		}
+		hostOnly := netguard.ExtractHostOnly(entry)
+		if hostOnly == "" {
+			continue
+		}
+		if _, err := netip.ParseAddr(hostOnly); err == nil {
+			if firstIP == "" {
+				firstIP = entry
+			}
+			continue
+		}
+		return entry
+	}
+	return firstIP
+}
+
+func extractRequestPanelHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if xfh := auth.TrustedForwardedHost(r); xfh != "" {
+		if sanitized := netguard.SanitizePanelHost(xfh); sanitized != "" {
+			return sanitized
+		}
+	}
+	return netguard.SanitizePanelHost(r.Host)
+}
+
 // enforceHTTPSPanelBase converts any panel URL (http://, https://, ws://, wss://, or schemeless)
 // into a clean https://<host[:port][basePath]> URL without trailing /api/agent/ws.
 func enforceHTTPSPanelBase(raw string) string {
@@ -1251,18 +1323,22 @@ func enforceHTTPSPanelBase(raw string) string {
 	low := strings.ToLower(u)
 	switch {
 	case strings.HasPrefix(low, "https://"):
-		u = "https://" + u[len("https://"):]
+		u = u[len("https://"):]
 	case strings.HasPrefix(low, "http://"):
-		u = "https://" + u[len("http://"):]
+		u = u[len("http://"):]
 	case strings.HasPrefix(low, "wss://"):
-		u = "https://" + u[len("wss://"):]
+		u = u[len("wss://"):]
 	case strings.HasPrefix(low, "ws://"):
-		u = "https://" + u[len("ws://"):]
-	default:
-		u = "https://" + u
+		u = u[len("ws://"):]
 	}
 	u = strings.TrimSuffix(u, "/api/agent/ws")
-	return strings.TrimRight(u, "/")
+	u = strings.TrimRight(u, "/")
+	if slash := strings.Index(u, "/"); slash >= 0 {
+		u = netguard.FormatURLHost(u[:slash]) + u[slash:]
+	} else {
+		u = netguard.FormatURLHost(u)
+	}
+	return "https://" + u
 }
 
 // enforceWSSAgentEndpoint converts any panel URL into a strict wss://<host[:port][basePath]>/api/agent/ws endpoint.
@@ -1477,7 +1553,7 @@ func (s *Service) handleApplyDeployment(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Service) handleGetInstallCommands(w http.ResponseWriter, r *http.Request) {
-	res, err := s.GenerateInstallCommands(r.Context(), r.PathValue("uuid"), r.URL.Query().Get("token"))
+	res, err := s.generateInstallCommandsWithHost(r.Context(), r.PathValue("uuid"), r.URL.Query().Get("token"), extractRequestPanelHost(r))
 	if err != nil {
 		apierr.WriteError(w, err)
 		return
