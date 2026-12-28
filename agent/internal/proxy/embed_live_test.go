@@ -277,15 +277,42 @@ func TestEmbeddedDualCoreLiveSocketsTrafficAndAccounting(t *testing.T) {
 	}
 
 	// 5. Verify Interceptor captured REAL traffic deltas from BOTH Xray and sing-box!
-	batch := mgr.Interceptor().FlushUsageBatch()
+	// Server-side copy/accounting goroutines may flush slightly after the client receives HTTP 200.
 	seenUsers := make(map[string]wsproto.UsageDeltaRecord)
-	for _, rec := range batch.Records {
-		seenUsers[rec.UserID] = rec
+	allReady := func() bool {
+		for _, uid := range []string{"u-xray", "u-sb-ss", "u-sb-anytls"} {
+			rec, ok := seenUsers[uid]
+			if !ok || rec.UploadBytes <= 0 || rec.DownloadBytes < int64(len(targetPayload)) {
+				return false
+			}
+		}
+		return true
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		batch := mgr.Interceptor().FlushUsageBatch()
+		for _, rec := range batch.Records {
+			cur := seenUsers[rec.UserID]
+			cur.UserID = rec.UserID
+			if rec.InboundID != "" {
+				cur.InboundID = rec.InboundID
+			}
+			if rec.VirtualInboundID != "" {
+				cur.VirtualInboundID = rec.VirtualInboundID
+			}
+			cur.UploadBytes += rec.UploadBytes
+			cur.DownloadBytes += rec.DownloadBytes
+			seenUsers[rec.UserID] = cur
+		}
+		if allReady() || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	for _, uid := range []string{"u-xray", "u-sb-ss", "u-sb-anytls"} {
 		rec, ok := seenUsers[uid]
 		if !ok {
-			t.Fatalf("expected real usage accounting for user %q, got records=%+v", uid, batch.Records)
+			t.Fatalf("expected real usage accounting for user %q, got records=%+v", uid, seenUsers)
 		}
 		if rec.UploadBytes <= 0 || rec.DownloadBytes < int64(len(targetPayload)) {
 			t.Fatalf("expected real up/down bytes for %q, got %+v", uid, rec)

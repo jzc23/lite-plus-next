@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: '0'
+  AGENT_TAGS: with_utls,with_quic,with_gvisor
+
+jobs:
+  go:
+    name: Go Vet, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet -tags "$AGENT_TAGS" ./...
+
+      - name: go test
+        run: go test -count=1 -tags "$AGENT_TAGS" ./...
+
+      - name: go build binaries
+        run: |
+          go build -tags "$AGENT_TAGS" -o /tmp/lite-agent ./agent/cmd/lite-agent
+          go build -o /tmp/lite-panel ./panel/cmd/lite-panel
+          go build -o /tmp/lite-ctl ./cmd/lite-ctl
+
+  web:
+    name: Web Typecheck, Lint, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm run test
+
+      - name: Production build
+        run: npm run build
+
+  cf-worker:
+    name: CF Worker Typecheck & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: cf-worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: cf-worker/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+  scripts:
+    name: Shell Syntax Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check shell scripts
+        run: |
+          for f in scripts/*.sh; do
+            echo "Checking $f"
+            bash -n "$f"
+          done
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - go
+      - web
+      - cf-worker
+      - scripts
+    steps:
+      - name: Verify all required checks passed
+        run: |
+          echo "go=${{ needs.go.result }}"
+          echo "web=${{ needs.web.result }}"
+          echo "cf-worker=${{ needs.cf-worker.result }}"
+          echo "scripts=${{ needs.scripts.result }}"
+          if [ "${{ needs.go.result }}" != "success" ] || \
+             [ "${{ needs.web.result }}" != "success" ] || \
+             [ "${{ needs.cf-worker.result }}" != "success" ] || \
+             [ "${{ needs.scripts.result }}" != "success" ]; then
+            echo "ERROR: one or more CI jobs did not succeed" >&2
+            exit 1
+          fi

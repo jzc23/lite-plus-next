@@ -243,6 +243,7 @@ func TestTelegramHTTPRoutesAndScopes(t *testing.T) {
 		SilenceMode:            SilenceOff,
 	})
 	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/notify/telegram", bytes.NewReader(putBody))
+	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(cookie)
 	resp, err = ts.Client().Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
