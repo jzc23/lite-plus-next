@@ -253,35 +253,100 @@ func (f *fakeNATIntegrityBackend) SetExpectedNAT(expectNFT bool, expectV4, expec
 	f.expectV6 = expectV6
 }
 
-func TestManager_LoadSavedSnapshot_SetsExpectedNAT(t *testing.T) {
-	layout := agentrt.NewLayout(t.TempDir())
-	if err := layout.EnsureDirs(); err != nil {
-		t.Fatalf("EnsureDirs: %v", err)
-	}
-	snap := wsproto.FirewallApplyPayload{
-		Revision: 7,
-		SSHPort:  22,
+func TestEffectivePortRedirects_ExcludesSelfRedirects(t *testing.T) {
+	// Self-redirect only -> all false.
+	selfOnly := wsproto.FirewallApplyPayload{
 		PortRedirects: []wsproto.FirewallPortRedirectSpec{
-			{ID: "hy2-v4", Protocol: "udp", SourcePorts: "20000-30000", TargetPort: 443, Stack: "v4"},
+			{ID: "self-v4", Protocol: "udp", SourcePorts: "443", TargetPort: 443, Stack: "v4"},
+			{ID: "self-dual", Protocol: "udp", SourcePorts: "8443", TargetPort: 8443, Stack: "dual"},
 		},
 	}
-	data, err := json.Marshal(snap)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
+	nft, v4, v6 := EffectivePortRedirects(selfOnly)
+	if nft || v4 || v6 {
+		t.Fatalf("expected all false for self-redirect-only payload, got nft=%v v4=%v v6=%v", nft, v4, v6)
 	}
-	if err := os.WriteFile(layout.FirewallSnapshotPath(), data, 0o600); err != nil {
-		t.Fatalf("write snapshot: %v", err)
+	if HasPortRedirectsForStack(selfOnly, "v4") || HasPortRedirectsForStack(selfOnly, "v6") {
+		t.Fatalf("HasPortRedirectsForStack must exclude self-redirects")
 	}
 
-	be := &fakeNATIntegrityBackend{}
-	_ = NewManager(Config{
-		Layout:  layout,
-		Backend: be,
+	// Self-redirect on v6 + real redirect on v4 -> nft=true, v4=true, v6=false.
+	mixed := wsproto.FirewallApplyPayload{
+		PortRedirects: []wsproto.FirewallPortRedirectSpec{
+			{ID: "self-v6", Protocol: "udp", SourcePorts: "8443", TargetPort: 8443, Stack: "v6"},
+			{ID: "real-v4", Protocol: "udp", SourcePorts: "20000-30000", TargetPort: 443, Stack: "v4"},
+		},
+	}
+	nft, v4, v6 = EffectivePortRedirects(mixed)
+	if !nft || !v4 || v6 {
+		t.Fatalf("expected (true, true, false) for mixed payload, got nft=%v v4=%v v6=%v", nft, v4, v6)
+	}
+}
+
+func TestManager_LoadSavedSnapshot_SetsExpectedNAT(t *testing.T) {
+	t.Run("legacy snapshot falls back to EffectivePortRedirects", func(t *testing.T) {
+		layout := agentrt.NewLayout(t.TempDir())
+		if err := layout.EnsureDirs(); err != nil {
+			t.Fatalf("EnsureDirs: %v", err)
+		}
+		snap := wsproto.FirewallApplyPayload{
+			Revision: 7,
+			SSHPort:  22,
+			PortRedirects: []wsproto.FirewallPortRedirectSpec{
+				{ID: "hy2-v4", Protocol: "udp", SourcePorts: "20000-30000", TargetPort: 443, Stack: "v4"},
+				{ID: "self-v6", Protocol: "udp", SourcePorts: "8443", TargetPort: 8443, Stack: "v6"},
+			},
+		}
+		data, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if err := os.WriteFile(layout.FirewallSnapshotPath(), data, 0o600); err != nil {
+			t.Fatalf("write snapshot: %v", err)
+		}
+
+		be := &fakeNATIntegrityBackend{}
+		_ = NewManager(Config{Layout: layout, Backend: be})
+		if !be.called {
+			t.Fatal("expected loadSavedSnapshot to call SetExpectedNAT")
+		}
+		if !be.expectNFT || !be.expectV4 || be.expectV6 {
+			t.Fatalf("unexpected SetExpectedNAT args: nft=%v v4=%v v6=%v", be.expectNFT, be.expectV4, be.expectV6)
+		}
 	})
-	if !be.called {
-		t.Fatal("expected loadSavedSnapshot to call SetExpectedNAT")
-	}
-	if !be.expectNFT || !be.expectV4 || be.expectV6 {
-		t.Fatalf("unexpected SetExpectedNAT args: nft=%v v4=%v v6=%v", be.expectNFT, be.expectV4, be.expectV6)
-	}
+
+	t.Run("persisted false NAT flags override non-empty PortRedirects", func(t *testing.T) {
+		layout := agentrt.NewLayout(t.TempDir())
+		if err := layout.EnsureDirs(); err != nil {
+			t.Fatalf("EnsureDirs: %v", err)
+		}
+		f := false
+		snap := savedFirewallSnapshot{
+			FirewallApplyPayload: wsproto.FirewallApplyPayload{
+				Revision: 8,
+				SSHPort:  22,
+				PortRedirects: []wsproto.FirewallPortRedirectSpec{
+					{ID: "hy2-dual", Protocol: "udp", SourcePorts: "20000-30000", TargetPort: 443, Stack: "dual"},
+				},
+			},
+			NATNFTApplied: &f,
+			NATV4Applied:  &f,
+			NATV6Applied:  &f,
+		}
+		data, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if err := os.WriteFile(layout.FirewallSnapshotPath(), data, 0o600); err != nil {
+			t.Fatalf("write snapshot: %v", err)
+		}
+
+		be := &fakeNATIntegrityBackend{}
+		_ = NewManager(Config{Layout: layout, Backend: be})
+		if !be.called {
+			t.Fatal("expected loadSavedSnapshot to call SetExpectedNAT")
+		}
+		if be.expectNFT || be.expectV4 || be.expectV6 {
+			t.Fatalf("expected persisted false NAT flags to win, got nft=%v v4=%v v6=%v", be.expectNFT, be.expectV4, be.expectV6)
+		}
+	})
 }

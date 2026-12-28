@@ -213,20 +213,56 @@ func formatNFTRuleLines(r wsproto.FirewallRuleSpec) []string {
 	return []string{fmt.Sprintf("%s %s %s%s", srcPart, l4Part, verdict, commentSuffix)}
 }
 
-// HasPortRedirectsForStack reports whether p contains any port redirect matching stack ("v4" or "v6"),
-// treating "dual" entries as matching both stacks.
-func HasPortRedirectsForStack(p wsproto.FirewallApplyPayload, stack string) bool {
-	want := strings.ToLower(strings.TrimSpace(stack))
-	if want != "v4" && want != "v6" {
+func isEffectivePortRedirect(r wsproto.FirewallPortRedirectSpec) bool {
+	if strings.ToLower(strings.TrimSpace(r.Protocol)) != "udp" {
 		return false
 	}
+	srcPorts := strings.TrimSpace(r.SourcePorts)
+	if srcPorts == "" || srcPorts == "*" || georule.ValidatePortExpr(srcPorts) != nil {
+		return false
+	}
+	if r.TargetPort < 1 || r.TargetPort > 65535 {
+		return false
+	}
+	if srcPorts == strconv.Itoa(r.TargetPort) {
+		return false
+	}
+	st := strings.ToLower(strings.TrimSpace(r.Stack))
+	return st == "v4" || st == "v6" || st == "dual"
+}
+
+// EffectivePortRedirects reports whether p contains any port redirect rule that will actually
+// be rendered for nftables, iptables (v4), and ip6tables (v6), skipping invalid and self-redirect
+// (source_ports == target_port) entries.
+func EffectivePortRedirects(p wsproto.FirewallApplyPayload) (hasNFT, hasV4, hasV6 bool) {
 	for _, r := range p.PortRedirects {
+		if !isEffectivePortRedirect(r) {
+			continue
+		}
 		st := strings.ToLower(strings.TrimSpace(r.Stack))
-		if st == want || st == "dual" {
-			return true
+		hasNFT = true
+		if st == "v4" || st == "dual" {
+			hasV4 = true
+		}
+		if st == "v6" || st == "dual" {
+			hasV6 = true
 		}
 	}
-	return false
+	return hasNFT, hasV4, hasV6
+}
+
+// HasPortRedirectsForStack reports whether p contains any effective port redirect matching stack
+// ("v4" or "v6"), treating "dual" entries as matching both stacks and excluding skipped self-redirects.
+func HasPortRedirectsForStack(p wsproto.FirewallApplyPayload, stack string) bool {
+	_, hasV4, hasV6 := EffectivePortRedirects(p)
+	switch strings.ToLower(strings.TrimSpace(stack)) {
+	case "v4":
+		return hasV4
+	case "v6":
+		return hasV6
+	default:
+		return false
+	}
 }
 
 // RenderNFTablesNATScript builds the deterministic nftables ruleset for the isolated
@@ -260,19 +296,10 @@ func RenderNFTablesNATScript(p wsproto.FirewallApplyPayload) string {
 	var ruleLines []string
 	commentReplacer := strings.NewReplacer(`"`, `'`, "\n", "", "\r", "")
 	for _, r := range sorted {
-		if strings.ToLower(strings.TrimSpace(r.Protocol)) != "udp" {
+		if !isEffectivePortRedirect(r) {
 			continue
 		}
 		srcPorts := strings.TrimSpace(r.SourcePorts)
-		if srcPorts == "" || srcPorts == "*" || georule.ValidatePortExpr(srcPorts) != nil {
-			continue
-		}
-		if r.TargetPort < 1 || r.TargetPort > 65535 {
-			continue
-		}
-		if srcPorts == strconv.Itoa(r.TargetPort) {
-			continue
-		}
 		safeID := commentReplacer.Replace(strings.TrimSpace(r.ID))
 		st := strings.ToLower(strings.TrimSpace(r.Stack))
 		switch st {

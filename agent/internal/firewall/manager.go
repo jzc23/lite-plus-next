@@ -196,7 +196,14 @@ func (m *Manager) Apply(ctx context.Context, raw wsproto.FirewallApplyPayload) (
 	if err := agentrt.AtomicWriteFile(m.layout.FirewallBootPath(), []byte(script), 0o640); err != nil {
 		m.logger.Warn("failed persisting firewall-boot.nft", "err", err)
 	}
-	if snapBytes, err := json.MarshalIndent(norm, "", "  "); err == nil {
+	snap := savedFirewallSnapshot{FirewallApplyPayload: norm}
+	if sb, ok := m.backend.(NATStatusBackend); ok {
+		n, v4, v6 := sb.AppliedNAT()
+		snap.NATNFTApplied = &n
+		snap.NATV4Applied = &v4
+		snap.NATV6Applied = &v6
+	}
+	if snapBytes, err := json.MarshalIndent(snap, "", "  "); err == nil {
 		_ = agentrt.AtomicWriteFile(m.layout.FirewallSnapshotPath(), snapBytes, 0o600)
 	}
 
@@ -340,15 +347,23 @@ func (m *Manager) GeoIPSupported(ctx context.Context) bool {
 	return kind == BackendNFTables
 }
 
+type savedFirewallSnapshot struct {
+	wsproto.FirewallApplyPayload
+	NATNFTApplied *bool `json:"nat_nft_applied,omitempty"`
+	NATV4Applied  *bool `json:"nat_v4_applied,omitempty"`
+	NATV6Applied  *bool `json:"nat_v6_applied,omitempty"`
+}
+
 func (m *Manager) loadSavedSnapshot() {
 	raw, err := os.ReadFile(m.layout.FirewallSnapshotPath())
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	var p wsproto.FirewallApplyPayload
-	if err := json.Unmarshal(raw, &p); err != nil {
+	var snap savedFirewallSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
 		return
 	}
+	p := snap.FirewallApplyPayload
 	m.activePolicy = &p
 	if bootRaw, berr := os.ReadFile(m.layout.FirewallBootPath()); berr == nil && len(bootRaw) > 0 {
 		m.activeScript = string(bootRaw)
@@ -356,6 +371,16 @@ func (m *Manager) loadSavedSnapshot() {
 		m.activeScript = RenderNFTablesScript(p)
 	}
 	if nb, ok := m.backend.(NATIntegrityBackend); ok {
-		nb.SetExpectedNAT(len(p.PortRedirects) > 0, HasPortRedirectsForStack(p, "v4"), HasPortRedirectsForStack(p, "v6"))
+		hasNFT, hasV4, hasV6 := EffectivePortRedirects(p)
+		if snap.NATNFTApplied != nil {
+			hasNFT = *snap.NATNFTApplied
+		}
+		if snap.NATV4Applied != nil {
+			hasV4 = *snap.NATV4Applied
+		}
+		if snap.NATV6Applied != nil {
+			hasV6 = *snap.NATV6Applied
+		}
+		nb.SetExpectedNAT(hasNFT, hasV4, hasV6)
 	}
 }

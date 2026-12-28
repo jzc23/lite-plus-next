@@ -35,6 +35,13 @@ func (b *PlatformBackend) SetExpectedNAT(expectNFT bool, expectV4, expectV6 bool
 	b.mu.Unlock()
 }
 
+// AppliedNAT returns which managed NAT table/chains are currently applied and expected by VerifyIntegrity.
+func (b *PlatformBackend) AppliedNAT() (expectNFT, expectV4, expectV6 bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.appliedNFTNAT, b.appliedV4NAT, b.appliedV6NAT
+}
+
 // NewPlatformBackend returns the Linux firewall backend implementation.
 func NewPlatformBackend() Backend {
 	return &PlatformBackend{}
@@ -72,19 +79,22 @@ func (b *PlatformBackend) ScanHostRules(ctx context.Context) ([]wsproto.Firewall
 	// Extract non-managed tables/rules summary as host rules for snapshot/adopt.
 	var rules []wsproto.FirewallRuleSpec
 	lines := strings.Split(string(out), "\n")
-	inManaged := false
+	managedDepth := 0
 	idx := 0
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(line, "table inet "+TableName) || strings.HasPrefix(line, "table inet "+NATTableName) || strings.HasPrefix(line, "table inet liteplus_protection") {
-			inManaged = true
+		if managedDepth > 0 {
+			managedDepth += strings.Count(line, "{") - strings.Count(line, "}")
+			if managedDepth < 0 {
+				managedDepth = 0
+			}
 			continue
 		}
-		if inManaged && line == "}" {
-			inManaged = false
-			continue
-		}
-		if inManaged {
+		if isManagedNFTTableHeader(line) {
+			managedDepth += strings.Count(line, "{") - strings.Count(line, "}")
+			if managedDepth < 0 {
+				managedDepth = 0
+			}
 			continue
 		}
 		if strings.Contains(line, "dport ") && (strings.Contains(line, "accept") || strings.Contains(line, "drop")) {
@@ -194,16 +204,14 @@ func (b *PlatformBackend) ApplyPolicyWithScript(ctx context.Context, p wsproto.F
 	var v4NATOK, v6NATOK bool
 	if v4NAT != "" {
 		if err := runRestore(ctx, "iptables-restore", v4NAT); err != nil {
+			slog.Warn("iptables nat port redirect apply failed; filter/SSH rules remain active", "err", err)
 			clearIPTablesNAT(ctx, "iptables")
-			b.SetExpectedNAT(false, false, false)
-			return err
-		}
-		if err := ensureIPTablesNATJump(ctx, "iptables"); err != nil {
+		} else if err := ensureIPTablesNATJump(ctx, "iptables"); err != nil {
+			slog.Warn("iptables nat PREROUTING jump failed; filter/SSH rules remain active", "err", err)
 			clearIPTablesNAT(ctx, "iptables")
-			b.SetExpectedNAT(false, false, false)
-			return err
+		} else {
+			v4NATOK = true
 		}
-		v4NATOK = true
 	} else {
 		clearIPTablesNAT(ctx, "iptables")
 	}
@@ -422,6 +430,16 @@ func hasThirdPartyIPTables(ctx context.Context) bool {
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	return len(lines) > 1
+}
+
+func isManagedNFTTableHeader(line string) bool {
+	for _, name := range []string{TableName, NATTableName, "liteplus_protection"} {
+		prefix := "table inet " + name
+		if line == prefix || strings.HasPrefix(line, prefix+" ") || strings.HasPrefix(line, prefix+"{") {
+			return true
+		}
+	}
+	return false
 }
 
 func extractDPort(line string) string {

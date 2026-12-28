@@ -33,6 +33,12 @@ type NATIntegrityBackend interface {
 	SetExpectedNAT(expectNFT bool, expectV4, expectV6 bool)
 }
 
+// NATStatusBackend optionally reports which managed NAT table/chains were actually applied
+// so persisted snapshots preserve degraded-kernel state across agent restarts.
+type NATStatusBackend interface {
+	AppliedNAT() (expectNFT, expectV4, expectV6 bool)
+}
+
 // BackendKind identifies the detected host firewall backend.
 type BackendKind string
 

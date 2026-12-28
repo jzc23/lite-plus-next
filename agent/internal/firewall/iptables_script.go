@@ -4,10 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
-	"strconv"
 	"strings"
 
-	"github.com/lite-plus/lite-plus-next/shared/georule"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -155,23 +153,14 @@ func renderIPTablesNATFamily(p wsproto.FirewallApplyPayload, stack string) strin
 
 	var ruleLines []string
 	for _, r := range sorted {
+		if !isEffectivePortRedirect(r) {
+			continue
+		}
 		st := strings.ToLower(strings.TrimSpace(r.Stack))
 		if st != stack && st != "dual" {
 			continue
 		}
-		if strings.ToLower(strings.TrimSpace(r.Protocol)) != "udp" {
-			continue
-		}
 		srcPorts := strings.TrimSpace(r.SourcePorts)
-		if srcPorts == "" || srcPorts == "*" || georule.ValidatePortExpr(srcPorts) != nil {
-			continue
-		}
-		if r.TargetPort < 1 || r.TargetPort > 65535 {
-			continue
-		}
-		if srcPorts == strconv.Itoa(r.TargetPort) {
-			continue
-		}
 		iptPorts := strings.ReplaceAll(srcPorts, "-", ":")
 		ruleLines = append(ruleLines, fmt.Sprintf("-A %s -p udp --dport %s -j REDIRECT --to-ports %d", IPTablesNATChainName, iptPorts, r.TargetPort))
 	}
