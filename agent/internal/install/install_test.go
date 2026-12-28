@@ -24,7 +24,7 @@ func TestSystemdSandboxAndNonRootFirewallUnit(t *testing.T) {
 		"ReadWritePaths=/opt/lite-plus-agent",
 		"ProtectHome=true",
 		"PrivateTmp=true",
-		"Environment=GODEBUG=disablethp=1",
+		"Environment=GODEBUG=disablethp=1,multipathtcp=0",
 		"Environment=GOGC=50",
 		"Environment=AGENT_DATA_DIR=/opt/lite-plus-agent",
 		"Environment=XRAY_LOCATION_ASSET=/opt/lite-plus-agent/geodata",

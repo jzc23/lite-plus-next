@@ -107,7 +107,7 @@ func RenderSystemdUnit(raw Params) string {
 	b.WriteString("ReadWritePaths=" + p.DataDir + "\n")
 	b.WriteString("ProtectHome=true\n")
 	b.WriteString("PrivateTmp=true\n")
-	b.WriteString("Environment=GODEBUG=disablethp=1\n")
+	b.WriteString("Environment=GODEBUG=disablethp=1,multipathtcp=0\n")
 	b.WriteString("Environment=GOGC=50\n")
 	b.WriteString("Environment=AGENT_DATA_DIR=" + p.DataDir + "\n")
 	b.WriteString("Environment=XRAY_LOCATION_ASSET=" + strings.TrimRight(p.DataDir, "/") + "/geodata\n")
@@ -271,7 +271,7 @@ start_service() {
     mkdir -p %s
     procd_open_instance
     procd_set_param command %s --endpoint %q --token %q --data-dir %q
-    procd_set_param env GOGC=50 GODEBUG=disablethp=1
+    procd_set_param env GOGC=50 GODEBUG=disablethp=1,multipathtcp=0
     procd_set_param respawn
     procd_close_instance
 }
@@ -334,7 +334,7 @@ func RenderDockerCompose(raw Params) string {
     security_opt:
       - no-new-privileges:true
     environment:
-      - GODEBUG=disablethp=1
+      - GODEBUG=disablethp=1,multipathtcp=0
       - GOGC=50
       - AGENT_DATA_DIR=%s
       - XRAY_LOCATION_ASSET=%s
