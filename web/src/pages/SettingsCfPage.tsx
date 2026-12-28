@@ -1974,7 +1974,7 @@ export function SettingsCfPage() {
                     信任反向代理请求头（X-Forwarded-For / X-Real-IP / CF-Connecting-IP）
                   </div>
                   <p className="text-[11px] text-muted-foreground leading-relaxed">
-                    当面板通过 Nginx / Caddy / 1Panel 等反向代理接入公网时开启，自动解析访问者真实公网 IP（用于登录限流、审计日志、SSH 仅放行本机 IP 等），不再识别为 127.0.0.1；面板直接暴露公网时请保持关闭以防请求头伪造。
+                    当面板通过 Nginx / Caddy / 1Panel 等反向代理接入公网时开启，自动解析访问者真实公网 IP（用于登录限流、审计日志、SSH 仅放行本机 IP 等），不再识别为 127.0.0.1；面板直接暴露公网时请保持关闭以防请求头伪造。注意：① 同时开启「关闭公网直连」时，经反代访问的管理员 IP 不再是 127.0.0.1，请确认已配置代理或 Telegram 应急开门避免自锁；② 环境变量 LITE_TRUSTED_PROXIES 始终合并生效，共享 Docker 网桥/多租户内网建议收窄自定义 CIDR。
                   </p>
                 </div>
                 <Switch

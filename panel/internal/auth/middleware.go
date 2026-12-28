@@ -23,10 +23,9 @@ var (
 	trustedProxies   []netip.Prefix
 )
 
-// SetTrustedProxies configures the list of trusted reverse-proxy IPs or CIDRs
-// (e.g. "127.0.0.1", "::1", "10.0.0.0/8"). Passing nil or an empty slice resets
-// ClientIP to strictly use RemoteAddr only (the secure default for direct exposure).
-func SetTrustedProxies(entries []string) error {
+// ParseTrustedProxies validates and parses a slice of IP addresses or CIDRs
+// without mutating global state.
+func ParseTrustedProxies(entries []string) ([]netip.Prefix, error) {
 	parsed := make([]netip.Prefix, 0, len(entries))
 	for _, raw := range entries {
 		item := strings.TrimSpace(raw)
@@ -36,17 +35,28 @@ func SetTrustedProxies(entries []string) error {
 		if strings.Contains(item, "/") {
 			pfx, err := netip.ParsePrefix(item)
 			if err != nil {
-				return fmt.Errorf("invalid trusted proxy CIDR %q: %w", item, err)
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", item, err)
 			}
 			parsed = append(parsed, pfx.Masked())
 			continue
 		}
 		addr, err := netip.ParseAddr(item)
 		if err != nil {
-			return fmt.Errorf("invalid trusted proxy IP %q: %w", item, err)
+			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", item, err)
 		}
 		addr = addr.Unmap()
 		parsed = append(parsed, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return parsed, nil
+}
+
+// SetTrustedProxies configures the list of trusted reverse-proxy IPs or CIDRs
+// (e.g. "127.0.0.1", "::1", "10.0.0.0/8"). Passing nil or an empty slice resets
+// ClientIP to strictly use RemoteAddr only (the secure default for direct exposure).
+func SetTrustedProxies(entries []string) error {
+	parsed, err := ParseTrustedProxies(entries)
+	if err != nil {
+		return err
 	}
 	trustedProxiesMu.Lock()
 	trustedProxies = parsed
@@ -74,6 +84,27 @@ func IsTrustedProxyRequest(r *http.Request) bool {
 	}
 	_, remoteAddr, ok := parseRemoteAddrIP(r.RemoteAddr)
 	return ok && isTrustedProxyAddr(remoteAddr)
+}
+
+// TrustedForwardedHost returns the rightmost non-empty X-Forwarded-Host entry
+// ONLY when the request arrives from a configured trusted reverse proxy.
+// Picking the rightmost entry prevents clients from spoofing a leading value when
+// upstream proxies append rather than overwrite X-Forwarded-Host.
+func TrustedForwardedHost(r *http.Request) string {
+	if !IsTrustedProxyRequest(r) {
+		return ""
+	}
+	xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if xfh == "" {
+		return ""
+	}
+	parts := strings.Split(xfh, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if cand := strings.TrimSpace(parts[i]); cand != "" {
+			return cand
+		}
+	}
+	return ""
 }
 
 func parseRemoteAddrIP(remoteAddr string) (string, netip.Addr, bool) {

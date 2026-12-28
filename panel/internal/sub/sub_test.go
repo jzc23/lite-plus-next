@@ -681,8 +681,10 @@ func TestMTProtoGrantVisibleInLandingAndExcludedFromProxyTargets(t *testing.T) {
 	if surgeOut.NodeCount != 2 || !strings.Contains(surgeOut.Body, "ss-surge-ok") || !strings.Contains(surgeOut.Body, "vless-reality = vless,") || !strings.Contains(surgeOut.Body, "reality-public-key=") || strings.Contains(surgeOut.Body, "tg =") {
 		t.Fatalf("unexpected Surge compiled output (count=%d):\n%s", surgeOut.NodeCount, surgeOut.Body)
 	}
-	if strings.Contains(surgeOut.Body, "vless-reality = vless,") && strings.Contains(strings.Split(surgeOut.Body, "ss-surge-ok")[0], "tls=true") {
-		t.Fatalf("Surge VLESS+REALITY line must not include tls=true:\n%s", surgeOut.Body)
+	for _, line := range strings.Split(surgeOut.Body, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "vless-reality = vless,") && strings.Contains(line, "tls=true") {
+			t.Fatalf("Surge VLESS+REALITY line must not include tls=true: %s", line)
+		}
 	}
 	mihomoOut := sub.CompileTarget(sub.TargetMihomo, uCtx.Nodes, uCtx.Username)
 	if mihomoOut.NodeCount != 2 || strings.Contains(mihomoOut.Body, "mtproto") {

@@ -13,10 +13,12 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lite-plus/lite-plus-next/panel/internal/audit"
+	"github.com/lite-plus/lite-plus-next/panel/internal/auth"
 	"github.com/lite-plus/lite-plus-next/panel/internal/billing"
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
@@ -1314,13 +1316,14 @@ func extractHostOnly(raw string) string {
 	return strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
 }
 
+var safePanelHostnameRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+
 func extractRequestPanelHost(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
-	if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-		first := strings.TrimSpace(strings.Split(xfh, ",")[0])
-		if sanitized := sanitizeRequestPanelHost(first); sanitized != "" {
+	if xfh := auth.TrustedForwardedHost(r); xfh != "" {
+		if sanitized := sanitizeRequestPanelHost(xfh); sanitized != "" {
 			return sanitized
 		}
 	}
@@ -1332,19 +1335,61 @@ func sanitizeRequestPanelHost(raw string) string {
 	if h == "" {
 		return ""
 	}
-	if strings.ContainsAny(h, " \t\r\n/\\") {
-		return ""
+	host := h
+	portStr := ""
+	if strings.HasPrefix(h, "[") {
+		if splitH, splitP, err := net.SplitHostPort(h); err == nil {
+			host = splitH
+			portStr = splitP
+		} else if strings.HasSuffix(h, "]") {
+			host = h[1 : len(h)-1]
+		} else {
+			return ""
+		}
+	} else if strings.Count(h, ":") == 1 {
+		splitH, splitP, err := net.SplitHostPort(h)
+		if err != nil {
+			return ""
+		}
+		host = splitH
+		portStr = splitP
 	}
-	hostOnly := strings.ToLower(extractHostOnly(h))
-	if hostOnly == "" || hostOnly == "localhost" {
-		return ""
-	}
-	if addr, err := netip.ParseAddr(hostOnly); err == nil {
-		if addr.IsLoopback() || addr.IsUnspecified() {
+
+	if portStr != "" {
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
 			return ""
 		}
 	}
-	return h
+
+	hostLower := strings.ToLower(strings.TrimSpace(host))
+	if hostLower == "" || hostLower == "localhost" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(hostLower); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() {
+			return ""
+		}
+		if addr.Is6() {
+			if portStr != "" {
+				return "[" + addr.String() + "]:" + portStr
+			}
+			return "[" + addr.String() + "]"
+		}
+		if portStr != "" {
+			return addr.String() + ":" + portStr
+		}
+		return addr.String()
+	}
+
+	if len(hostLower) > 253 || !safePanelHostnameRe.MatchString(hostLower) {
+		return ""
+	}
+	if portStr != "" {
+		return hostLower + ":" + portStr
+	}
+	return hostLower
 }
 
 // enforceHTTPSPanelBase converts any panel URL (http://, https://, ws://, wss://, or schemeless)
@@ -1355,20 +1400,24 @@ func enforceHTTPSPanelBase(raw string) string {
 		return "https://panel.example.com"
 	}
 	low := strings.ToLower(u)
+	rest := u
 	switch {
 	case strings.HasPrefix(low, "https://"):
-		u = "https://" + u[len("https://"):]
+		rest = u[len("https://"):]
 	case strings.HasPrefix(low, "http://"):
-		u = "https://" + u[len("http://"):]
+		rest = u[len("http://"):]
 	case strings.HasPrefix(low, "wss://"):
-		u = "https://" + u[len("wss://"):]
+		rest = u[len("wss://"):]
 	case strings.HasPrefix(low, "ws://"):
-		u = "https://" + u[len("ws://"):]
-	default:
-		u = "https://" + u
+		rest = u[len("ws://"):]
 	}
-	u = strings.TrimSuffix(u, "/api/agent/ws")
-	return strings.TrimRight(u, "/")
+	rest = strings.TrimSuffix(rest, "/api/agent/ws")
+	rest = strings.TrimRight(rest, "/")
+	// Bracket bare IPv6 literals (e.g. 2001:db8::1 -> [2001:db8::1]) so URLs remain valid.
+	if addr, err := netip.ParseAddr(rest); err == nil && addr.Is6() {
+		rest = "[" + addr.String() + "]"
+	}
+	return "https://" + rest
 }
 
 // enforceWSSAgentEndpoint converts any panel URL into a strict wss://<host[:port][basePath]>/api/agent/ws endpoint.

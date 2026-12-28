@@ -509,4 +509,19 @@ func TestInstallCommandsMatchCustomPanelDomainAndReverseProxy(t *testing.T) {
 	if !strings.Contains(cmdsNode.Commands["linux"], "wss://custom-node.example.com/api/agent/ws") {
 		t.Fatalf("per-node CustomPanelURL should take highest priority, got: %s", cmdsNode.Commands["linux"])
 	}
+
+	// 4. Reject shell metacharacters and untrusted X-Forwarded-Host; bracket bare IPv6.
+	if got := sanitizeRequestPanelHost("evil.com';id#"); got != "" {
+		t.Fatalf("expected shell metacharacters rejected, got %q", got)
+	}
+	if got := enforceHTTPSPanelBase("2001:db8::1"); got != "https://[2001:db8::1]" {
+		t.Fatalf("expected bare IPv6 bracketed, got %q", got)
+	}
+	untrustedReq := httptest.NewRequest(http.MethodGet, "/api/v1/servers/x/install-commands", nil)
+	untrustedReq.RemoteAddr = "198.51.100.50:12345"
+	untrustedReq.Host = "127.0.0.1:37572"
+	untrustedReq.Header.Set("X-Forwarded-Host", "attacker.example.com")
+	if got := extractRequestPanelHost(untrustedReq); got != "" {
+		t.Fatalf("untrusted peer must not inject X-Forwarded-Host, got %q", got)
+	}
 }

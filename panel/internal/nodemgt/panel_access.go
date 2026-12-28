@@ -116,17 +116,23 @@ func (s *Service) SetEnvTrustedProxies(entries []string) {
 	s.panelAccessMu.Unlock()
 }
 
-func (s *Service) loadTrustedProxySettings(ctx context.Context) (enabled bool, cidrs string) {
+func (s *Service) loadTrustedProxySettings(ctx context.Context) (enabled bool, cidrs string, err error) {
 	if s.db == nil {
-		return false, ""
+		return false, "", nil
 	}
 	var rawEnabled string
-	if err := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustProxyHeaders).Scan(&rawEnabled); err == nil {
-		v := strings.ToLower(strings.TrimSpace(rawEnabled))
-		enabled = v == "1" || v == "true"
+	qerr := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustProxyHeaders).Scan(&rawEnabled)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return false, "", fmt.Errorf("query %s: %w", settingKeyTrustProxyHeaders, qerr)
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustedProxyCIDRs).Scan(&cidrs)
-	return enabled, strings.TrimSpace(cidrs)
+	v := strings.ToLower(strings.TrimSpace(rawEnabled))
+	enabled = v == "1" || v == "true"
+
+	qerr = s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustedProxyCIDRs).Scan(&cidrs)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return false, "", fmt.Errorf("query %s: %w", settingKeyTrustedProxyCIDRs, qerr)
+	}
+	return enabled, strings.TrimSpace(cidrs), nil
 }
 
 func splitTrustedProxyCIDRs(raw string) []string {
@@ -159,7 +165,10 @@ func (s *Service) buildEffectiveTrustedProxies(enabled bool, cidrsRaw string) []
 // ApplyTrustedProxyConfig loads the persisted reverse-proxy trust setting from system_settings
 // and applies it to auth.SetTrustedProxies immediately (used on startup and after config updates).
 func (s *Service) ApplyTrustedProxyConfig(ctx context.Context) error {
-	enabled, cidrs := s.loadTrustedProxySettings(ctx)
+	enabled, cidrs, err := s.loadTrustedProxySettings(ctx)
+	if err != nil {
+		return err
+	}
 	return auth.SetTrustedProxies(s.buildEffectiveTrustedProxies(enabled, cidrs))
 }
 
@@ -275,7 +284,10 @@ func (s *Service) GetPanelAccessConfig(ctx context.Context) (*PanelAccessConfig,
 
 	port, domains, ips := s.collectPanelTargets(ctx, hostOverride)
 	hostUUID, hostName, hostOnline := s.DetectPanelHostNode(ctx)
-	trustProxyHeaders, trustedProxyCIDRs := s.loadTrustedProxySettings(ctx)
+	trustProxyHeaders, trustedProxyCIDRs, err := s.loadTrustedProxySettings(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return &PanelAccessConfig{
 		BlockPublicPanel:  blockPub == 1,
 		AdminProxyOnly:    adminOnly == 1,
@@ -338,29 +350,27 @@ func (s *Service) UpdatePanelAccessConfig(ctx context.Context, in PanelAccessCon
 	if in.TrustedProxyCIDRs != nil {
 		trustedProxyCIDRs = strings.TrimSpace(*in.TrustedProxyCIDRs)
 	}
-	// Validate trusted proxy CIDRs before persisting so invalid entries never leave auth state broken.
+	// Validate trusted proxy CIDRs using pure parser before writing DB or mutating memory.
 	if trustedProxyCIDRs != "" {
-		for _, item := range splitTrustedProxyCIDRs(trustedProxyCIDRs) {
-			if strings.Contains(item, "/") {
-				if _, perr := netip.ParsePrefix(item); perr != nil {
-					return nil, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid trusted proxy CIDR %q", item)).
-						WithField("trusted_proxy_cidrs")
-				}
-			} else if _, aerr := netip.ParseAddr(item); aerr != nil {
-				return nil, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid trusted proxy IP %q", item)).
-					WithField("trusted_proxy_cidrs")
-			}
+		if _, perr := auth.ParseTrustedProxies(splitTrustedProxyCIDRs(trustedProxyCIDRs)); perr != nil {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, perr.Error()).WithField("trusted_proxy_cidrs")
 		}
 	}
 	effectiveTrusted := s.buildEffectiveTrustedProxies(trustProxyHeaders, trustedProxyCIDRs)
-	if err := auth.SetTrustedProxies(effectiveTrusted); err != nil {
-		return nil, apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).WithField("trusted_proxy_cidrs")
+	if _, perr := auth.ParseTrustedProxies(effectiveTrusted); perr != nil {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, perr.Error()).WithField("trusted_proxy_cidrs")
 	}
 
 	userIDsBytes, _ := json.Marshal(userIDs)
 	nowStr := db.FormatUTC(s.now())
 
-	if _, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin panel_access tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO panel_access_config(
 			id, block_public_panel, admin_proxy_only, admin_proxy_user_ids_json, panel_host_override, updated_at
 		) VALUES(1, ?, ?, ?, ?, ?)
@@ -382,7 +392,7 @@ func (s *Service) UpdatePanelAccessConfig(ctx context.Context, in PanelAccessCon
 		{settingKeyTrustProxyHeaders, trustVal},
 		{settingKeyTrustedProxyCIDRs, trustedProxyCIDRs},
 	} {
-		if _, err := s.db.ExecContext(ctx, `
+		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO system_settings(key, value, updated_at) VALUES(?, ?, ?)
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
 		`, kv[0], kv[1], nowStr); err != nil {
@@ -390,12 +400,27 @@ func (s *Service) UpdatePanelAccessConfig(ctx context.Context, in PanelAccessCon
 		}
 	}
 
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit panel_access tx: %w", err)
+	}
+
+	// Only update in-memory trusted proxies AFTER DB commit succeeds.
+	if err := auth.SetTrustedProxies(effectiveTrusted); err != nil {
+		return nil, fmt.Errorf("apply trusted proxies: %w", err)
+	}
+
 	s.invalidatePanelAccessCache()
 
-	if err := s.reconcilePanelAccessSystemRoutes(ctx, adminOnly, userIDs, hostOverride); err != nil {
-		return nil, err
+	routesOrLockdownChanged := blockPub != cur.BlockPublicPanel ||
+		adminOnly != cur.AdminProxyOnly ||
+		hostOverride != cur.PanelHostOverride ||
+		strings.Join(userIDs, ",") != strings.Join(cur.AdminProxyUserIDs, ",")
+	if routesOrLockdownChanged {
+		if err := s.reconcilePanelAccessSystemRoutes(ctx, adminOnly, userIDs, hostOverride); err != nil {
+			return nil, err
+		}
+		_ = s.SyncPanelLockdownFirewall(ctx)
 	}
-	_ = s.SyncPanelLockdownFirewall(ctx)
 	return s.GetPanelAccessConfig(ctx)
 }
 
@@ -854,6 +879,9 @@ func (s *Service) handleUpdatePanelAccess(auditSvc *audit.Service) http.HandlerF
 			"block_public_panel":   cfg.BlockPublicPanel,
 			"admin_proxy_only":     cfg.AdminProxyOnly,
 			"admin_proxy_user_ids": cfg.AdminProxyUserIDs,
+			"panel_host_override":  cfg.PanelHostOverride,
+			"trust_proxy_headers":  cfg.TrustProxyHeaders,
+			"trusted_proxy_cidrs":  cfg.TrustedProxyCIDRs,
 		})
 		apierr.WriteJSON(w, http.StatusOK, cfg)
 	}
