@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,8 +17,9 @@ import (
 )
 
 const (
-	SessionCookieName    = "lite_session"
-	totpChallengeTTL     = 3 * time.Minute
+	SessionCookieName   = "lite_session"
+	totpChallengeTTL    = 3 * time.Minute
+	maxChallengeEntries = 4096
 )
 
 // AdminInfo summarizes the authenticated administrator account.
@@ -58,6 +60,11 @@ type pendingTOTPChallenge struct {
 	ExpiresAt time.Time
 }
 
+type pendingTOTPSecret struct {
+	SecretEnc string
+	ExpiresAt time.Time
+}
+
 // LoginEvent describes a completed admin login or 3m-5-fail brute-force lockout for security notifications.
 type LoginEvent struct {
 	Success  bool
@@ -81,9 +88,11 @@ type Service struct {
 
 	mu                 sync.Mutex
 	onLoginEvent       LoginEventHook
+	onSecurityEvent    func(ctx context.Context, ev SecurityEvent)
 	onActivity         func()
 	totpChallenges     map[string]pendingTOTPChallenge
 	webauthnChallenges map[string]pendingWebAuthn
+	pendingTOTPSecrets map[string]pendingTOTPSecret
 }
 
 // SetOnActivity registers a lightweight callback invoked on authenticated admin/API HTTP requests.
@@ -138,6 +147,7 @@ func NewService(sqlDB *sql.DB, keys *crypto.KeyRing, cfg config.Config) *Service
 		nowFn:              func() time.Time { return time.Now().UTC() },
 		totpChallenges:     make(map[string]pendingTOTPChallenge),
 		webauthnChallenges: make(map[string]pendingWebAuthn),
+		pendingTOTPSecrets: make(map[string]pendingTOTPSecret),
 	}
 }
 
@@ -165,10 +175,11 @@ func (s *Service) InitializeAdmin(ctx context.Context, username, password string
 	if installed {
 		return nil, apierr.Conflict(apierr.CodeInstallAlreadyDone, "panel is already initialized")
 	}
-	if len(username) < 3 || len(username) > 64 {
-		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "username must be 3..64 characters").WithField("username")
+	username, err = ValidateUsername(username)
+	if err != nil {
+		return nil, err
 	}
-	if err := ValidatePasswordPolicy(password); err != nil {
+	if err := ValidateNewPassword(password); err != nil {
 		return nil, err
 	}
 
@@ -237,6 +248,11 @@ func (s *Service) GetAdminByID(ctx context.Context, adminID string) (*AdminInfo,
 // If TOTP 2FA is enabled, it returns RequiresTOTP=true with a temporary ChallengeToken;
 // otherwise it creates and returns an active session immediately.
 func (s *Service) LoginWithPassword(ctx context.Context, username, password, ip, userAgent string) (*LoginResult, error) {
+	if allowed, retryAfter := s.limiter.CheckLoginIPAllowed(ip); !allowed {
+		return nil, apierr.TooManyRequests(apierr.CodeAuthRateLimited,
+			fmt.Sprintf("too many failed login attempts from this IP, locked for %ds", int(retryAfter.Seconds()))).
+			WithSuggestion("wait 3 minutes before retrying")
+	}
 	if allowed, retryAfter := s.limiter.CheckLoginAllowed(ip, username); !allowed {
 		return nil, apierr.TooManyRequests(apierr.CodeAuthRateLimited,
 			fmt.Sprintf("too many failed login attempts, locked for %ds", int(retryAfter.Seconds()))).
@@ -250,6 +266,9 @@ func (s *Service) LoginWithPassword(ctx context.Context, username, password, ip,
 		FROM admins WHERE username = ?
 	`, username).Scan(&adminID, &hash, &passEn, &totpEn)
 	if err != nil {
+		if err == sql.ErrNoRows {
+			s.limiter.RecordLoginIPFailure(ip)
+		}
 		if s.limiter.RecordLoginFailure(ip, username) {
 			s.EmitLoginEvent(ctx, LoginEvent{
 				Success:  false,
@@ -266,6 +285,7 @@ func (s *Service) LoginWithPassword(ctx context.Context, username, password, ip,
 		return nil, fmt.Errorf("query admin by username: %w", err)
 	}
 	if passEn == 0 {
+		s.limiter.RecordLoginIPFailure(ip)
 		if s.limiter.RecordLoginFailure(ip, username) {
 			s.EmitLoginEvent(ctx, LoginEvent{
 				Success:  false,
@@ -280,11 +300,19 @@ func (s *Service) LoginWithPassword(ctx context.Context, username, password, ip,
 			WithSuggestion("sign in with your registered Passkey")
 	}
 
-	ok, err := VerifyPassword(ctx, password, hash)
+	argonCtx, cancel := withArgonTimeout(ctx)
+	ok, err := VerifyPassword(argonCtx, password, hash)
+	argonTimedOut := errors.Is(argonCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	cancel()
 	if err != nil {
+		if argonTimedOut && errors.Is(err, context.DeadlineExceeded) {
+			return nil, apierr.TooManyRequests(apierr.CodeAuthRateLimited, "authentication worker busy, retry shortly").
+				WithSuggestion("retry in a few seconds")
+		}
 		return nil, fmt.Errorf("verify password: %w", err)
 	}
 	if !ok {
+		s.limiter.RecordLoginIPFailure(ip)
 		if s.limiter.RecordLoginFailure(ip, username) {
 			s.EmitLoginEvent(ctx, LoginEvent{
 				Success:  false,
@@ -342,6 +370,12 @@ func (s *Service) LoginWithPassword(ctx context.Context, username, password, ip,
 // CompleteTOTPLogin verifies the 6-digit TOTP code for a pending login challenge and issues a session
 // (with step-up marked freshly verified because TOTP was just proven).
 func (s *Service) CompleteTOTPLogin(ctx context.Context, challengeToken, code, ip string) (*LoginResult, error) {
+	if allowed, retryAfter := s.limiter.CheckLoginIPAllowed(ip); !allowed {
+		return nil, apierr.TooManyRequests(apierr.CodeAuthRateLimited,
+			fmt.Sprintf("too many failed login attempts from this IP, locked for %ds", int(retryAfter.Seconds()))).
+			WithSuggestion("wait 3 minutes before retrying")
+	}
+
 	ch, ok := s.peekTOTPChallenge(challengeToken)
 	if !ok {
 		return nil, apierr.Unauthorized(apierr.CodeAuthTOTPInvalid, "login TOTP challenge expired or invalid").
@@ -354,6 +388,7 @@ func (s *Service) CompleteTOTPLogin(ctx context.Context, challengeToken, code, i
 	}
 
 	if err := s.VerifyTOTP(ctx, ch.AdminID, code); err != nil {
+		s.limiter.RecordLoginIPFailure(ip)
 		if s.limiter.RecordLoginFailure(ip, ch.Username) {
 			s.EmitLoginEvent(ctx, LoginEvent{
 				Success:  false,
@@ -542,12 +577,21 @@ func (s *Service) TouchSession(ctx context.Context, sessionID string) (*SessionI
 	if newIdle.After(expiresAt) {
 		newIdle = expiresAt
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	nowStr := db.FormatUTC(now)
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE admin_sessions
 		SET last_seen_at = ?, idle_expires_at = ?
-		WHERE id = ?
-	`, db.FormatUTC(now), db.FormatUTC(newIdle), sessionID); err != nil {
+		WHERE id = ? AND expires_at > ? AND idle_expires_at > ?
+	`, nowStr, db.FormatUTC(newIdle), sessionID, nowStr, nowStr)
+	if err != nil {
 		return nil, fmt.Errorf("touch session: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("check touch session rows: %w", err)
+	}
+	if affected == 0 {
+		return nil, apierr.Unauthorized(apierr.CodeAuthRequired, "session expired or revoked")
 	}
 
 	var stepUpPtr *time.Time
@@ -571,10 +615,23 @@ func (s *Service) TouchSession(ctx context.Context, sessionID string) (*SessionI
 
 // MarkStepUpVerified updates step_up_verified_at for sessionID after TOTP/Passkey step-up confirmation.
 func (s *Service) MarkStepUpVerified(ctx context.Context, sessionID string) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE admin_sessions SET step_up_verified_at = ? WHERE id = ?
-	`, db.FormatUTC(s.now()), sessionID)
-	return err
+	nowStr := db.FormatUTC(s.now())
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE admin_sessions
+		SET step_up_verified_at = ?
+		WHERE id = ? AND expires_at > ? AND idle_expires_at > ?
+	`, nowStr, sessionID, nowStr, nowStr)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check step-up update rows: %w", err)
+	}
+	if affected == 0 {
+		return apierr.Unauthorized(apierr.CodeAuthRequired, "session expired or revoked")
+	}
+	return nil
 }
 
 // DestroySession deletes an admin session by ID.
@@ -618,6 +675,26 @@ func (s *Service) storeTOTPChallenge(token string, ch pendingTOTPChallenge) {
 			delete(s.totpChallenges, k)
 		}
 	}
+	for len(s.totpChallenges) >= maxChallengeEntries {
+		if _, exists := s.totpChallenges[token]; exists && len(s.totpChallenges) == maxChallengeEntries {
+			break
+		}
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range s.totpChallenges {
+			if k == token {
+				continue
+			}
+			if oldestKey == "" || v.ExpiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.ExpiresAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.totpChallenges, oldestKey)
+	}
 	s.totpChallenges[token] = ch
 }
 
@@ -639,4 +716,20 @@ func (s *Service) deleteTOTPChallenge(token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.totpChallenges, token)
+}
+
+func (s *Service) clearChallengesForAdmin(adminID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, v := range s.totpChallenges {
+		if v.AdminID == adminID {
+			delete(s.totpChallenges, k)
+		}
+	}
+	for k, v := range s.webauthnChallenges {
+		if v.AdminID == adminID {
+			delete(s.webauthnChallenges, k)
+		}
+	}
+	delete(s.pendingTOTPSecrets, adminID)
 }

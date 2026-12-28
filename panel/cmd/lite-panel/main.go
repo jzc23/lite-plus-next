@@ -18,6 +18,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "admin" {
+		os.Exit(runAdminCLI(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	cfg := config.LoadFromEnv()
 

@@ -97,6 +97,10 @@ function renderNavIcon(key: ViewKey): ReactNode {
   }
 }
 
+export function resolveAdminDisplayName(me: Pick<MeResponse, 'admin' | 'token_name'>): string {
+  return me.admin?.username?.trim() || me.token_name?.trim() || '管理员';
+}
+
 export function AppShell({ me, children }: AppShellProps) {
   const location = useLocation();
   const activeItem = findNavItemByPath(location.pathname);
@@ -240,7 +244,7 @@ export function AppShell({ me, children }: AppShellProps) {
       : activeItem.badgeVariant;
 
   const wssRatio = totalNodes > 0 ? `${onlineNodes}/${totalNodes}` : `${onlineNodes}`;
-  const adminName = me.admin?.username ?? 'admin';
+  const adminName = resolveAdminDisplayName(me);
   const rawVersion = health?.version?.trim() ?? '';
   const versionTag = rawVersion ? (/^\d/.test(rawVersion) ? `v${rawVersion}` : rawVersion) : '';
   const shortCommit = health?.commit?.trim().slice(0, 7) ?? '';

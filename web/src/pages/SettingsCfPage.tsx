@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
@@ -8,10 +9,14 @@ import {
   Database,
   ExternalLink,
   Eye,
+  EyeOff,
   Globe,
   KeyRound,
   Link2,
+  Loader2,
   Lock,
+  LogOut,
+  MonitorSmartphone,
   Pencil,
   Plus,
   RefreshCw,
@@ -19,11 +24,14 @@ import {
   Shield,
   ShieldCheck,
   Trash2,
+  UserCog,
   Users,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { MultiCombobox, type ComboboxOption } from '@/components/ui/combobox';
 import { confirmAction } from '@/components/ui/confirm-dialog';
 import {
@@ -38,7 +46,21 @@ import {
 import { Input, Label, SecretInput } from '@/components/ui/input';
 import { NumberInput } from '@/components/ui/NumberInput';
 import { AppSelect } from '@/components/ui/select';
-import { useMe, useSetPasswordEnabledMutation } from '../api/auth';
+import {
+  authKeys,
+  stepUpWithPasskey,
+  useAdminSessions,
+  useChangePasswordMutation,
+  useChangeUsernameMutation,
+  useMe,
+  useRevokeSessionByIdMutation,
+  useRevokeSessionsMutation,
+  useSetPasswordEnabledMutation,
+  useStepUpTotpMutation,
+  type MeResponse,
+} from '../api/auth';
+import { ApiClientError } from '../api/client';
+import { ChangePasswordSchema, ChangeUsernameSchema } from '../api/schemas';
 import {
   useCfCredentials,
   useCfEdgeConfig,
@@ -68,7 +90,19 @@ import { Modal } from '../components/ui/Modal';
 import { Pill } from '../components/ui/Pill';
 import { QrCodeSvg } from '../components/ui/QrCodeSvg';
 import { Switch } from '../components/ui/Switch';
-import { copyText, formatDateTime } from '../lib/format';
+import { copyText, formatApiError, formatDateTime } from '../lib/format';
+
+type PendingStepUpAction =
+  | { kind: 'password_login'; nextEnabled: boolean }
+  | { kind: 'totp_setup' }
+  | null;
+
+const STEP_UP_RETRY_FAILED_MSG =
+  '二次验证已通过但免验状态未生效，请检查系统时间或重新登录后重试';
+
+function isStepUpRequiredError(err: unknown): boolean {
+  return err instanceof ApiClientError && err.status === 403 && err.code === 'AUTH_STEP_UP_REQUIRED';
+}
 
 type SettingsTab = 'dns' | 'kv' | 'ssh2fa' | 'security';
 
@@ -118,6 +152,7 @@ const SSH_POLL_INTERVAL_OPTIONS = [
 
 export function SettingsCfPage() {
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTabParam = searchParams.get('tab') as SettingsTab | null;
   const [tab, setTabState] = useState<SettingsTab>(
@@ -172,10 +207,41 @@ export function SettingsCfPage() {
     panel_host_override: string;
   } | null>(null);
 
+  // Account credentials (C1/C2) & Step-Up state
+  const [usernameModalOpen, setUsernameModalOpen] = useState(false);
+  const [newUsername, setNewUsername] = useState('');
+  const [usernameCurrentPassword, setUsernameCurrentPassword] = useState('');
+  const [usernameShowPassword, setUsernameShowPassword] = useState(false);
+  const [usernameFormError, setUsernameFormError] = useState<string | null>(null);
+  const [usernameStepUpActive, setUsernameStepUpActive] = useState(false);
+  const [usernameStepUpCode, setUsernameStepUpCode] = useState('');
+  const [usernamePasskeyBusy, setUsernamePasskeyBusy] = useState(false);
+
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
+  const [pwdCurrent, setPwdCurrent] = useState('');
+  const [pwdShowCurrent, setPwdShowCurrent] = useState(false);
+  const [pwdNew, setPwdNew] = useState('');
+  const [pwdShowNew, setPwdShowNew] = useState(false);
+  const [pwdConfirm, setPwdConfirm] = useState('');
+  const [pwdShowConfirm, setPwdShowConfirm] = useState(false);
+  const [pwdRevokeAll, setPwdRevokeAll] = useState(false);
+  const [pwdFormError, setPwdFormError] = useState<string | null>(null);
+  const [pwdStepUpActive, setPwdStepUpActive] = useState(false);
+  const [pwdStepUpCode, setPwdStepUpCode] = useState('');
+  const [pwdPasskeyBusy, setPwdPasskeyBusy] = useState(false);
+
+  const [pendingStepUp, setPendingStepUp] = useState<PendingStepUpAction>(null);
+  const [modalStepUpTotp, setModalStepUpTotp] = useState('');
+  const [modalStepUpPassword, setModalStepUpPassword] = useState('');
+  const [modalStepUpShowPassword, setModalStepUpShowPassword] = useState(false);
+  const [modalStepUpError, setModalStepUpError] = useState<string | null>(null);
+  const [modalStepUpPasskeyBusy, setModalStepUpPasskeyBusy] = useState(false);
+
   const [notice, setNotice] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<unknown>(null);
 
   const meQuery = useMe(true);
+  const sessionsQuery = useAdminSessions(tab === 'security');
   const credsQuery = useCfCredentials();
   const edgeQuery = useCfEdgeConfig();
   const panelAccessQuery = usePanelAccessConfig();
@@ -195,6 +261,11 @@ export function SettingsCfPage() {
   const renamePasskeyMutation = useRenamePasskeyMutation();
   const deletePasskeyMutation = useDeletePasskeyMutation();
   const setPasswordEnabledMutation = useSetPasswordEnabledMutation();
+  const changeUsernameMutation = useChangeUsernameMutation();
+  const changePasswordMutation = useChangePasswordMutation();
+  const revokeSessionsMutation = useRevokeSessionsMutation();
+  const revokeSessionByIdMutation = useRevokeSessionByIdMutation();
+  const stepUpTotpMutation = useStepUpTotpMutation();
   const totpSetupMutation = useTotpSetupMutation();
   const totpConfirmMutation = useTotpConfirmMutation();
   const totpDisableMutation = useTotpDisableMutation();
@@ -241,6 +312,408 @@ export function SettingsCfPage() {
   const adminTotpEnabled = Boolean(
     meQuery.data?.admin?.totp_enabled ?? edge.admin_totp_enabled ?? false,
   );
+  const adminUsername = meQuery.data?.admin?.username ?? '';
+  const passwordEnabled = meQuery.data?.admin?.password_enabled !== false;
+  const sessions = useMemo(() => sessionsQuery.data?.items ?? [], [sessionsQuery.data]);
+  const otherSessionCount = useMemo(
+    () => sessions.filter((s) => !s.is_current).length,
+    [sessions],
+  );
+  const hasPasskeys = passkeys.length > 0;
+
+  const resetUsernameModal = () => {
+    setNewUsername('');
+    setUsernameCurrentPassword('');
+    setUsernameShowPassword(false);
+    setUsernameFormError(null);
+    setUsernameStepUpActive(false);
+    setUsernameStepUpCode('');
+    setUsernamePasskeyBusy(false);
+  };
+
+  const openUsernameModal = () => {
+    resetUsernameModal();
+    setUsernameModalOpen(true);
+  };
+
+  const closeUsernameModal = () => {
+    setUsernameModalOpen(false);
+    resetUsernameModal();
+  };
+
+  const resetPasswordModal = () => {
+    setPwdCurrent('');
+    setPwdShowCurrent(false);
+    setPwdNew('');
+    setPwdShowNew(false);
+    setPwdConfirm('');
+    setPwdShowConfirm(false);
+    setPwdRevokeAll(false);
+    setPwdFormError(null);
+    setPwdStepUpActive(false);
+    setPwdStepUpCode('');
+    setPwdPasskeyBusy(false);
+  };
+
+  const openPasswordModal = () => {
+    resetPasswordModal();
+    setPasswordModalOpen(true);
+  };
+
+  const closePasswordModal = () => {
+    setPasswordModalOpen(false);
+    resetPasswordModal();
+  };
+
+  const closeSharedStepUpModal = () => {
+    setPendingStepUp(null);
+    setModalStepUpTotp('');
+    setModalStepUpPassword('');
+    setModalStepUpShowPassword(false);
+    setModalStepUpError(null);
+    setModalStepUpPasskeyBusy(false);
+  };
+
+  const submitChangeUsername = async (isStepUpRetry = false) => {
+    setUsernameFormError(null);
+    const latestMe = qc.getQueryData<MeResponse>(authKeys.me);
+    const latestPasswordEnabled = latestMe?.admin?.password_enabled ?? passwordEnabled;
+    const latestUsername = latestMe?.admin?.username ?? adminUsername;
+    const parsed = ChangeUsernameSchema.safeParse({
+      new_username: newUsername,
+      current_password: latestPasswordEnabled ? usernameCurrentPassword : undefined,
+    });
+    if (!parsed.success) {
+      setUsernameFormError(parsed.error.issues[0]?.message ?? '请检查输入的新账号');
+      return;
+    }
+    if (parsed.data.new_username === latestUsername.trim()) {
+      setUsernameFormError('新账号不能与当前账号相同');
+      return;
+    }
+    if (latestPasswordEnabled && !usernameCurrentPassword) {
+      setUsernameFormError('请输入当前登录密码以确认修改');
+      return;
+    }
+    try {
+      await changeUsernameMutation.mutateAsync({
+        new_username: parsed.data.new_username,
+        ...(latestPasswordEnabled ? { current_password: usernameCurrentPassword } : {}),
+      });
+      closeUsernameModal();
+      const msg = '管理员账号已更新，请同步更新密码管理器';
+      toast.success(msg);
+      setNotice(msg);
+    } catch (err) {
+      if (isStepUpRequiredError(err)) {
+        setUsernameStepUpActive(true);
+        setUsernameFormError(isStepUpRetry ? STEP_UP_RETRY_FAILED_MSG : null);
+        return;
+      }
+      setUsernameFormError(formatApiError(err));
+    }
+  };
+
+  const handleUsernameFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitChangeUsername();
+  };
+
+  const handleUsernameStepUpTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    setUsernameFormError(null);
+    const code = usernameStepUpCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setUsernameFormError('请输入 6 位数字验证码');
+      return;
+    }
+    try {
+      await stepUpTotpMutation.mutateAsync(code);
+      setUsernameStepUpCode('');
+      await submitChangeUsername(true);
+    } catch (err) {
+      setUsernameFormError(formatApiError(err));
+    }
+  };
+
+  const handleUsernameStepUpPasskey = async () => {
+    setUsernameFormError(null);
+    setUsernamePasskeyBusy(true);
+    try {
+      await stepUpWithPasskey();
+      await qc.invalidateQueries({ queryKey: authKeys.me });
+      await submitChangeUsername(true);
+    } catch (err) {
+      setUsernameFormError(formatApiError(err, 'Passkey 验证失败'));
+    } finally {
+      setUsernamePasskeyBusy(false);
+    }
+  };
+
+  const submitChangePassword = async (isStepUpRetry = false) => {
+    setPwdFormError(null);
+    const latestMe = qc.getQueryData<MeResponse>(authKeys.me);
+    const latestPasswordEnabled = latestMe?.admin?.password_enabled ?? passwordEnabled;
+    if (latestPasswordEnabled && !pwdCurrent) {
+      setPwdFormError('请输入当前登录密码');
+      return;
+    }
+    const parsed = ChangePasswordSchema.safeParse({
+      current_password: latestPasswordEnabled ? pwdCurrent : undefined,
+      new_password: pwdNew,
+      confirmPassword: pwdConfirm,
+      revoke_all: pwdRevokeAll,
+    });
+    if (!parsed.success) {
+      setPwdFormError(parsed.error.issues[0]?.message ?? '请检查输入的密码');
+      return;
+    }
+    try {
+      const res = await changePasswordMutation.mutateAsync({
+        ...(latestPasswordEnabled ? { current_password: pwdCurrent } : {}),
+        new_password: parsed.data.new_password,
+        revoke_all: pwdRevokeAll,
+      });
+      if (res.current_revoked) {
+        closePasswordModal();
+        toast.success('登录密码已更新，全部设备已下线，请使用新密码重新登录');
+        navigate('/login', { replace: true });
+        return;
+      }
+      closePasswordModal();
+      const msg = '登录密码已更新，已注销其他设备并轮换当前会话';
+      toast.success(msg);
+      setNotice(`${msg} ✓`);
+    } catch (err) {
+      if (isStepUpRequiredError(err)) {
+        setPwdStepUpActive(true);
+        setPwdFormError(isStepUpRetry ? STEP_UP_RETRY_FAILED_MSG : null);
+        return;
+      }
+      setPwdFormError(formatApiError(err));
+    }
+  };
+
+  const handlePasswordFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitChangePassword();
+  };
+
+  const handlePasswordStepUpTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwdFormError(null);
+    const code = pwdStepUpCode.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setPwdFormError('请输入 6 位数字验证码');
+      return;
+    }
+    try {
+      await stepUpTotpMutation.mutateAsync(code);
+      setPwdStepUpCode('');
+      await submitChangePassword(true);
+    } catch (err) {
+      setPwdFormError(formatApiError(err));
+    }
+  };
+
+  const handlePasswordStepUpPasskey = async () => {
+    setPwdFormError(null);
+    setPwdPasskeyBusy(true);
+    try {
+      await stepUpWithPasskey();
+      await qc.invalidateQueries({ queryKey: authKeys.me });
+      await submitChangePassword(true);
+    } catch (err) {
+      setPwdFormError(formatApiError(err, 'Passkey 验证失败'));
+    } finally {
+      setPwdPasskeyBusy(false);
+    }
+  };
+
+  const runSetPasswordEnabled = async (
+    next: boolean,
+    currentPassword?: string,
+    isStepUpRetry = false,
+  ) => {
+    setErrorState(null);
+    setNotice(null);
+    try {
+      await setPasswordEnabledMutation.mutateAsync(
+        currentPassword !== undefined
+          ? { enabled: next, current_password: currentPassword }
+          : next,
+      );
+      if (isStepUpRetry) closeSharedStepUpModal();
+      setNotice(next ? '已重新开启密码登录' : '已关闭密码登录，当前为纯 Passkey 无密模式');
+      return true;
+    } catch (err) {
+      if (isStepUpRequiredError(err)) {
+        if (isStepUpRetry) {
+          setModalStepUpError(STEP_UP_RETRY_FAILED_MSG);
+        } else {
+          setModalStepUpError(null);
+          setModalStepUpTotp('');
+          setModalStepUpPassword('');
+          setModalStepUpShowPassword(false);
+        }
+        setPendingStepUp({ kind: 'password_login', nextEnabled: next });
+        return false;
+      }
+      if (isStepUpRetry) closeSharedStepUpModal();
+      setErrorState(err);
+      return false;
+    }
+  };
+
+  const runTotpSetup = async (isStepUpRetry = false) => {
+    setErrorState(null);
+    setNotice(null);
+    try {
+      const res = await totpSetupMutation.mutateAsync();
+      if (isStepUpRetry) closeSharedStepUpModal();
+      setAdminTotpSetup(res);
+      return true;
+    } catch (err) {
+      if (isStepUpRequiredError(err)) {
+        if (isStepUpRetry) {
+          setModalStepUpError(STEP_UP_RETRY_FAILED_MSG);
+        } else {
+          setModalStepUpError(null);
+          setModalStepUpTotp('');
+          setModalStepUpPassword('');
+          setModalStepUpShowPassword(false);
+        }
+        setPendingStepUp({ kind: 'totp_setup' });
+        return false;
+      }
+      if (isStepUpRetry) closeSharedStepUpModal();
+      setErrorState(err);
+      return false;
+    }
+  };
+
+  const retryPendingStepUpAction = async (action: NonNullable<PendingStepUpAction>) => {
+    if (action.kind === 'password_login') {
+      await runSetPasswordEnabled(action.nextEnabled, undefined, true);
+    } else if (action.kind === 'totp_setup') {
+      await runTotpSetup(true);
+    }
+  };
+
+  const handleSharedStepUpTotp = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pendingStepUp) return;
+    setModalStepUpError(null);
+    const code = modalStepUpTotp.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setModalStepUpError('请输入 6 位数字验证码');
+      return;
+    }
+    try {
+      await stepUpTotpMutation.mutateAsync(code);
+      setModalStepUpTotp('');
+      await retryPendingStepUpAction(pendingStepUp);
+    } catch (err) {
+      setModalStepUpError(formatApiError(err));
+    }
+  };
+
+  const handleSharedStepUpPasskey = async () => {
+    if (!pendingStepUp) return;
+    setModalStepUpError(null);
+    setModalStepUpPasskeyBusy(true);
+    try {
+      await stepUpWithPasskey();
+      await qc.invalidateQueries({ queryKey: authKeys.me });
+      await retryPendingStepUpAction(pendingStepUp);
+    } catch (err) {
+      setModalStepUpError(formatApiError(err, 'Passkey 验证失败'));
+    } finally {
+      setModalStepUpPasskeyBusy(false);
+    }
+  };
+
+  const handleSharedStepUpPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pendingStepUp || pendingStepUp.kind !== 'password_login') return;
+    setModalStepUpError(null);
+    if (!modalStepUpPassword) {
+      setModalStepUpError('请输入当前登录密码');
+      return;
+    }
+    try {
+      await setPasswordEnabledMutation.mutateAsync({
+        enabled: pendingStepUp.nextEnabled,
+        current_password: modalStepUpPassword,
+      });
+      const next = pendingStepUp.nextEnabled;
+      closeSharedStepUpModal();
+      setNotice(next ? '已重新开启密码登录' : '已关闭密码登录，当前为纯 Passkey 无密模式');
+    } catch (err) {
+      setModalStepUpError(formatApiError(err));
+    }
+  };
+
+  const handleRevokeSessionById = async (sessionId: string) => {
+    const ok = await confirmAction({
+      title: '确认撤销该设备会话？',
+      description: '撤销后该设备将需要重新登录面板。',
+      confirmText: '确认撤销',
+      destructive: true,
+    });
+    if (!ok) return;
+    setErrorState(null);
+    setNotice(null);
+    try {
+      const res = await revokeSessionByIdMutation.mutateAsync(sessionId);
+      if (res.current_revoked) {
+        toast.success('当前会话已撤销，请重新登录');
+        navigate('/login', { replace: true });
+        return;
+      }
+      setNotice('已撤销该设备会话 ✓');
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    const ok = await confirmAction({
+      title: '确认下线其他设备？',
+      description: `将注销除当前设备外的全部 ${otherSessionCount} 个活跃会话，当前设备不受影响。`,
+      confirmText: '下线其他设备',
+      destructive: false,
+    });
+    if (!ok) return;
+    setErrorState(null);
+    setNotice(null);
+    try {
+      const res = await revokeSessionsMutation.mutateAsync({ scope: 'others' });
+      setNotice(`已下线 ${res.revoked_count} 个其他设备会话 ✓`);
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleRevokeAllSessions = async () => {
+    const ok = await confirmAction({
+      title: '确认下线全部设备并重新登录？',
+      description:
+        '此操作将注销全部活跃会话（包含当前设备）并立即跳转到登录页。请确保你已记住当前管理员账号。',
+      confirmText: '下线全部设备',
+      destructive: true,
+    });
+    if (!ok) return;
+    setErrorState(null);
+    setNotice(null);
+    try {
+      await revokeSessionsMutation.mutateAsync({ scope: 'all' });
+      toast.success('已下线全部设备，请重新登录');
+      navigate('/login', { replace: true });
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
 
   const handleSavePanelAccess = async () => {
     setErrorState(null);
@@ -1496,7 +1969,200 @@ export function SettingsCfPage() {
             </div>
           </Card>
 
-          {/* Section 2: Identity Authentication (2 balanced cards) */}
+          {/* Section 2: Account Credentials & Active Sessions (2 balanced cards) */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Left Card: Admin Account & Password (C1 + C2) */}
+            <Card className="p-4 sm:p-5 flex flex-col justify-between gap-4">
+              <div className="space-y-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold flex items-center gap-1.5">
+                      <UserCog className="h-4 w-4 text-muted-foreground shrink-0" />
+                      <span>管理员账号与登录凭证</span>
+                    </h3>
+                    <p className="text-muted-foreground mt-0.5 leading-relaxed">
+                      修改登录账号或密码；Passkey 与 TOTP 绑定内部管理员 ID 不受影响
+                    </p>
+                  </div>
+                  <Pill
+                    variant={passwordEnabled ? 'success' : 'warning'}
+                    className="shrink-0"
+                  >
+                    {passwordEnabled ? '密码已开启' : '纯 Passkey 模式'}
+                  </Pill>
+                </div>
+
+                {/* Current Username Row (C1) */}
+                <div className="p-3 rounded-xl bg-muted/35 border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-[11px] text-muted-foreground">当前管理员账号</div>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <code className="font-mono font-semibold text-foreground break-all select-all">
+                        {adminUsername || '—'}
+                      </code>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-6 w-6 shrink-0"
+                        disabled={!adminUsername}
+                        aria-label="复制当前管理员账号"
+                        title="复制账号"
+                        onClick={() =>
+                          void handleCopy(adminUsername, 'admin-username', '管理员账号')
+                        }
+                      >
+                        {copiedKey === 'admin-username' ? (
+                          <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </Button>
+                    </div>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={openUsernameModal}
+                    className="shrink-0 w-full sm:w-auto"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    <span>修改账号</span>
+                  </Button>
+                </div>
+
+                {/* Password Row (C2) */}
+                <div className="p-3 rounded-xl bg-muted/35 border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="min-w-0 space-y-1">
+                    <div className="text-[11px] text-muted-foreground">登录密码</div>
+                    {passwordEnabled ? (
+                      <div className="text-xs text-foreground">
+                        已启用密码登录（Argon2id 加密存储）
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-amber-600 dark:text-amber-400 leading-relaxed">
+                        当前为纯 Passkey 模式，修改密码不会自动开启密码登录
+                      </div>
+                    )}
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={openPasswordModal}
+                    className="shrink-0 w-full sm:w-auto"
+                  >
+                    <Lock className="h-3 w-3" />
+                    <span>修改密码</span>
+                  </Button>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-muted-foreground pt-2 border-t border-border/70 leading-relaxed">
+                忘记账号或密码需在服务器终端执行{' '}
+                <code className="font-mono text-foreground">lite-panel admin --help</code> 恢复。
+              </p>
+            </Card>
+
+            {/* Right Card: Active Login Sessions (C3) */}
+            <Card className="p-4 sm:p-5 flex flex-col justify-between gap-4">
+              <div className="space-y-3.5 min-w-0">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold flex items-center gap-1.5">
+                      <MonitorSmartphone className="h-4 w-4 text-muted-foreground shrink-0" />
+                      <span>登录会话管理</span>
+                    </h3>
+                    <p className="text-muted-foreground mt-0.5 leading-relaxed">
+                      查看并撤销活跃的管理员设备会话（不展示任何会话令牌或哈希）
+                    </p>
+                  </div>
+                  <Pill variant="primary" className="shrink-0 tabular-nums">
+                    {sessionsQuery.isLoading ? '加载中...' : `${sessions.length} 个活跃会话`}
+                  </Pill>
+                </div>
+
+                {sessionsQuery.isLoading ? (
+                  <div className="rounded-xl border border-border px-3.5 py-6 flex items-center justify-center gap-2 text-muted-foreground">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>正在加载活跃会话...</span>
+                  </div>
+                ) : sessionsQuery.isError ? (
+                  <div className="rounded-xl border border-border px-3.5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-muted-foreground">
+                    <span className="break-words">{formatApiError(sessionsQuery.error)}</span>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void sessionsQuery.refetch()}
+                      className="shrink-0"
+                    >
+                      重试
+                    </Button>
+                  </div>
+                ) : sessions.length === 0 ? (
+                  <EmptyState title="暂无活跃会话记录" />
+                ) : (
+                  <div className="divide-y divide-border rounded-xl border border-border max-h-[260px] overflow-y-auto scrollbar-thin">
+                    {sessions.map((s) => (
+                      <div
+                        key={s.id}
+                        className="px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 space-y-1 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {s.is_current && <Pill variant="success">当前设备</Pill>}
+                            <span className="font-mono text-[11px] font-medium text-foreground tabular-nums break-all">
+                              {s.ip || '未知 IP'}
+                            </span>
+                            <span className="text-[11px] text-muted-foreground tabular-nums">
+                              最近活跃：{formatDateTime(s.last_seen_at)}
+                            </span>
+                          </div>
+                          <div
+                            className="text-[11px] text-muted-foreground break-all line-clamp-2"
+                            title={s.user_agent || undefined}
+                          >
+                            {s.user_agent || '未知客户端 User-Agent'}
+                          </div>
+                        </div>
+                        {!s.is_current && (
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            disabled={revokeSessionByIdMutation.isPending}
+                            onClick={() => void handleRevokeSessionById(s.id)}
+                            className="self-start sm:self-center shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+                          >
+                            撤销
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-border">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={otherSessionCount === 0 || revokeSessionsMutation.isPending}
+                  onClick={() => void handleRevokeOtherSessions()}
+                >
+                  下线其他设备
+                </Button>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={revokeSessionsMutation.isPending}
+                  onClick={() => void handleRevokeAllSessions()}
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>下线全部设备并重新登录</span>
+                </Button>
+              </div>
+            </Card>
+          </div>
+
+          {/* Section 3: Identity Authentication (2 balanced cards) */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Left Card: Admin TOTP 2FA (shared with SSH 2FA) */}
             <Card className="p-4 sm:p-5 flex flex-col justify-between gap-4">
@@ -1521,14 +2187,7 @@ export function SettingsCfPage() {
                     {!adminTotpSetup ? (
                       <Button
                         disabled={totpSetupMutation.isPending}
-                        onClick={() => {
-                          setErrorState(null);
-                          setNotice(null);
-                          totpSetupMutation.mutate(undefined, {
-                            onSuccess: (res) => setAdminTotpSetup(res),
-                            onError: (err) => setErrorState(err),
-                          });
-                        }}
+                        onClick={() => void runTotpSetup()}
                       >
                         <Shield className="h-3.5 w-3.5" />
                         <span>开始绑定 TOTP 2FA</span>
@@ -1625,6 +2284,108 @@ export function SettingsCfPage() {
                         查看 SSH 2FA →
                       </button>
                     </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-muted-foreground">
+                        更换设备时可重新绑定（确认新动态码前旧 2FA 仍保持有效）
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={totpSetupMutation.isPending}
+                        onClick={() => void runTotpSetup()}
+                        className="shrink-0"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${totpSetupMutation.isPending ? 'animate-spin' : ''}`}
+                        />
+                        <span>重新绑定 2FA</span>
+                      </Button>
+                    </div>
+                    {adminTotpSetup && (
+                      <div className="p-3.5 rounded-xl bg-muted/40 border border-border space-y-3">
+                        <div className="flex flex-col sm:flex-row items-center sm:items-start gap-3.5">
+                          <QrCodeSvg
+                            value={adminTotpSetup.otpauth_url}
+                            size={148}
+                            label="管理员 TOTP 绑定二维码"
+                          />
+                          <div className="space-y-2 min-w-0 flex-1 w-full">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between">
+                                <span className="text-muted-foreground">Base32 密钥</span>
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  onClick={() =>
+                                    void handleCopy(adminTotpSetup.secret, 'admin-totp', '管理员 2FA 密钥')
+                                  }
+                                >
+                                  {copiedKey === 'admin-totp' ? (
+                                    <Check className="h-3 w-3" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                  <span>{copiedKey === 'admin-totp' ? '已复制' : '复制密钥'}</span>
+                                </Button>
+                              </div>
+                              <div className="font-mono font-bold select-all break-all">
+                                {adminTotpSetup.secret}
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="text-muted-foreground">
+                                otpauth URI（扫码或导入验证器 App）
+                              </div>
+                              <div className="font-mono text-[11px] break-all select-all text-muted-foreground">
+                                {adminTotpSetup.otpauth_url}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <Input
+                            type="text"
+                            maxLength={6}
+                            inputMode="numeric"
+                            autoComplete="one-time-code"
+                            value={adminTotpCode}
+                            onChange={(e) => setAdminTotpCode(e.target.value)}
+                            placeholder="输入新 6 位动态码确认替换"
+                            className="flex-1 font-mono"
+                          />
+                          <Button
+                            disabled={totpConfirmMutation.isPending || adminTotpCode.trim().length !== 6}
+                            onClick={() => {
+                              setErrorState(null);
+                              setNotice(null);
+                              totpConfirmMutation.mutate(adminTotpCode.trim(), {
+                                onSuccess: () => {
+                                  setAdminTotpSetup(null);
+                                  setAdminTotpCode('');
+                                  setNotice(
+                                    '管理员 TOTP 2FA 已更新（若已配置 SSH 隔离 KV 将自动同步）✓',
+                                  );
+                                },
+                                onError: (err) => setErrorState(err),
+                              });
+                            }}
+                            className="shrink-0 w-full sm:w-auto"
+                          >
+                            确认替换
+                          </Button>
+                          <Button
+                            variant="outline"
+                            onClick={() => {
+                              setAdminTotpSetup(null);
+                              setAdminTotpCode('');
+                            }}
+                            className="shrink-0 w-full sm:w-auto"
+                          >
+                            取消重绑
+                          </Button>
+                        </div>
+                      </div>
+                    )}
                     <div className="flex flex-col sm:flex-row gap-2">
                       <Input
                         type="text"
@@ -1693,15 +2454,7 @@ export function SettingsCfPage() {
                 <Switch
                   checked={meQuery.data?.admin?.password_enabled !== false}
                   disabled={setPasswordEnabledMutation.isPending}
-                  onChange={(next) => {
-                    setErrorState(null);
-                    setNotice(null);
-                    setPasswordEnabledMutation.mutate(next, {
-                      onSuccess: () =>
-                        setNotice(next ? '已重新开启密码登录' : '已关闭密码登录，当前为纯 Passkey 无密模式'),
-                      onError: (err) => setErrorState(err),
-                    });
-                  }}
+                  onChange={(next) => void runSetPasswordEnabled(next)}
                   ariaLabel="切换密码登录开关"
                 />
               </div>
@@ -1803,12 +2556,25 @@ export function SettingsCfPage() {
                           <Button
                             variant="ghost"
                             size="xs"
-                            onClick={() =>
-                              deletePasskeyMutation.mutate(pk.id, {
-                                onSuccess: () => setNotice(`Passkey「${pk.name}」已移除`),
-                                onError: (err) => setErrorState(err),
-                              })
-                            }
+                            disabled={deletePasskeyMutation.isPending}
+                            onClick={() => {
+                              void (async () => {
+                                const ok = await confirmAction({
+                                  title: `确认删除 Passkey「${pk.name}」？`,
+                                  description:
+                                    '删除后该设备将无法用于无密登录或二次验证。服务端仍会校验至少保留 1 种登录方式以防锁死。',
+                                  confirmText: '确认删除',
+                                  destructive: true,
+                                });
+                                if (!ok) return;
+                                setErrorState(null);
+                                setNotice(null);
+                                deletePasskeyMutation.mutate(pk.id, {
+                                  onSuccess: () => setNotice(`Passkey「${pk.name}」已移除`),
+                                  onError: (err) => setErrorState(err),
+                                });
+                              })();
+                            }}
                             className="text-destructive hover:text-destructive hover:bg-destructive/10"
                           >
                             <Trash2 className="h-3 w-3" />
@@ -2087,6 +2853,494 @@ export function SettingsCfPage() {
               </div>
             )}
           </div>
+        </div>
+      </Modal>
+
+      {/* C1 Modal: Change Admin Username */}
+      <Modal
+        open={usernameModalOpen}
+        size="sm"
+        title="修改管理员账号"
+        subtitle="更新用于密码登录的唯一管理员用户名"
+        onClose={closeUsernameModal}
+        footer={
+          usernameStepUpActive ? (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setUsernameStepUpActive(false);
+                  setUsernameStepUpCode('');
+                  setUsernameFormError(null);
+                }}
+              >
+                返回修改
+              </Button>
+              {adminTotpEnabled && (
+                <Button
+                  type="submit"
+                  form="username-step-up-form"
+                  disabled={stepUpTotpMutation.isPending || usernameStepUpCode.trim().length !== 6}
+                >
+                  {stepUpTotpMutation.isPending ? '验证中...' : '验证并继续'}
+                </Button>
+              )}
+            </>
+          ) : (
+            <>
+              <Button variant="outline" onClick={closeUsernameModal}>
+                取消
+              </Button>
+              <Button
+                type="submit"
+                form="change-username-form"
+                disabled={changeUsernameMutation.isPending}
+              >
+                {changeUsernameMutation.isPending ? '保存中...' : '确认修改账号'}
+              </Button>
+            </>
+          )
+        }
+      >
+        <div className="space-y-3.5">
+          {!usernameStepUpActive ? (
+            <form id="change-username-form" onSubmit={handleUsernameFormSubmit} className="space-y-3.5">
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                修改用户名不会影响已绑定的 Passkey 或 TOTP（绑定内部管理员 ID）。
+              </p>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="change-username-input">新管理员账号</Label>
+                <Input
+                  id="change-username-input"
+                  type="text"
+                  autoComplete="username"
+                  value={newUsername}
+                  onChange={(e) => setNewUsername(e.target.value)}
+                  placeholder="3–64 位字符"
+                />
+                <p className="text-[11px] text-muted-foreground">请勿在此输入密码</p>
+              </div>
+
+              {passwordEnabled && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="change-username-password">当前登录密码</Label>
+                  <div className="relative">
+                    <Input
+                      id="change-username-password"
+                      type={usernameShowPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={usernameCurrentPassword}
+                      onChange={(e) => setUsernameCurrentPassword(e.target.value)}
+                      placeholder="请输入当前登录密码"
+                      className="pr-9"
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={() => setUsernameShowPassword((prev) => !prev)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                      aria-label={usernameShowPassword ? '隐藏密码' : '显示密码'}
+                    >
+                      {usernameShowPassword ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </form>
+          ) : (
+            <div className="space-y-3.5">
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                敏感操作需要重新验证身份（Step-Up），验证通过后将自动继续提交账号修改。
+              </div>
+
+              {adminTotpEnabled && (
+                <form id="username-step-up-form" onSubmit={handleUsernameStepUpTotp} className="space-y-1.5">
+                  <Label htmlFor="username-step-up-totp">两步验证动态码</Label>
+                  <Input
+                    id="username-step-up-totp"
+                    type="text"
+                    maxLength={6}
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    aria-label="6 位两步验证动态码"
+                    value={usernameStepUpCode}
+                    onChange={(e) => setUsernameStepUpCode(e.target.value)}
+                    placeholder="输入 6 位动态码"
+                    className="font-mono"
+                    autoFocus
+                  />
+                </form>
+              )}
+
+              {hasPasskeys && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="w-full"
+                  disabled={usernamePasskeyBusy}
+                  onClick={() => void handleUsernameStepUpPasskey()}
+                >
+                  {usernamePasskeyBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <KeyRound className="h-3.5 w-3.5" />
+                  )}
+                  <span>{usernamePasskeyBusy ? '正在验证 Passkey...' : '使用 Passkey 验证'}</span>
+                </Button>
+              )}
+
+              {!adminTotpEnabled && !hasPasskeys && (
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  当前未绑定 TOTP 或 Passkey，请返回确认当前密码后重试，或先重新登录。
+                </p>
+              )}
+            </div>
+          )}
+
+          {usernameFormError && (
+            <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] text-destructive break-words">
+              {usernameFormError}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* C2 Modal: Change Admin Password */}
+      <Modal
+        open={passwordModalOpen}
+        size="md"
+        title="修改管理员密码"
+        subtitle="新密码需至少 8 位且包含大小写字母与数字（UTF-8 ≤ 128 字节）"
+        onClose={closePasswordModal}
+        footer={
+          pwdStepUpActive ? (
+            <>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setPwdStepUpActive(false);
+                  setPwdStepUpCode('');
+                  setPwdFormError(null);
+                }}
+              >
+                返回修改
+              </Button>
+              {adminTotpEnabled && (
+                <Button
+                  type="submit"
+                  form="password-step-up-form"
+                  disabled={stepUpTotpMutation.isPending || pwdStepUpCode.trim().length !== 6}
+                >
+                  {stepUpTotpMutation.isPending ? '验证中...' : '验证并继续'}
+                </Button>
+              )}
+            </>
+          ) : (
+            <>
+              <Button variant="outline" onClick={closePasswordModal}>
+                取消
+              </Button>
+              <Button
+                type="submit"
+                form="change-password-form"
+                disabled={changePasswordMutation.isPending}
+              >
+                {changePasswordMutation.isPending ? '更新中...' : '确认修改密码'}
+              </Button>
+            </>
+          )
+        }
+      >
+        <div className="space-y-3.5">
+          {!pwdStepUpActive ? (
+            <form id="change-password-form" onSubmit={handlePasswordFormSubmit} className="space-y-3.5">
+              {!passwordEnabled && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                  当前为纯 Passkey 模式，修改密码不会自动开启密码登录。
+                </div>
+              )}
+
+              {passwordEnabled && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="change-pwd-current">当前登录密码</Label>
+                  <div className="relative">
+                    <Input
+                      id="change-pwd-current"
+                      type={pwdShowCurrent ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      value={pwdCurrent}
+                      onChange={(e) => setPwdCurrent(e.target.value)}
+                      placeholder="请输入当前登录密码"
+                      className="pr-9"
+                    />
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={() => setPwdShowCurrent((prev) => !prev)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                      aria-label={pwdShowCurrent ? '隐藏当前密码' : '显示当前密码'}
+                    >
+                      {pwdShowCurrent ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label htmlFor="change-pwd-new">新密码</Label>
+                <div className="relative">
+                  <Input
+                    id="change-pwd-new"
+                    type={pwdShowNew ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={pwdNew}
+                    onChange={(e) => setPwdNew(e.target.value)}
+                    placeholder="≥8 位，含大小写字母与数字"
+                    className="pr-9"
+                  />
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={() => setPwdShowNew((prev) => !prev)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                    aria-label={pwdShowNew ? '隐藏新密码' : '显示新密码'}
+                  >
+                    {pwdShowNew ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="change-pwd-confirm">确认新密码</Label>
+                <div className="relative">
+                  <Input
+                    id="change-pwd-confirm"
+                    type={pwdShowConfirm ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={pwdConfirm}
+                    onChange={(e) => setPwdConfirm(e.target.value)}
+                    placeholder="请再次输入新密码"
+                    className="pr-9"
+                  />
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={() => setPwdShowConfirm((prev) => !prev)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                    aria-label={pwdShowConfirm ? '隐藏确认密码' : '显示确认密码'}
+                  >
+                    {pwdShowConfirm ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-lg bg-muted/35 border border-border p-3 space-y-2">
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="change-pwd-revoke-all"
+                    checked={pwdRevokeAll}
+                    onCheckedChange={(checked) => setPwdRevokeAll(checked === true)}
+                  />
+                  <Label
+                    htmlFor="change-pwd-revoke-all"
+                    className="cursor-pointer font-medium select-none"
+                  >
+                    同时下线当前设备并重新登录
+                  </Label>
+                </div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  未勾选时，将自动注销全部其他设备并轮换当前会话令牌（无需重新登录，但会重置 10 分钟敏感操作免验状态）。
+                </p>
+              </div>
+            </form>
+          ) : (
+            <div className="space-y-3.5">
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300 leading-relaxed">
+                敏感操作需要重新验证身份（Step-Up），验证通过后将自动继续提交密码修改。
+              </div>
+
+              {adminTotpEnabled && (
+                <form id="password-step-up-form" onSubmit={handlePasswordStepUpTotp} className="space-y-1.5">
+                  <Label htmlFor="password-step-up-totp">两步验证动态码</Label>
+                  <Input
+                    id="password-step-up-totp"
+                    type="text"
+                    maxLength={6}
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    aria-label="6 位两步验证动态码"
+                    value={pwdStepUpCode}
+                    onChange={(e) => setPwdStepUpCode(e.target.value)}
+                    placeholder="输入 6 位动态码"
+                    className="font-mono"
+                    autoFocus
+                  />
+                </form>
+              )}
+
+              {hasPasskeys && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="w-full"
+                  disabled={pwdPasskeyBusy}
+                  onClick={() => void handlePasswordStepUpPasskey()}
+                >
+                  {pwdPasskeyBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <KeyRound className="h-3.5 w-3.5" />
+                  )}
+                  <span>{pwdPasskeyBusy ? '正在验证 Passkey...' : '使用 Passkey 验证'}</span>
+                </Button>
+              )}
+
+              {!adminTotpEnabled && !hasPasskeys && (
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  当前未绑定 TOTP 或 Passkey，请返回确认当前密码后重试，或先重新登录。
+                </p>
+              )}
+            </div>
+          )}
+
+          {pwdFormError && (
+            <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] text-destructive break-words">
+              {pwdFormError}
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* Shared Step-Up Modal (password-login toggle & totp/setup rebind) */}
+      <Modal
+        open={pendingStepUp !== null}
+        size="sm"
+        title="敏感操作身份验证"
+        subtitle="距上次验证已超过免验窗口，请完成二次验证后自动继续"
+        onClose={closeSharedStepUpModal}
+        footer={
+          <>
+            <Button variant="outline" onClick={closeSharedStepUpModal}>
+              取消
+            </Button>
+            {adminTotpEnabled ? (
+              <Button
+                type="submit"
+                form="shared-step-up-totp-form"
+                disabled={stepUpTotpMutation.isPending || modalStepUpTotp.trim().length !== 6}
+              >
+                {stepUpTotpMutation.isPending ? '验证中...' : '验证并继续'}
+              </Button>
+            ) : pendingStepUp?.kind === 'password_login' && passwordEnabled ? (
+              <Button
+                type="submit"
+                form="shared-step-up-pwd-form"
+                disabled={setPasswordEnabledMutation.isPending || !modalStepUpPassword}
+              >
+                {setPasswordEnabledMutation.isPending ? '验证中...' : '验证并继续'}
+              </Button>
+            ) : null}
+          </>
+        }
+      >
+        <div className="space-y-3.5">
+          {adminTotpEnabled && (
+            <form id="shared-step-up-totp-form" onSubmit={handleSharedStepUpTotp} className="space-y-1.5">
+              <Label htmlFor="shared-step-up-totp">两步验证动态码</Label>
+              <Input
+                id="shared-step-up-totp"
+                type="text"
+                maxLength={6}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                aria-label="6 位两步验证动态码"
+                value={modalStepUpTotp}
+                onChange={(e) => setModalStepUpTotp(e.target.value)}
+                placeholder="输入 6 位动态码"
+                className="font-mono"
+                autoFocus
+              />
+            </form>
+          )}
+
+          {!adminTotpEnabled && pendingStepUp?.kind === 'password_login' && passwordEnabled && (
+            <form id="shared-step-up-pwd-form" onSubmit={handleSharedStepUpPassword} className="space-y-1.5">
+              <Label htmlFor="shared-step-up-password">当前登录密码</Label>
+              <div className="relative">
+                <Input
+                  id="shared-step-up-password"
+                  type={modalStepUpShowPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={modalStepUpPassword}
+                  onChange={(e) => setModalStepUpPassword(e.target.value)}
+                  placeholder="请输入当前登录密码"
+                  className="pr-9"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={() => setModalStepUpShowPassword((prev) => !prev)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                  aria-label={modalStepUpShowPassword ? '隐藏密码' : '显示密码'}
+                >
+                  {modalStepUpShowPassword ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {hasPasskeys && (
+            <Button
+              type="button"
+              variant="outline"
+              className="w-full"
+              disabled={modalStepUpPasskeyBusy}
+              onClick={() => void handleSharedStepUpPasskey()}
+            >
+              {modalStepUpPasskeyBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <KeyRound className="h-3.5 w-3.5" />
+              )}
+              <span>{modalStepUpPasskeyBusy ? '正在验证 Passkey...' : '使用 Passkey 验证'}</span>
+            </Button>
+          )}
+
+          {!adminTotpEnabled &&
+            !hasPasskeys &&
+            !(pendingStepUp?.kind === 'password_login' && passwordEnabled) && (
+              <p className="text-[11px] text-muted-foreground leading-relaxed">
+                当前没有可用的二次验证方式，请重新登录后再执行此操作。
+              </p>
+            )}
+
+          {modalStepUpError && (
+            <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-[11px] text-destructive break-words">
+              {modalStepUpError}
+            </div>
+          )}
         </div>
       </Modal>
 

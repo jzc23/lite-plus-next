@@ -26,6 +26,7 @@ import {
 } from '@/api/auth';
 import { ApiClientError } from '@/api/client';
 import {
+  LOGIN_PASSWORD_DEFAULT_VALUES,
   LoginPasswordSchema,
   LoginTotpSchema,
   type LoginPasswordInput,
@@ -34,6 +35,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input, Label } from '@/components/ui/input';
+import { Modal } from '@/components/ui/Modal';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -67,6 +69,7 @@ export function LoginPage() {
   const [showPass, setShowPass] = useState(false);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
   const {
     colorTheme,
     darkMode,
@@ -79,7 +82,7 @@ export function LoginPage() {
 
   const passwordForm = useForm<LoginPasswordInput>({
     resolver: zodResolver(LoginPasswordSchema),
-    defaultValues: { username: 'admin', password: '' },
+    defaultValues: LOGIN_PASSWORD_DEFAULT_VALUES,
   });
 
   const totpForm = useForm<LoginTotpInput>({
@@ -239,6 +242,7 @@ export function LoginPage() {
                     id="login-username"
                     type="text"
                     autoComplete="username"
+                    placeholder="请输入管理员账号"
                     className="h-10 sm:h-9"
                     {...passwordForm.register('username')}
                   />
@@ -325,13 +329,19 @@ export function LoginPage() {
                   </div>
                 </div>
                 <div>
+                  <Label htmlFor="login-totp-code" className="sr-only">
+                    6 位两步验证动态码
+                  </Label>
                   <Input
+                    id="login-totp-code"
                     type="text"
                     maxLength={6}
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     pattern="[0-9]*"
                     placeholder="000000"
+                    aria-label="6 位两步验证动态码"
+                    autoFocus
                     {...totpForm.register('code')}
                     className="h-12 text-center font-mono text-xl font-bold tracking-[0.35em] sm:tracking-[0.45em] tabular-nums"
                   />
@@ -348,6 +358,8 @@ export function LoginPage() {
                     size="lg"
                     className="h-10 sm:h-9 shrink-0"
                     onClick={() => {
+                      totpForm.reset();
+                      setChallengeToken('');
                       setStep('password');
                       setFeedback(null);
                     }}
@@ -375,16 +387,58 @@ export function LoginPage() {
             )}
 
             <Separator />
-            <div className="text-center text-[10px] text-muted-foreground space-y-1 leading-relaxed">
+            <div className="text-center text-[10px] text-muted-foreground space-y-1.5 leading-relaxed">
               <div>Argon2id 哈希 · 3 分钟 5 次失败锁定 · HttpOnly Session (24h)</div>
               <div className="inline-flex flex-wrap items-center justify-center gap-1">
                 <Send className="h-3 w-3 shrink-0" />
                 <span>登录成功将自动发送 Telegram 安全通知（含 IP 与时间）</span>
               </div>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setRecoveryOpen(true)}
+                  className="underline underline-offset-2 text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  无法登录？本机恢复指引
+                </button>
+              </div>
             </div>
           </CardContent>
         </Card>
       </div>
+
+      <Modal
+        open={recoveryOpen}
+        size="sm"
+        title="无法登录？本机恢复指引"
+        onClose={() => setRecoveryOpen(false)}
+        footer={
+          <Button type="button" size="sm" onClick={() => setRecoveryOpen(false)}>
+            我知道了
+          </Button>
+        }
+      >
+        <div className="space-y-3 text-xs leading-relaxed text-muted-foreground">
+          <p className="text-foreground">
+            为减少公网攻击面，本系统不提供邮件找回或网页端自助重置功能。
+          </p>
+          <div className="space-y-1.5">
+            <div className="font-medium text-foreground">以下情况需通过服务器本机终端恢复：</div>
+            <ul className="list-disc pl-4 space-y-1">
+              <li>忘记随机生成的管理员账号</li>
+              <li>忘记管理员登录密码</li>
+              <li>丢失 Passkey 设备或 TOTP 两步验证器</li>
+              <li>连续 5 次失败触发 3 分钟登录锁定</li>
+            </ul>
+          </div>
+          <div className="rounded-lg border border-border bg-muted/50 px-3 py-2.5 space-y-1">
+            <div>请登录服务器终端后执行以下命令查看本机恢复选项：</div>
+            <code className="block font-mono text-[11px] text-foreground select-all">
+              lite-panel admin --help
+            </code>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
