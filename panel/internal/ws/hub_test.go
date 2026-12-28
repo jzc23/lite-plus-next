@@ -175,3 +175,65 @@ func TestHubOnNodeStateConnectDoesNotDeadlockOnCallRPC(t *testing.T) {
 		t.Fatal("deadlock: CallRPC inside OnNodeState(online=true) timed out")
 	}
 }
+
+func TestAuthenticateAgentGraceClearBehavior(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "hub_grace.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	kr, err := crypto.NewKeyRing(bytes.Repeat([]byte{0x43}, crypto.MasterKeyLen))
+	if err != nil {
+		t.Fatalf("keyring: %v", err)
+	}
+
+	tok0 := "grace-token-t0-0000001"
+	tok1 := "primary-token-t1-00001"
+	h0, _ := kr.HMACToken(crypto.PurposeAgentTokenHMAC, tok0)
+	h1, _ := kr.HMACToken(crypto.PurposeAgentTokenHMAC, tok1)
+	now := db.NowUTC()
+	exp := db.FormatUTC(now.Add(24 * time.Hour))
+	nowStr := db.FormatUTC(now)
+	nodeUUID := "node-ws-grace-1"
+
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO servers(uuid, name, token_hash, previous_token_hash, previous_token_expires_at, ipv4, created_at, updated_at)
+		VALUES(?, 'ws-grace', ?, ?, ?, '203.0.113.11', ?, ?)
+	`, nodeUUID, h1, h0, exp, nowStr, nowStr); err != nil {
+		t.Fatalf("insert server: %v", err)
+	}
+
+	hub := NewHub(store.DB, kr, nil)
+
+	// Authenticating with grace token T0 must succeed and preserve previous_token_hash.
+	gotUUID, err := hub.authenticateAgent(ctx, tok0)
+	if err != nil || gotUUID != nodeUUID {
+		t.Fatalf("grace token auth failed: uuid=%q err=%v", gotUUID, err)
+	}
+	var prevHash string
+	if err := store.DB.QueryRowContext(ctx, `SELECT previous_token_hash FROM servers WHERE uuid = ?`, nodeUUID).Scan(&prevHash); err != nil {
+		t.Fatalf("query previous_token_hash: %v", err)
+	}
+	if prevHash != h0 {
+		t.Fatalf("expected previous_token_hash preserved after grace token auth, got %q", prevHash)
+	}
+
+	// Authenticating with primary token T1 must succeed and clear previous_token_hash.
+	gotUUID, err = hub.authenticateAgent(ctx, tok1)
+	if err != nil || gotUUID != nodeUUID {
+		t.Fatalf("primary token auth failed: uuid=%q err=%v", gotUUID, err)
+	}
+	if err := store.DB.QueryRowContext(ctx, `SELECT previous_token_hash FROM servers WHERE uuid = ?`, nodeUUID).Scan(&prevHash); err != nil {
+		t.Fatalf("query previous_token_hash: %v", err)
+	}
+	if prevHash != "" {
+		t.Fatalf("expected previous_token_hash cleared after primary token auth, got %q", prevHash)
+	}
+
+	// T0 must now be rejected.
+	if _, err := hub.authenticateAgent(ctx, tok0); err == nil {
+		t.Fatalf("expected grace token T0 rejected after T1 authenticated")
+	}
+}

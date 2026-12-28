@@ -130,6 +130,7 @@ interface BackendRotateServerTokenResult {
   server_uuid: string;
   agent_token: string;
   previous_grace_until: string;
+  replaced_grace?: boolean;
 }
 
 interface BackendRouteItem {
@@ -588,9 +589,13 @@ export function useDetectServerRegionsMutation() {
 export function useRotateAgentTokenMutation() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (uuid: string): Promise<ServerInstallCommandResponse> => {
+    mutationFn: async (
+      input: string | { uuid: string; force?: boolean },
+    ): Promise<ServerInstallCommandResponse> => {
+      const uuid = typeof input === 'string' ? input : input.uuid;
+      const force = typeof input === 'string' ? false : Boolean(input.force);
       const rot = await apiRequest<BackendRotateServerTokenResult>(
-        `/api/v1/servers/${encodeURIComponent(uuid)}/rotate-token`,
+        `/api/v1/servers/${encodeURIComponent(uuid)}/rotate-token${force ? '?force=true' : ''}`,
         { method: 'POST' },
       );
       const qs = rot.agent_token ? `?token=${encodeURIComponent(rot.agent_token)}` : '';
@@ -602,13 +607,15 @@ export function useRotateAgentTokenMutation() {
         agent_token: rot.agent_token,
         token_masked: rot.agent_token ? `${rot.agent_token.slice(0, 4)}••••` : '••••••',
         previous_token_expires_at: rot.previous_grace_until ?? null,
+        replaced_grace: rot.replaced_grace,
         linux_cmd: cmds.commands['linux'] ?? '',
         docker_cmd: cmds.commands['docker'] ?? '',
         macos_cmd: cmds.commands['macos'] ?? '',
         windows_cmd: cmds.commands['windows'] ?? '',
       };
     },
-    onSuccess: (data, uuid) => {
+    onSuccess: (data, input) => {
+      const uuid = typeof input === 'string' ? input : input.uuid;
       qc.setQueryData(['servers', uuid, 'install', data.agent_token ?? ''], data);
       void qc.invalidateQueries({ queryKey: ['servers'] });
     },

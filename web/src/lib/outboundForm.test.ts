@@ -3,6 +3,8 @@ import {
   applyParsedOutboundToDraft,
   buildOutboundSecrets,
   buildOutboundSettings,
+  canPinPeerCert,
+  draftFromSavedOutbound,
   EMPTY_OUTBOUND_DRAFT,
   formatProbeHttpRtt,
   formatProbeTcpRtt,
@@ -104,5 +106,77 @@ describe('outboundForm Domain 3 fixes', () => {
     };
     expect(formatProbeTcpRtt(quicOk)).toEqual({ text: '--', isError: false });
     expect(formatProbeHttpRtt(quicOk)).toBe('42.3 ms');
+  });
+
+  it('backfills pinned_peer_cert_sha256 and omits it when blank', () => {
+    const pin = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const parsedDraft = applyParsedOutboundToDraft(EMPTY_OUTBOUND_DRAFT, {
+      tag: 'hy2-pin',
+      protocol: 'hysteria2',
+      address: '198.51.100.9',
+      port: 443,
+      settings: {
+        security: 'tls',
+        pinned_peer_cert_sha256: pin,
+      },
+      secrets: { password: 'pw' },
+    });
+    expect(parsedDraft.pinned_peer_cert_sha256).toBe(pin);
+
+    const withPin = buildOutboundSettings({
+      ...parsedDraft,
+      pinned_peer_cert_sha256: `  ${pin}  `,
+    });
+    expect(withPin['pinned_peer_cert_sha256']).toBe(pin);
+
+    const withoutPin = buildOutboundSettings({
+      ...parsedDraft,
+      pinned_peer_cert_sha256: '   ',
+    });
+    expect(withoutPin['pinned_peer_cert_sha256']).toBeUndefined();
+
+    // Hidden pin field must not be emitted when switching away from TLS / supported protocol.
+    const hiddenWhenNone = buildOutboundSettings({
+      ...EMPTY_OUTBOUND_DRAFT,
+      protocol: 'vless',
+      security: 'none',
+      pinned_peer_cert_sha256: pin,
+    });
+    expect(hiddenWhenNone['pinned_peer_cert_sha256']).toBeUndefined();
+
+    const hiddenWhenReality = buildOutboundSettings({
+      ...EMPTY_OUTBOUND_DRAFT,
+      protocol: 'hysteria2',
+      security: 'reality',
+      pinned_peer_cert_sha256: pin,
+    });
+    expect(hiddenWhenReality['pinned_peer_cert_sha256']).toBeUndefined();
+
+    expect(canPinPeerCert('vless', 'tls')).toBe(true);
+    expect(canPinPeerCert('shadowsocks', 'tls')).toBe(true);
+    expect(canPinPeerCert('hysteria2', 'none')).toBe(true);
+    expect(canPinPeerCert('vless', 'none')).toBe(false);
+    expect(canPinPeerCert('hysteria2', 'reality')).toBe(false);
+    expect(canPinPeerCert('tuic', 'tls')).toBe(false);
+    expect(canPinPeerCert('anytls', 'tls')).toBe(false);
+    expect(canPinPeerCert('socks', 'tls')).toBe(false);
+
+    const savedAlias = draftFromSavedOutbound({
+      id: 'ob-1',
+      tag: 'ss-tls',
+      protocol: 'shadowsocks',
+      address: '198.51.100.10',
+      port: 443,
+      source_inbound_id: null,
+      enabled: true,
+      node_uuids: [],
+      settings: {
+        security: 'tls',
+        pinnedPeerCertSha256: pin,
+      },
+      created_at: '',
+      updated_at: '',
+    });
+    expect(savedAlias.pinned_peer_cert_sha256).toBe(pin);
   });
 });

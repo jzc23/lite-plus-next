@@ -88,6 +88,7 @@ export interface ServerInstallCommandResponse {
   agent_token?: string;
   token_masked: string;
   previous_token_expires_at: string | null;
+  replaced_grace?: boolean;
   linux_cmd: string;
   docker_cmd: string;
   macos_cmd?: string;

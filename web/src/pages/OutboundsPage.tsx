@@ -36,6 +36,7 @@ import {
   applyParsedOutboundToDraft,
   buildOutboundSecrets,
   buildOutboundSettings,
+  canPinPeerCert as supportsPinnedPeerCert,
   draftFromSavedOutbound,
   EMPTY_OUTBOUND_DRAFT,
   formatProbeHttpRtt,
@@ -137,6 +138,8 @@ export function OutboundsPage() {
     const lower = draft.tag.trim().toLowerCase();
     return lower === 'direct' || lower === 'block';
   }, [draft.tag]);
+
+  const canPinPeerCert = supportsPinnedPeerCert(draft.protocol, draft.security);
 
   const disabledSourceNodeUuid = useMemo(() => {
     if (draft.protocol === 'freedom') return '';
@@ -1336,7 +1339,7 @@ export function OutboundsPage() {
                   <div>
                     <div className="font-medium">跳过证书校验 (insecure)</div>
                     <div className="text-[11px] text-muted-foreground">
-                      仅在对端使用自签证书时开启，生产环境建议关闭
+                      仅 sing-box 出站（不含 Xray v26 承载的 hysteria2 等）生效；新版 Xray 已移除 allowInsecure，自签/IP 证书请改用下方证书指纹钉扎
                     </div>
                   </div>
                   <Switch
@@ -1344,6 +1347,31 @@ export function OutboundsPage() {
                     onChange={(next) => setDraft({ ...draft, insecure: next })}
                     ariaLabel="跳过 TLS 证书校验"
                   />
+                </div>
+              )}
+
+              {canPinPeerCert && (
+                <label className="space-y-1 sm:col-span-2">
+                  <span className="block text-muted-foreground">
+                    证书 SHA-256 指纹钉扎 (pinned_peer_cert_sha256)
+                  </span>
+                  <Input
+                    value={draft.pinned_peer_cert_sha256}
+                    onChange={(e) =>
+                      setDraft({ ...draft, pinned_peer_cert_sha256: e.target.value })
+                    }
+                    placeholder="64 位十六进制 SHA-256 指纹（支持冒号分隔，留空使用系统 CA）"
+                    className="font-mono"
+                  />
+                  <span className="block text-[11px] text-muted-foreground">
+                    填入后由 Xray 内核执行 DER 证书指纹校验（sing-box 入站经 loopback 桥接同样生效），可替代已移除的 allowInsecure。
+                  </span>
+                </label>
+              )}
+
+              {draft.protocol === 'trojan' && draft.security === 'none' && (
+                <div className="sm:col-span-2 text-[11px] text-muted-foreground">
+                  如需使用证书指纹钉扎，请将安全模式切换为 <code>tls</code>。
                 </div>
               )}
             </div>

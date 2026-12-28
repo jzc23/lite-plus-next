@@ -302,7 +302,7 @@ func buildToolCatalog() []ToolDefinition {
 					"port":              map[string]any{"type": "integer", "description": "落地端口"},
 					"source_inbound_id": map[string]any{"type": "string", "description": "引用已有入站 ID 作为落地来源"},
 					"node_uuids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "下发部署的目标节点 UUID 列表"},
-					"settings":          map[string]any{"type": "object", "description": "协议与域名策略配置"},
+					"settings":          map[string]any{"type": "object", "description": "协议与域名策略配置（支持 pinned_peer_cert_sha256：64 位 hex 证书 SHA-256 指纹钉扎，替代已移除的 allowInsecure，由 Xray 内核执行，sing-box 入站经 loopback 桥接同样生效，tuic/anytls/socks/freedom 不支持）"},
 					"secrets":           map[string]any{"type": "object", "description": "出站鉴权密钥（加密存库）"},
 					"enabled":           map[string]any{"type": "boolean", "description": "是否启用"},
 					"dry_run":           map[string]any{"type": "boolean", "description": "true 时仅预演校验不落库"},

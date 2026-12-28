@@ -152,6 +152,11 @@ func SupportedLandingTargetsForNode(n SubNode) []string {
 	return out
 }
 
+func isXHTTPTransport(tr string) bool {
+	t := strings.ToLower(strings.TrimSpace(tr))
+	return t == "xhttp" || t == "splithttp"
+}
+
 func nodeIncompatibleReason(target string, n SubNode) string {
 	if n.Protocol == "mtproto" {
 		return "MTProto uses tg://proxy links rather than proxy subscriptions"
@@ -167,7 +172,7 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 		if n.Security == "reality" {
 			return "Surge does not support REALITY"
 		}
-		if n.Transport == "xhttp" || n.Transport == "grpc" {
+		if isXHTTPTransport(n.Transport) || n.Transport == "grpc" {
 			return "Surge does not support " + n.Transport + " transport"
 		}
 	case TargetClash:
@@ -178,26 +183,30 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 		if n.Security == "reality" {
 			return "Classic Clash does not support REALITY"
 		}
-		if n.Transport == "xhttp" {
+		if isXHTTPTransport(n.Transport) {
 			return "Classic Clash does not support xhttp"
 		}
 	case TargetStash:
 		if n.Protocol == "anytls" && n.Security == "reality" {
 			return "Stash does not support AnyTLS+REALITY"
 		}
-		if n.Transport == "xhttp" {
+		if isXHTTPTransport(n.Transport) {
 			return "Stash does not support xhttp"
 		}
 	case TargetLoon:
 		if n.Protocol == "anytls" && n.Security == "reality" {
 			return "Loon does not support AnyTLS+REALITY"
 		}
-		if n.Transport == "xhttp" {
+		if isXHTTPTransport(n.Transport) {
 			return "Loon does not support xhttp"
 		}
-	case TargetMihomo, TargetSingBox:
-		if n.Transport == "xhttp" {
-			return target + " does not support xhttp"
+	case TargetMihomo:
+		if isXHTTPTransport(n.Transport) && !strings.EqualFold(strings.TrimSpace(n.Protocol), "vless") {
+			return "mihomo only supports xhttp transport for vless"
+		}
+	case TargetSingBox:
+		if isXHTTPTransport(n.Transport) {
+			return "sing-box does not support xhttp transport"
 		}
 	}
 	return ""
@@ -298,7 +307,8 @@ func compileClashFamilyYAML(target string, nodes []SubNode) string {
 
 func formatClashProxy(n SubNode) string {
 	var sb strings.Builder
-	clashType := n.Protocol
+	proto := strings.ToLower(strings.TrimSpace(n.Protocol))
+	clashType := proto
 	if clashType == "shadowsocks" {
 		clashType = "ss"
 	} else if clashType == "socks" {
@@ -309,7 +319,7 @@ func formatClashProxy(n SubNode) string {
 	sb.WriteString("    server: " + yamlQuote(n.Server) + "\n")
 	sb.WriteString(fmt.Sprintf("    port: %d\n", n.Port))
 
-	switch n.Protocol {
+	switch proto {
 	case "vless":
 		sb.WriteString("    uuid: " + yamlQuote(n.UUID) + "\n")
 		sb.WriteString("    udp: true\n")
@@ -415,7 +425,7 @@ func formatClashProxy(n SubNode) string {
 }
 
 func writeClashTransport(sb *strings.Builder, n SubNode) {
-	switch n.Transport {
+	switch strings.ToLower(strings.TrimSpace(n.Transport)) {
 	case "ws":
 		sb.WriteString("    network: ws\n    ws-opts:\n")
 		sb.WriteString("      path: " + yamlQuote(defaultStr(n.WSPath, "/")) + "\n")
@@ -430,6 +440,19 @@ func writeClashTransport(sb *strings.Builder, n SubNode) {
 		sb.WriteString("      path: " + yamlQuote(defaultStr(n.HTTPPath, "/")) + "\n")
 		if n.HTTPHost != "" {
 			sb.WriteString("      headers:\n        Host: " + yamlQuote(n.HTTPHost) + "\n")
+		}
+	case "xhttp", "splithttp":
+		// Mihomo only supports xhttp for VLESS. SubNode.XHTTPExtra is not passed through yet,
+		// and formatClashProxy's vless branch currently does not pass through n.ALPN.
+		if strings.EqualFold(strings.TrimSpace(n.Protocol), "vless") {
+			sb.WriteString("    network: xhttp\n    xhttp-opts:\n")
+			sb.WriteString("      path: " + yamlQuote(defaultStr(n.HTTPPath, "/")) + "\n")
+			if n.HTTPHost != "" {
+				sb.WriteString("      host: " + yamlQuote(n.HTTPHost) + "\n")
+			}
+			if n.HTTPMode != "" {
+				sb.WriteString("      mode: " + yamlQuote(n.HTTPMode) + "\n")
+			}
 		}
 	}
 }

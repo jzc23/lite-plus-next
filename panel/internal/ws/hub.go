@@ -243,12 +243,13 @@ func (h *Hub) authenticateAgent(ctx context.Context, rawToken string) (string, e
 	`, tokenHash).Scan(&uuid, &prevHash, &prevExp)
 	if err == nil {
 		// Clear any active 24h grace token once the new primary token connects successfully.
+		// Scope the UPDATE to token_hash so a concurrent force rotation cannot have its new grace slot wiped.
 		if prevHash != "" {
 			_, _ = h.db.ExecContext(ctx, `
 				UPDATE servers
 				SET previous_token_hash = '', previous_token_expires_at = NULL, updated_at = ?
-				WHERE uuid = ?
-			`, db.FormatUTC(db.NowUTC()), uuid)
+				WHERE uuid = ? AND token_hash = ?
+			`, db.FormatUTC(db.NowUTC()), uuid, tokenHash)
 		}
 		return uuid, nil
 	}

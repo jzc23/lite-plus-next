@@ -1020,6 +1020,7 @@ func TestNodeMgtHTTPDryRunAndIdempotency(t *testing.T) {
 		"node_uuid":"node-relay","name":"dry-test","protocol":"vless","port":9443,"dry_run":true
 	}`)))
 	reqDry.AddCookie(cookie)
+	reqDry.Header.Set("Content-Type", "application/json")
 	rDry, err := ts.Client().Do(reqDry)
 	if err != nil || rDry.StatusCode != http.StatusOK {
 		t.Fatalf("dry run failed: %v %v", rDry, err)
@@ -1035,6 +1036,7 @@ func TestNodeMgtHTTPDryRunAndIdempotency(t *testing.T) {
 	doCreate := func(body, key string) (*http.Response, []byte) {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/inbounds", bytes.NewReader([]byte(body)))
 		req.AddCookie(cookie)
+		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Idempotency-Key", key)
 		r, err := ts.Client().Do(req)
 		if err != nil {

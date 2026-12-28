@@ -388,6 +388,7 @@ func TestEWMALatencyAlertsAndTrafficReportAndInstallScripts(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/monitor/traffic-report/send", bytes.NewBufferString(`{"period":"today"}`))
 	req.AddCookie(cookie)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err = ts.Client().Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/monitor/traffic-report/send failed: resp=%v err=%v", resp, err)

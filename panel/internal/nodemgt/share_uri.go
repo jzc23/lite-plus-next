@@ -16,6 +16,10 @@ import (
 // hysteria2://, hy2://, tuic://, anytls://, http://, https://, socks://, socks5://)
 // into a single-hop OutboundInput draft.
 func ParseShareURI(raw string) (*OutboundInput, error) {
+	return parseShareURIWithOptions(raw, false)
+}
+
+func parseShareURIWithOptions(raw string, forInbound bool) (*OutboundInput, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "share uri cannot be empty")
@@ -30,15 +34,17 @@ func ParseShareURI(raw string) (*OutboundInput, error) {
 	case "vmess":
 		return parseVMessURI(s[idx+3:])
 	case "ss":
+		// Note: ss:// branch strips the '?' query string and does not parse pinSHA256/pcs.
 		return parseSSURI(s)
 	case "vless", "trojan", "hysteria2", "hy2", "tuic", "anytls", "http", "https", "socks", "socks5":
-		return parseURLBasedURI(scheme, s)
+		return parseURLBasedURI(scheme, s, forInbound)
 	default:
 		return nil, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("unsupported share uri scheme %q", scheme))
 	}
 }
 
 func parseVMessURI(b64Part string) (*OutboundInput, error) {
+	// Note: legacy base64-JSON vmess:// links do not support pinSHA256/pcs parsing here.
 	raw := decodeBase64Flex(strings.TrimSpace(b64Part))
 	if raw == "" {
 		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid base64 vmess payload")
@@ -147,7 +153,7 @@ func parseSSURI(raw string) (*OutboundInput, error) {
 	}, nil
 }
 
-func parseURLBasedURI(scheme, raw string) (*OutboundInput, error) {
+func parseURLBasedURI(scheme, raw string, forInbound bool) (*OutboundInput, error) {
 	// Support Shadowrocket-style Base64 authority links, e.g.:
 	//   vless://<base64(encryption:uuid@host:port)>?obfs=xhttp&tls=1&peer=...&pbk=...&remarks=...
 	//   trojan://<base64(password@host:port)>?peer=...&remarks=...
@@ -382,6 +388,19 @@ func parseURLBasedURI(scheme, raw string) (*OutboundInput, error) {
 	} else if v := q.Get("allowInsecure"); v == "1" || strings.EqualFold(v, "true") {
 		settings["insecure"] = true
 	}
+	pin := strings.TrimSpace(q.Get("pinSHA256"))
+	if pin == "" {
+		pin = strings.TrimSpace(q.Get("pcs"))
+	}
+	if pin != "" && !forInbound {
+		// External inbound InboundSettings has no pinned_peer_cert_sha256 field yet; keep insecure
+		// intact for forInbound=true to avoid silently dropping both flags.
+		settings["pinned_peer_cert_sha256"] = normalizePinnedCertSHA256(pin)
+		if sec, _ := settings["security"].(string); !strings.EqualFold(strings.TrimSpace(sec), "reality") {
+			settings["security"] = "tls"
+		}
+		delete(settings, "insecure")
+	}
 	if proto == "hysteria2" {
 		if v := strings.TrimSpace(q.Get("obfs")); v != "" {
 			settings["obfs_type"] = v
@@ -430,7 +449,7 @@ func defaultIfEmpty(v, def string) string {
 // (subscription-only unmanaged inbound). When the parsed server host is itself a usable IP, it is
 // also suggested in Settings.EgressIPs for convenient landing-node firewall whitelist linkage.
 func ParseShareURIForInbound(raw string) (*InboundInput, error) {
-	ob, err := ParseShareURI(raw)
+	ob, err := parseShareURIWithOptions(raw, true)
 	if err != nil {
 		return nil, err
 	}

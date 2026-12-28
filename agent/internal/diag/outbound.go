@@ -288,6 +288,7 @@ func buildChainedOutboundDialer(chain []wsproto.ProxyOutboundSpec, target wsprot
 	allHops = append(allHops, probeTarget)
 
 	hasXHTTP := false
+	hasXrayOnly := false
 	hasSingOnly := false
 	for _, h := range allHops {
 		p := strings.ToLower(strings.TrimSpace(h.Protocol))
@@ -298,10 +299,13 @@ func buildChainedOutboundDialer(chain []wsproto.ProxyOutboundSpec, target wsprot
 		if tr == "xhttp" || tr == "splithttp" {
 			hasXHTTP = true
 		}
+		if proxy.IsXrayOnlyOutbound(h) {
+			hasXrayOnly = true
+		}
 	}
 
 	// Fast path 1: All hops natively supported by sing-box (detour chain).
-	if !hasXHTTP {
+	if !hasXHTTP && !hasXrayOnly {
 		return buildSingBoxChainedDialer(allHops)
 	}
 	// Fast path 2: All hops natively supported by xray-core (sockopt.dialerProxy chain, incl. XHTTP + Hysteria2).
@@ -538,6 +542,9 @@ func buildInMemoryOutboundDialer(proto string, ob wsproto.ProxyOutboundSpec, tim
 		return baseDialer.DialContext, nil, nil
 
 	case "http":
+		if proxy.IsXrayOnlyOutbound(ob) {
+			return buildXrayInMemoryDialer(proto, ob)
+		}
 		user := strVal(ob.Settings, "username")
 		pass := strVal(ob.Settings, "password")
 		useTLS := strings.EqualFold(strVal(ob.Settings, "security"), "tls")
@@ -611,8 +618,7 @@ func buildInMemoryOutboundDialer(proto string, ob wsproto.ProxyOutboundSpec, tim
 		}, nil, nil
 
 	case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls":
-		tr := strings.ToLower(strVal(ob.Settings, "transport"))
-		if tr == "xhttp" || tr == "splithttp" {
+		if proxy.IsXrayOnlyOutbound(ob) {
 			return buildXrayInMemoryDialer(proto, ob)
 		}
 		return buildSingBoxInMemoryDialer(proto, ob)
@@ -802,6 +808,7 @@ func applyProbeSingBoxTransport(m map[string]any, settings map[string]any) {
 }
 
 func applyProbeSingBoxTLS(m map[string]any, ob wsproto.ProxyOutboundSpec, forceTLS bool) {
+	// Note: DER certificate pinning (pinned_peer_cert_sha256) is handled by xray-core, not sing-box.
 	sec := strings.ToLower(strVal(ob.Settings, "security"))
 	if forceTLS && sec == "" {
 		sec = "tls"
@@ -851,82 +858,19 @@ func applyProbeSingBoxTLS(m map[string]any, ob wsproto.ProxyOutboundSpec, forceT
 	m["tls"] = tlsObj
 }
 
-// buildXrayInMemoryDialer handles Xray-specific transports (such as xhttp/splithttp)
-// via an in-memory xray-core Instance and core.Dial (zero listening ports).
+// buildXrayInMemoryDialer handles xray-core-hosted outbounds (xhttp/splithttp, DER cert pinning,
+// shadowsocks+tls) via an in-memory xray-core Instance and core.Dial (zero listening ports).
 func buildXrayInMemoryDialer(proto string, ob wsproto.ProxyOutboundSpec) (func(ctx context.Context, network, addr string) (net.Conn, error), func(), error) {
-	obMap := map[string]any{
-		"tag":      "probe",
-		"protocol": proto,
+	probe := ob
+	probe.Tag = "probe"
+	probe.ViaOutboundTag = ""
+	if strings.TrimSpace(probe.Protocol) == "" {
+		probe.Protocol = proto
 	}
-	switch proto {
-	case "vless":
-		user := map[string]any{"id": strVal(ob.Settings, "uuid"), "encryption": "none"}
-		if flow := strVal(ob.Settings, "flow"); flow != "" {
-			user["flow"] = flow
-		}
-		obMap["settings"] = map[string]any{
-			"vnext": []map[string]any{{"address": ob.Address, "port": ob.Port, "users": []map[string]any{user}}},
-		}
-	case "vmess":
-		obMap["settings"] = map[string]any{
-			"vnext": []map[string]any{{"address": ob.Address, "port": ob.Port, "users": []map[string]any{{"id": strVal(ob.Settings, "uuid"), "security": "auto"}}}},
-		}
-	case "trojan":
-		obMap["settings"] = map[string]any{
-			"servers": []map[string]any{{"address": ob.Address, "port": ob.Port, "password": strVal(ob.Settings, "password")}},
-		}
-	default:
-		return nil, nil, errUnsupportedProto
+	obMap, err := proxy.CompileXrayOutbound(probe, "prefer_ipv4")
+	if err != nil {
+		return nil, nil, err
 	}
-
-	path := strVal(ob.Settings, "http_path")
-	if path == "" {
-		path = "/"
-	}
-	mode := strVal(ob.Settings, "http_mode")
-	if mode == "" {
-		mode = "auto"
-	}
-	xhttpCfg := map[string]any{"path": path, "mode": mode}
-	if host := strVal(ob.Settings, "http_host"); host != "" {
-		xhttpCfg["host"] = host
-	}
-	ss := map[string]any{
-		"network":       "xhttp",
-		"xhttpSettings": xhttpCfg,
-	}
-	sec := strings.ToLower(strVal(ob.Settings, "security"))
-	switch sec {
-	case "tls":
-		sni := strVal(ob.Settings, "sni")
-		if sni == "" {
-			sni = ob.Address
-		}
-		ss["security"] = "tls"
-		ss["tlsSettings"] = map[string]any{
-			"serverName":    sni,
-			"allowInsecure": boolVal(ob.Settings, "insecure", false),
-		}
-	case "reality":
-		sni := strVal(ob.Settings, "sni")
-		if sni == "" {
-			sni = ob.Address
-		}
-		fp := strVal(ob.Settings, "fingerprint")
-		if fp == "" {
-			fp = "chrome"
-		}
-		ss["security"] = "reality"
-		ss["realitySettings"] = map[string]any{
-			"serverName":  sni,
-			"fingerprint": fp,
-			"publicKey":   strVal(ob.Settings, "reality_public_key"),
-			"shortId":     strVal(ob.Settings, "reality_short_id"),
-		}
-	default:
-		ss["security"] = "none"
-	}
-	obMap["streamSettings"] = ss
 
 	cfg := map[string]any{
 		"log":       map[string]any{"loglevel": "none"},
