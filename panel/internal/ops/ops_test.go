@@ -887,6 +887,7 @@ func TestOpsHTTPRoutesAndDashboardSummary(t *testing.T) {
 	body, _ := json.Marshal(CreateServerRequest{Name: "API-Node", Region: "SG", BandwidthText: "500mbps"})
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/servers", bytes.NewReader(body))
 	req.AddCookie(cookie)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err = ts.Client().Do(req)
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/v1/servers: status=%d err=%v", resp.StatusCode, err)
