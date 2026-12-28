@@ -139,7 +139,11 @@ func BuildServer(ctx context.Context, opts Options) (*Instance, error) {
 		opsOpts = append(opsOpts, ops.WithStaticWebDir(cfg.StaticWebDir))
 	}
 	if panelURL != "" {
-		opsOpts = append(opsOpts, ops.WithPanelURL(panelURL))
+		if opts.PanelURL != "" {
+			opsOpts = append(opsOpts, ops.WithPanelURL(panelURL))
+		} else {
+			opsOpts = append(opsOpts, ops.WithDetectedPanelURL(panelURL))
+		}
 	}
 	if opts.OpsKVClient != nil {
 		opsOpts = append(opsOpts, ops.WithKVClient(opts.OpsKVClient))
@@ -154,6 +158,11 @@ func BuildServer(ctx context.Context, opts Options) (*Instance, error) {
 		nodemgtSvc.SetDataDir(cfg.DataDir)
 	}
 	nodemgtSvc.SetPanelRuntimeEndpoint(cfg.ListenAddr, cfg.TLSDomain, cfg.TLSPublicIP)
+	nodemgtSvc.SetEnvTrustedProxies(cfg.TrustedProxies)
+	if err := nodemgtSvc.ApplyTrustedProxyConfig(ctx); err != nil {
+		logger.Warn("failed to apply persisted trusted proxy config", "err", err)
+	}
+	opsSvc.SetPanelHostOverrideLookup(nodemgtSvc.GetPanelHostOverride)
 	opsSvc.SetGeoIPLookup(nodemgtSvc.LookupCountryISO)
 	if opts.ACMEIssuer != nil {
 		nodemgtSvc.SetACMEIssuer(opts.ACMEIssuer)

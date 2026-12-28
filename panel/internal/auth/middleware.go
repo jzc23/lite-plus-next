@@ -23,10 +23,9 @@ var (
 	trustedProxies   []netip.Prefix
 )
 
-// SetTrustedProxies configures the list of trusted reverse-proxy IPs or CIDRs
-// (e.g. "127.0.0.1", "::1", "10.0.0.0/8"). Passing nil or an empty slice resets
-// ClientIP to strictly use RemoteAddr only (the secure default for direct exposure).
-func SetTrustedProxies(entries []string) error {
+// ParseTrustedProxies validates and parses trusted reverse-proxy IPs or CIDRs
+// (e.g. "127.0.0.1", "::1", "10.0.0.0/8") without mutating global runtime state.
+func ParseTrustedProxies(entries []string) ([]netip.Prefix, error) {
 	parsed := make([]netip.Prefix, 0, len(entries))
 	for _, raw := range entries {
 		item := strings.TrimSpace(raw)
@@ -36,22 +35,63 @@ func SetTrustedProxies(entries []string) error {
 		if strings.Contains(item, "/") {
 			pfx, err := netip.ParsePrefix(item)
 			if err != nil {
-				return fmt.Errorf("invalid trusted proxy CIDR %q: %w", item, err)
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", item, err)
 			}
 			parsed = append(parsed, pfx.Masked())
 			continue
 		}
 		addr, err := netip.ParseAddr(item)
 		if err != nil {
-			return fmt.Errorf("invalid trusted proxy IP %q: %w", item, err)
+			return nil, fmt.Errorf("invalid trusted proxy IP %q: %w", item, err)
 		}
 		addr = addr.Unmap()
 		parsed = append(parsed, netip.PrefixFrom(addr, addr.BitLen()))
 	}
+	return parsed, nil
+}
+
+// SetTrustedProxyPrefixes atomically replaces the active trusted proxy prefixes.
+func SetTrustedProxyPrefixes(parsed []netip.Prefix) {
+	cp := make([]netip.Prefix, len(parsed))
+	copy(cp, parsed)
 	trustedProxiesMu.Lock()
-	trustedProxies = parsed
+	trustedProxies = cp
 	trustedProxiesMu.Unlock()
+}
+
+// SetTrustedProxies configures the list of trusted reverse-proxy IPs or CIDRs
+// (e.g. "127.0.0.1", "::1", "10.0.0.0/8"). Passing nil or an empty slice resets
+// ClientIP to strictly use RemoteAddr only (the secure default for direct exposure).
+func SetTrustedProxies(entries []string) error {
+	parsed, err := ParseTrustedProxies(entries)
+	if err != nil {
+		return err
+	}
+	SetTrustedProxyPrefixes(parsed)
 	return nil
+}
+
+// IsTrustedProxyRequest reports whether the request's immediate TCP peer (RemoteAddr)
+// belongs to a configured trusted reverse proxy CIDR.
+func IsTrustedProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	_, remoteAddr, ok := parseRemoteAddrIP(r.RemoteAddr)
+	return ok && isTrustedProxyAddr(remoteAddr)
+}
+
+// TrustedForwardedHost returns the first X-Forwarded-Host value only when the request
+// arrived from a configured trusted reverse proxy.
+func TrustedForwardedHost(r *http.Request) string {
+	if !IsTrustedProxyRequest(r) {
+		return ""
+	}
+	xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if xfh == "" {
+		return ""
+	}
+	return strings.TrimSpace(strings.Split(xfh, ",")[0])
 }
 
 func isTrustedProxyAddr(addr netip.Addr) bool {
@@ -138,6 +178,11 @@ func ClientIP(r *http.Request) string {
 
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
 		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	if cfip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfip != "" {
+		if addr, err := netip.ParseAddr(cfip); err == nil {
 			return addr.Unmap().String()
 		}
 	}

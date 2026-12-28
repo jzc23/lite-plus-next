@@ -865,6 +865,8 @@ export interface PanelAccessConfig {
   admin_proxy_user_ids: string[];
   admin_proxy_users: PanelAccessUserRef[];
   panel_host_override?: string;
+  trust_proxy_headers: boolean;
+  trusted_proxy_cidrs?: string;
   effective_port: number;
   effective_domains: string[];
   effective_ips: string[];
