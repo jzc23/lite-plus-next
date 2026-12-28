@@ -28,6 +28,7 @@ export interface OutboundDraft {
   alpn: string;
   fingerprint: string;
   insecure: boolean;
+  pinned_peer_cert_sha256: string;
   flow: string;
   reality_public_key: string;
   reality_short_id: string;
@@ -65,6 +66,7 @@ export const EMPTY_OUTBOUND_DRAFT: OutboundDraft = {
   alpn: '',
   fingerprint: '',
   insecure: false,
+  pinned_peer_cert_sha256: '',
   flow: '',
   reality_public_key: '',
   reality_short_id: '',
@@ -128,6 +130,16 @@ export function buildOutboundSecrets(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+export function canPinPeerCert(protocol: string, security: string): boolean {
+  const proto = protocol.trim().toLowerCase();
+  const sec = security.trim().toLowerCase();
+  return (
+    ['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria2', 'http'].includes(proto) &&
+    sec !== 'reality' &&
+    (proto === 'hysteria2' || sec === 'tls')
+  );
+}
+
 export function buildOutboundSettings(
   draft: OutboundDraft,
 ): Record<string, string | number | boolean> {
@@ -164,6 +176,9 @@ export function buildOutboundSettings(
   if (draft.alpn.trim()) settings.alpn = draft.alpn.trim();
   if (draft.fingerprint.trim()) settings.fingerprint = draft.fingerprint.trim();
   if (draft.insecure) settings.insecure = true;
+  if (canPinPeerCert(draft.protocol, draft.security) && draft.pinned_peer_cert_sha256.trim()) {
+    settings.pinned_peer_cert_sha256 = draft.pinned_peer_cert_sha256.trim();
+  }
   if (draft.protocol === 'vless' && draft.flow.trim()) {
     settings.flow = draft.flow.trim();
   }
@@ -217,6 +232,8 @@ export function draftFromSavedOutbound(o: OutboundItem): OutboundDraft {
     alpn: strVal(st, 'alpn'),
     fingerprint: strVal(st, 'fingerprint'),
     insecure: boolVal(st, 'insecure', false),
+    pinned_peer_cert_sha256:
+      strVal(st, 'pinned_peer_cert_sha256') || strVal(st, 'pinnedPeerCertSha256'),
     flow: strVal(st, 'flow'),
     reality_public_key: strVal(st, 'reality_public_key'),
     reality_short_id: strVal(st, 'reality_short_id'),
@@ -265,6 +282,8 @@ export function applyParsedOutboundToDraft(
     alpn: strVal(st, 'alpn'),
     fingerprint: strVal(st, 'fingerprint'),
     insecure: boolVal(st, 'insecure', false),
+    pinned_peer_cert_sha256:
+      strVal(st, 'pinned_peer_cert_sha256') || strVal(st, 'pinnedPeerCertSha256'),
     flow: strVal(st, 'flow'),
     reality_public_key: strVal(st, 'reality_public_key'),
     reality_short_id: strVal(st, 'reality_short_id'),

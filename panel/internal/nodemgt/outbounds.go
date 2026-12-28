@@ -98,6 +98,102 @@ func outboundSecretsAAD(outboundID string) []byte {
 	return []byte("outbounds:secrets:" + outboundID)
 }
 
+func normalizePinnedCertSHA256(raw string) string {
+	replacer := strings.NewReplacer(":", "", "-", "", " ", "", "\t", "")
+	return strings.ToLower(strings.TrimSpace(replacer.Replace(raw)))
+}
+
+func isLowerHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeOutboundTLSPin(in *OutboundInput) error {
+	if in == nil || in.Settings == nil {
+		return nil
+	}
+	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
+
+	sec := ""
+	if rawSec, exists := in.Settings["security"]; exists && rawSec != nil {
+		s, ok := rawSec.(string)
+		if !ok {
+			return apierr.BadRequest(apierr.CodeValidationFailed, "settings.security must be a string").
+				WithField("settings.security")
+		}
+		sec = strings.ToLower(strings.TrimSpace(s))
+	}
+	if proto == "shadowsocks" && sec != "" && sec != "none" && sec != "tls" {
+		return apierr.BadRequest(apierr.CodeValidationFailed,
+			fmt.Sprintf("shadowsocks outbound does not support security %q (allowed: none, tls)", sec)).
+			WithField("settings.security")
+	}
+
+	readPin := func(key string) (string, error) {
+		raw, exists := in.Settings[key]
+		if !exists || raw == nil {
+			return "", nil
+		}
+		s, ok := raw.(string)
+		if !ok {
+			return "", apierr.BadRequest(apierr.CodeValidationFailed, "pinned_peer_cert_sha256 must be a string").
+				WithField("settings." + key)
+		}
+		return normalizePinnedCertSHA256(s), nil
+	}
+
+	snakePin, err := readPin("pinned_peer_cert_sha256")
+	if err != nil {
+		return err
+	}
+	camelPin, err := readPin("pinnedPeerCertSha256")
+	if err != nil {
+		return err
+	}
+	if snakePin != "" && camelPin != "" && snakePin != camelPin {
+		return apierr.BadRequest(apierr.CodeValidationFailed,
+			"conflicting pinned_peer_cert_sha256 and pinnedPeerCertSha256 values").
+			WithField("settings.pinned_peer_cert_sha256")
+	}
+	delete(in.Settings, "pinnedPeerCertSha256")
+
+	pin := snakePin
+	if pin == "" {
+		pin = camelPin
+	}
+	if pin == "" {
+		delete(in.Settings, "pinned_peer_cert_sha256")
+		return nil
+	}
+
+	if len(pin) != 64 || !isLowerHexString(pin) {
+		return apierr.BadRequest(apierr.CodeValidationFailed,
+			"pinned_peer_cert_sha256 must be a 64-character hex SHA-256 fingerprint").
+			WithField("settings.pinned_peer_cert_sha256")
+	}
+	if sec == "reality" {
+		return apierr.BadRequest(apierr.CodeValidationFailed,
+			"pinned_peer_cert_sha256 cannot be combined with reality security").
+			WithField("settings.pinned_peer_cert_sha256")
+	}
+	switch proto {
+	case "tuic", "anytls", "socks", "freedom":
+		return apierr.BadRequest(apierr.CodeValidationFailed,
+			fmt.Sprintf("protocol %q does not support pinned_peer_cert_sha256", proto)).
+			WithField("settings.pinned_peer_cert_sha256")
+	}
+	if sec == "" || sec == "none" {
+		in.Settings["security"] = "tls"
+	}
+	in.Settings["pinned_peer_cert_sha256"] = pin
+	return nil
+}
+
 func (s *Service) validateOutboundInput(ctx context.Context, in *OutboundInput, excludeID string) error {
 	in.Tag = strings.TrimSpace(in.Tag)
 	if in.Tag == "" {
@@ -142,6 +238,9 @@ func (s *Service) validateOutboundInput(ctx context.Context, in *OutboundInput, 
 	}
 	if in.Settings != nil {
 		delete(in.Settings, "via_outbound")
+	}
+	if err := normalizeOutboundTLSPin(in); err != nil {
+		return err
 	}
 
 	if in.Protocol != "freedom" {
@@ -1049,6 +1148,10 @@ func (s *Service) ProbeOutbound(ctx context.Context, req OutboundProbeRequest) (
 			merged[k] = v
 		}
 		normalizeOutboundProbeSettings(merged)
+		tmpIn := OutboundInput{Protocol: proto, Settings: merged}
+		if err := normalizeOutboundTLSPin(&tmpIn); err != nil {
+			return nil, err
+		}
 		if d.SourceInboundID != "" && req.OutboundID == "" {
 			needsUUID := proto == "vless" || proto == "vmess" || proto == "tuic"
 			needsPass := proto == "trojan" || proto == "anytls" || proto == "hysteria2" || proto == "tuic"

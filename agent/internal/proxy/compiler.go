@@ -238,10 +238,39 @@ func isSingBoxOnlyOutbound(ob wsproto.ProxyOutboundSpec) bool {
 	}
 }
 
-// isXrayOnlyOutbound reports whether an outbound transport cannot be compiled natively in sing-box.
-func isXrayOnlyOutbound(ob wsproto.ProxyOutboundSpec) bool {
+// PinnedPeerCertSHA256 returns the normalized lowercase hex SHA-256 certificate pin from
+// outbound settings (checking snake_case first, then camelCase alias).
+func PinnedPeerCertSHA256(settings map[string]any) string {
+	raw := strSetting(settings, "pinned_peer_cert_sha256")
+	if raw == "" {
+		raw = strSetting(settings, "pinnedPeerCertSha256")
+	}
+	if raw == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer(":", "", "-", "", " ", "", "\t", "")
+	return strings.ToLower(strings.TrimSpace(replacer.Replace(raw)))
+}
+
+// IsXrayOnlyOutbound reports whether an outbound must be compiled and dialed by xray-core
+// rather than sing-box (xhttp/splithttp transports, DER cert pinning, or shadowsocks+tls).
+func IsXrayOnlyOutbound(ob wsproto.ProxyOutboundSpec) bool {
 	tr := strings.ToLower(strings.TrimSpace(strSetting(ob.Settings, "transport")))
-	return tr == "xhttp" || tr == "splithttp"
+	if tr == "xhttp" || tr == "splithttp" {
+		return true
+	}
+	proto := strings.ToLower(strings.TrimSpace(ob.Protocol))
+	if proto == "tuic" || proto == "anytls" {
+		return false
+	}
+	if PinnedPeerCertSHA256(ob.Settings) != "" {
+		return true
+	}
+	return proto == "shadowsocks" && strings.EqualFold(strSetting(ob.Settings, "security"), "tls")
+}
+
+func isXrayOnlyOutbound(ob wsproto.ProxyOutboundSpec) bool {
+	return IsXrayOnlyOutbound(ob)
 }
 
 func allocateLoopbackPort() (int, error) {
@@ -1149,6 +1178,11 @@ func applySingBoxOutboundTLS(m map[string]any, ob wsproto.ProxyOutboundSpec, for
 	sec := strings.ToLower(strings.TrimSpace(strSetting(ob.Settings, "security")))
 	pubKey := strSetting(ob.Settings, "reality_public_key")
 	sni := strSetting(ob.Settings, "sni")
+	// Note: DER certificate fingerprint pinning (pinned_peer_cert_sha256) cannot be mapped to
+	// sing-box SPKI pinning (certificate_public_key_sha256); xray-core enforces DER pinning.
+	if PinnedPeerCertSHA256(ob.Settings) != "" && sec != "reality" {
+		sec = "tls"
+	}
 	if forceTLS && sec == "" {
 		sec = "tls"
 	}
@@ -1785,6 +1819,9 @@ func compileXrayOutbound(ob wsproto.ProxyOutboundSpec, dialStack string) (map[st
 		m["settings"] = map[string]any{
 			"servers": []map[string]any{{"address": ob.Address, "port": ob.Port, "method": method, "password": pass}},
 		}
+		if strings.EqualFold(strSetting(ob.Settings, "security"), "tls") || PinnedPeerCertSHA256(ob.Settings) != "" {
+			m["streamSettings"] = compileXrayOutboundStreamSettings(ob, true)
+		}
 	case "hysteria2":
 		// Native Xray-core v26 Hysteria2 outbound (zero loopback overhead).
 		m["protocol"] = "hysteria"
@@ -1800,8 +1837,8 @@ func compileXrayOutbound(ob wsproto.ProxyOutboundSpec, dialStack string) (map[st
 			srv["users"] = []map[string]any{{"user": u, "pass": strSetting(ob.Settings, "password")}}
 		}
 		m["settings"] = map[string]any{"servers": []map[string]any{srv}}
-		if proto == "http" && strings.EqualFold(strSetting(ob.Settings, "security"), "tls") {
-			m["streamSettings"] = compileXrayOutboundStreamSettings(ob, false)
+		if proto == "http" && (strings.EqualFold(strSetting(ob.Settings, "security"), "tls") || PinnedPeerCertSHA256(ob.Settings) != "") {
+			m["streamSettings"] = compileXrayOutboundStreamSettings(ob, true)
 		}
 	}
 	if via := strings.TrimSpace(ob.ViaOutboundTag); via != "" {
@@ -1829,10 +1866,13 @@ func compileXrayHysteria2StreamSettings(ob wsproto.ProxyOutboundSpec) map[string
 	if len(alpn) == 0 {
 		alpn = []string{"h3"}
 	}
+	// allowInsecure was removed in xray-core@v1.260327.1; use pinnedPeerCertSha256 instead.
 	tlsCfg := map[string]any{
-		"serverName":    sni,
-		"allowInsecure": boolSetting(ob.Settings, "insecure", false),
-		"alpn":          alpn,
+		"serverName": sni,
+		"alpn":       alpn,
+	}
+	if pin := PinnedPeerCertSHA256(ob.Settings); pin != "" {
+		tlsCfg["pinnedPeerCertSha256"] = pin
 	}
 	ss := map[string]any{
 		"network": "hysteria",
@@ -1941,7 +1981,8 @@ func compileXrayOutboundStreamSettings(ob wsproto.ProxyOutboundSpec, forceTLS bo
 	sec := strings.ToLower(strings.TrimSpace(strSetting(ob.Settings, "security")))
 	pubKey := strSetting(ob.Settings, "reality_public_key")
 	sni := strSetting(ob.Settings, "sni")
-	if forceTLS && sec == "" {
+	pin := PinnedPeerCertSHA256(ob.Settings)
+	if (forceTLS || pin != "") && sec != "reality" {
 		sec = "tls"
 	}
 	if sec == "" && pubKey != "" {
@@ -1954,9 +1995,12 @@ func compileXrayOutboundStreamSettings(ob wsproto.ProxyOutboundSpec, forceTLS bo
 		if sni == "" {
 			sni = ob.Address
 		}
+		// allowInsecure was removed in xray-core@v1.260327.1; use pinnedPeerCertSha256 instead.
 		tlsCfg := map[string]any{
-			"serverName":    sni,
-			"allowInsecure": boolSetting(ob.Settings, "insecure", false),
+			"serverName": sni,
+		}
+		if pin != "" {
+			tlsCfg["pinnedPeerCertSha256"] = pin
 		}
 		if fp := strSetting(ob.Settings, "fingerprint"); fp != "" {
 			tlsCfg["fingerprint"] = fp
