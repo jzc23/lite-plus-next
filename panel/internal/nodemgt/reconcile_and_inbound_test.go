@@ -385,3 +385,47 @@ func TestHTTPSocksEditPreservesAccountsAndMetadataExposure(t *testing.T) {
 			realityInb.RealityPublicKey, realityInb.Settings.RealityPublicKey)
 	}
 }
+
+func TestRealityTCPDefaultCoreSingBox(t *testing.T) {
+	_, _, _, _, svc := setupTestEnv(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		protocol  string
+		core      string
+		transport string
+		security  string
+		port      int
+		wantCore  string
+	}{
+		{name: "vless-tcp-reality-default", protocol: "vless", transport: "tcp", security: "reality", port: 30001, wantCore: "sing-box"},
+		{name: "vless-empty-tr-reality-default", protocol: "vless", transport: "", security: "reality", port: 30002, wantCore: "sing-box"},
+		{name: "vless-raw-reality-default", protocol: "vless", transport: "raw", security: "reality", port: 30003, wantCore: "sing-box"},
+		{name: "vmess-tcp-reality-default", protocol: "vmess", transport: "tcp", security: "reality", port: 30004, wantCore: "sing-box"},
+		{name: "vless-xhttp-reality-default", protocol: "vless", transport: "xhttp", security: "reality", port: 30005, wantCore: "xray"},
+		{name: "vless-grpc-reality-default", protocol: "vless", transport: "grpc", security: "reality", port: 30006, wantCore: "xray"},
+		{name: "vless-tcp-reality-explicit-xray", protocol: "vless", core: "xray", transport: "tcp", security: "reality", port: 30007, wantCore: "xray"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inb, _, err := svc.CreateInbound(ctx, nodemgt.InboundInput{
+				NodeUUID:  "node-relay",
+				Name:      tc.name,
+				Protocol:  tc.protocol,
+				Core:      tc.core,
+				Transport: tc.transport,
+				Security:  tc.security,
+				Port:      tc.port,
+				Settings:  nodemgt.InboundSettings{RealityDest: "127.0.0.1:8443"},
+			})
+			if err != nil {
+				t.Fatalf("CreateInbound(%s): %v", tc.name, err)
+			}
+			if inb.Core != tc.wantCore {
+				t.Fatalf("inbound %s: want core=%q, got %q", tc.name, tc.wantCore, inb.Core)
+			}
+		})
+	}
+}

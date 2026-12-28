@@ -1543,7 +1543,14 @@ export function ServersPage() {
                     ? installQuery.data?.linux_cmd || '暂无 Linux 安装命令'
                     : installQuery.data?.docker_cmd || '暂无 Docker 安装命令'}
             </pre>
-            {!installRawToken && (
+            {installRawToken ? (
+              <div
+                role="note"
+                className="p-2.5 rounded-lg soft-warning-box text-[11px] leading-relaxed"
+              >
+                请立即保存明文 Token（仅展示一次）：关闭弹窗后无法再次查看明文，若遗失可通过左下角「轮换 Token (24h 宽限)」重新签发。
+              </div>
+            ) : (
               <div className="text-[11px] text-[var(--warning)]">
                 提示：旧节点明文 Token 仅在创建或轮换时展示一次；若需即贴即用的完整命令，请点击左下角「轮换 Token (24h 宽限)」。
               </div>

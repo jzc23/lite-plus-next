@@ -245,7 +245,7 @@ function makeNewDraft(defaultNodeUuid: string): InboundDraft {
     enabled: true,
     sort_index: 1,
     protocol: 'vless',
-    core: 'xray',
+    core: 'sing-box',
     listen: '0.0.0.0',
     stack: 'ipv4',
     port: randomPort(),
@@ -764,15 +764,16 @@ export function InboundsPage() {
   };
 
   const handleProtocolChange = (nextProto: ProxyProtocol) => {
-    const nextCore = getDefaultCore(nextProto);
-    const nextTransports = getSupportedTransports(nextProto, nextCore);
+    const initialCore = getDefaultCore(nextProto);
+    const nextTransports = getSupportedTransports(nextProto, initialCore);
     const nextTransport = nextTransports[0] ?? 'tcp';
-    const nextSecs = getSupportedSecurities(nextProto, nextTransport, nextCore);
+    const nextSecs = getSupportedSecurities(nextProto, nextTransport, initialCore);
     const nextSec = nextSecs.includes('reality')
       ? 'reality'
       : nextSecs.includes('tls')
         ? 'tls'
         : (nextSecs[0] ?? 'none');
+    const nextCore = getDefaultCore(nextProto, nextTransport, nextSec);
     const nextCap = evaluateInboundCapabilities({
       protocol: nextProto,
       core: nextCore,
@@ -2695,7 +2696,9 @@ export function InboundsPage() {
                     <span className="text-[11px] font-medium text-foreground">
                       {cap.supportedCores.length === 1
                         ? `仅 ${cap.supportedCores[0]} 支持`
-                        : '支持双内核'}
+                        : draft.security === 'reality' && draft.transport === 'tcp'
+                          ? '推荐 sing-box（兼容多端）'
+                          : '支持双内核'}
                     </span>
                   </span>
                   <AppSelect
@@ -2716,7 +2719,14 @@ export function InboundsPage() {
                     }}
                     options={cap.supportedCores.map((c) => ({
                       value: c,
-                      label: c === 'xray' ? 'Xray' : c,
+                      label:
+                        c === 'xray'
+                          ? 'Xray'
+                          : c === 'sing-box' &&
+                              cap.supportedCores.length > 1 &&
+                              c === cap.defaultCore
+                            ? 'sing-box（推荐）'
+                            : c,
                     }))}
                   />
                 </div>
