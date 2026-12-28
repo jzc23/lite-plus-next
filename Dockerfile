@@ -86,7 +86,13 @@ EXPOSE 8080
 
 USER lite
 
+# Healthcheck must probe the local listener directly: lite-ctl reads
+# LITE_SERVER/LITE_PANEL_URL from the environment, and LITE_PANEL_URL is the
+# public panel URL (used for agent install commands), so inheriting it makes
+# the probe loop through the public reverse proxy back to this container.
+# Note: if overriding LITE_LISTEN_ADDR to a non-8080 port (or setting an
+# invalid LITE_CA_CERT), override HEALTHCHECK accordingly.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/usr/local/bin/lite-ctl", "health"]
+    CMD ["sh", "-c", "LITE_SERVER=http://127.0.0.1:8080 LITE_PANEL_URL=http://127.0.0.1:8080 exec /usr/local/bin/lite-ctl health"]
 
 ENTRYPOINT ["/usr/local/bin/lite-panel"]
