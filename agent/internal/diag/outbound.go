@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -369,9 +370,56 @@ func buildSingBoxChainedDialer(hops []wsproto.ProxyOutboundSpec) (func(ctx conte
 		if !dest.IsValid() {
 			return nil, fmt.Errorf("invalid target address %q", addr)
 		}
-		return out.DialContext(ctx, netName, dest)
+		conn, err := out.DialContext(ctx, netName, dest)
+		if err != nil || netName != N.NetworkTCP {
+			return conn, err
+		}
+		return wrapEarlyHandshakeConn(conn), nil
 	}
 	return dialFn, cleanup, nil
+}
+
+// wrapEarlyHandshakeConn guards TCP connections that defer their handshake until the first Write
+// (e.g. sing-shadowsocks2 DialEarlyConn, where writeRequest writes to the socket before setting
+// c.requestSalt and a concurrent Read can fail with ErrBadRequestSalt on loopback).
+func wrapEarlyHandshakeConn(conn net.Conn) net.Conn {
+	if nh, ok := conn.(interface{ NeedHandshake() bool }); ok && nh.NeedHandshake() {
+		return newFirstWriteGuardConn(conn)
+	}
+	return conn
+}
+
+type firstWriteGuardConn struct {
+	net.Conn
+	ready chan struct{}
+	once  sync.Once
+}
+
+func newFirstWriteGuardConn(c net.Conn) *firstWriteGuardConn {
+	return &firstWriteGuardConn{
+		Conn:  c,
+		ready: make(chan struct{}),
+	}
+}
+
+func (c *firstWriteGuardConn) markWritten() {
+	c.once.Do(func() { close(c.ready) })
+}
+
+func (c *firstWriteGuardConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.markWritten()
+	return n, err
+}
+
+func (c *firstWriteGuardConn) Read(p []byte) (int, error) {
+	<-c.ready
+	return c.Conn.Read(p)
+}
+
+func (c *firstWriteGuardConn) Close() error {
+	c.markWritten()
+	return c.Conn.Close()
 }
 
 func buildXrayChainedDialer(hops []wsproto.ProxyOutboundSpec) (func(ctx context.Context, network, addr string) (net.Conn, error), func(), error) {
@@ -682,7 +730,11 @@ func buildSingBoxInMemoryDialer(proto string, ob wsproto.ProxyOutboundSpec) (fun
 		if !dest.IsValid() {
 			return nil, fmt.Errorf("invalid target address %q", addr)
 		}
-		return out.DialContext(ctx, netName, dest)
+		conn, err := out.DialContext(ctx, netName, dest)
+		if err != nil || netName != N.NetworkTCP {
+			return conn, err
+		}
+		return wrapEarlyHandshakeConn(conn), nil
 	}
 	return dialFn, cleanup, nil
 }
