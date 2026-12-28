@@ -144,9 +144,9 @@ build_release_url() {
 
 do_uninstall() {
   log_info "正在停止并卸载 ${SERVICE_NAME}..."
-  systemctl stop "${SERVICE_NAME}.service" lite-plus-firewall.service 2>/dev/null || true
-  systemctl disable "${SERVICE_NAME}.service" lite-plus-firewall.service 2>/dev/null || true
-  rm -f "/etc/systemd/system/${SERVICE_NAME}.service" /etc/systemd/system/lite-plus-firewall.service
+  systemctl stop "${SERVICE_NAME}.service" "${SERVICE_NAME}-updater.path" "${SERVICE_NAME}-updater.service" lite-plus-firewall.service 2>/dev/null || true
+  systemctl disable "${SERVICE_NAME}.service" "${SERVICE_NAME}-updater.path" lite-plus-firewall.service 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SERVICE_NAME}.service" "/etc/systemd/system/${SERVICE_NAME}-updater.path" "/etc/systemd/system/${SERVICE_NAME}-updater.service" "/usr/local/sbin/${SERVICE_NAME}-apply-upgrade.sh" /etc/systemd/system/lite-plus-firewall.service
   systemctl daemon-reload
   rm -f "$BIN_PATH"
 
@@ -240,11 +240,85 @@ install_binary() {
   fi
 }
 
+install_agent_updater() {
+  local pending_dir="${INSTALL_DIR}/pending-upgrade"
+  local helper="/usr/local/sbin/${SERVICE_NAME}-apply-upgrade.sh"
+  mkdir -p "$pending_dir"
+  chown -R "${RUN_USER}:${RUN_USER}" "$pending_dir" 2>/dev/null || true
+  touch "${INSTALL_DIR}/.updater-enabled"
+  chown "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}/.updater-enabled" 2>/dev/null || true
+
+  cat >"$helper" <<UEOF
+#!/usr/bin/env bash
+set -euo pipefail
+PENDING="${pending_dir}"
+TRIGGER="\${PENDING}/trigger.json"
+PROC="\${PENDING}/trigger.processing.json"
+[ -f "\$TRIGGER" ] || exit 0
+mv -f "\$TRIGGER" "\$PROC"
+
+EXPECT_SHA="\$(awk -F'"' '/"sha256"/{print \$4; exit}' "\$PROC" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
+[ -n "\$EXPECT_SHA" ] && [ -f "\${PENDING}/lite-agent.new" ] || { rm -f "\$PROC"; exit 1; }
+
+ACTUAL="\$(sha256sum "\${PENDING}/lite-agent.new" | awk '{print \$1}')"
+if [ "\$ACTUAL" != "\$EXPECT_SHA" ]; then
+  echo "ERROR: agent sha256 mismatch" >&2
+  rm -f "\$PROC" "\${PENDING}/lite-agent.new"
+  exit 1
+fi
+
+cp -a "${BIN_PATH}" "${BIN_PATH}.bak" 2>/dev/null || true
+chown root:root "\${PENDING}/lite-agent.new"
+chmod 0755 "\${PENDING}/lite-agent.new"
+mv -f "\${PENDING}/lite-agent.new" "${BIN_PATH}"
+command -v setcap >/dev/null 2>&1 && setcap cap_net_bind_service,cap_net_admin,cap_net_raw=ep "${BIN_PATH}" || true
+
+systemctl restart "${SERVICE_NAME}.service" || true
+sleep 3
+if ! systemctl is-active --quiet "${SERVICE_NAME}.service"; then
+  echo "WARN: ${SERVICE_NAME} failed health check, rolling back" >&2
+  [ -f "${BIN_PATH}.bak" ] && mv -f "${BIN_PATH}.bak" "${BIN_PATH}" || true
+  command -v setcap >/dev/null 2>&1 && setcap cap_net_bind_service,cap_net_admin,cap_net_raw=ep "${BIN_PATH}" || true
+  systemctl restart "${SERVICE_NAME}.service" || true
+  rm -f "\$PROC"
+  exit 1
+fi
+
+rm -f "${BIN_PATH}.bak" "\$PROC"
+UEOF
+  chmod 0755 "$helper"
+
+  cat >"/etc/systemd/system/${SERVICE_NAME}-updater.service" <<EOF
+[Unit]
+Description=Lite-Plus Next Agent Atomic Updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${helper}
+EOF
+
+  cat >"/etc/systemd/system/${SERVICE_NAME}-updater.path" <<EOF
+[Unit]
+Description=Watch for staged Lite-Plus Next Agent upgrades
+
+[Path]
+PathExists=${pending_dir}/trigger.json
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now "${SERVICE_NAME}-updater.path" >/dev/null 2>&1 || true
+}
+
 if [ "$ACTION" = "upgrade" ]; then
   install_binary
   if systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1 || [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
+    install_agent_updater
     systemctl restart "${SERVICE_NAME}.service"
-    log_ok "Lite-Plus Agent (${SERVICE_NAME}) 已原地升级并重启完成"
+    log_ok "Lite-Plus Agent (${SERVICE_NAME}) 已原地升级并重启完成（已就绪面板一键升级器）"
     exit 0
   else
     log_warn "未检测到已安装的 ${SERVICE_NAME}.service，请提供 --panel 与 --token 进行首次安装"
@@ -461,6 +535,8 @@ SEOF
     sysctl --system || true
   fi
 fi
+
+install_agent_updater
 
 systemctl daemon-reload
 systemctl enable --now lite-plus-firewall.service "${SERVICE_NAME}.service"

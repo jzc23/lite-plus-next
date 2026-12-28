@@ -24,12 +24,13 @@ import (
 	"github.com/lite-plus/lite-plus-next/agent/internal/protection"
 	"github.com/lite-plus/lite-plus-next/agent/internal/proxy"
 	agentrt "github.com/lite-plus/lite-plus-next/agent/internal/runtime"
+	agentupgrade "github.com/lite-plus/lite-plus-next/agent/internal/upgrade"
 	"github.com/lite-plus/lite-plus-next/agent/internal/wsclient"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
-const agentVersion = "3.0.0"
+var agentVersion = "dev"
 
 // AgentRuntime wires all Lite-Plus Next Agent subsystems onto a single multiplexed WSS Client.
 type AgentRuntime struct {
@@ -466,6 +467,20 @@ func (a *AgentRuntime) registerHandlers() {
 			return nil, err
 		}
 		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, ack)
+		return &rep, err
+	})
+
+	// Agent Self-Upgrade RPC (downloads, SHA256-verifies, and stages binary for systemd.path updater)
+	a.Client.RegisterHandler(wsproto.TypeAgentUpgrade, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
+		var req wsproto.AgentUpgradeRequest
+		if err := f.DecodePayload(&req); err != nil {
+			return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade payload")
+		}
+		res, err := agentupgrade.StageAgentUpgrade(ctx, a.Layout.Root, agentVersion, req)
+		if err != nil {
+			return nil, err
+		}
+		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, res)
 		return &rep, err
 	})
 

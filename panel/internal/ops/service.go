@@ -299,15 +299,21 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	// Dashboard summary
 	mux.Handle("GET /api/v1/dashboard/summary", readScoped(s.handleDashboardSummary))
 
+	// System & Agent one-click update / upgrade
+	mux.Handle("GET /api/v1/system/update/check", readScoped(s.handleCheckSystemUpdate))
+	mux.Handle("POST /api/v1/system/update/panel", sessionOnly(s.handleTriggerPanelUpgrade))
+
 	// Servers management (NO server groups anywhere)
 	mux.Handle("GET /api/v1/servers", readScoped(s.handleListServers))
 	mux.Handle("POST /api/v1/servers", sessionOnly(s.handleCreateServer))
 	mux.Handle("POST /api/v1/servers/reorder", operateScoped(s.handleReorderServers))
 	mux.Handle("POST /api/v1/servers/detect-regions", operateScoped(s.handleDetectServerRegions))
+	mux.Handle("POST /api/v1/servers/upgrade-all", sessionOnly(s.handleUpgradeAllServerAgents))
 	mux.Handle("GET /api/v1/servers/{uuid}", readScoped(s.handleGetServer))
 	mux.Handle("PUT /api/v1/servers/{uuid}", operateScoped(s.handleUpdateServer))
 	mux.Handle("DELETE /api/v1/servers/{uuid}", sessionOnly(s.handleDeleteServer))
 	mux.Handle("POST /api/v1/servers/{uuid}/rotate-token", sessionOnly(s.handleRotateServerToken))
+	mux.Handle("POST /api/v1/servers/{uuid}/upgrade", sessionOnly(s.handleUpgradeServerAgent))
 
 	// Deployment profile & 4-platform install commands
 	mux.Handle("GET /api/v1/servers/{uuid}/deployment", readScoped(s.handleGetDeployment))

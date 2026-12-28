@@ -25,6 +25,8 @@ import {
   useRotateAgentTokenMutation,
   useServerInstallCommand,
   useServers,
+  useUpgradeAllServerAgentsMutation,
+  useUpgradeServerAgentMutation,
   useUpsertServerMutation,
 } from '../api/endpoints';
 import type { ServerItem } from '../api/types';
@@ -268,6 +270,9 @@ export function ServersPage() {
   const resetCalibMutation = useResetTrafficCalibrationMutation();
   const rotateMutation = useRotateAgentTokenMutation();
   const detectRegionsMutation = useDetectServerRegionsMutation();
+  const upgradeAgentMutation = useUpgradeServerAgentMutation();
+  const upgradeAllAgentsMutation = useUpgradeAllServerAgentsMutation();
+  const [upgradingUuid, setUpgradingUuid] = useState<string | null>(null);
 
   const [search, setSearch] = useState('');
   const [editOpen, setEditOpen] = useState(false);
@@ -572,6 +577,38 @@ export function ServersPage() {
               />
               <span>{detectRegionsMutation.isPending ? '识别中...' : '自动识别国家'}</span>
             </Button>
+            <Button
+              variant="outline"
+              className="w-full sm:w-auto justify-center"
+              disabled={upgradeAllAgentsMutation.isPending || servers.filter((x) => x.online).length === 0}
+              onClick={async () => {
+                const onlineCount = servers.filter((x) => x.online).length;
+                const ok = await confirmAction({
+                  title: '一键升级全部在线探针？',
+                  description: `将向当前 ${onlineCount} 台在线节点下发最新版 lite-agent（自动校验 SHA256 并由 systemd 原子替换重启，失败自动回滚）。升级期间单节点约短暂断开 3–5 秒。`,
+                  confirmText: '开始批量升级',
+                });
+                if (!ok) return;
+                setErrorState(null);
+                setNotice(null);
+                try {
+                  const res = await upgradeAllAgentsMutation.mutateAsync({});
+                  const notReady = res.results.filter((r) => r.ok && !r.updater_ready).length;
+                  setNotice(
+                    `批量升级 ${res.version} 完成：成功 ${res.succeeded} / ${res.total} 台` +
+                      (res.failed > 0 ? `，失败 ${res.failed} 台` : '') +
+                      (notReady > 0 ? `（其中 ${notReady} 台未安装自动升级器，需先命令行 --upgrade 一次）` : ' ✓'),
+                  );
+                } catch (err) {
+                  setErrorState(err);
+                }
+              }}
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 shrink-0 ${upgradeAllAgentsMutation.isPending ? 'animate-spin' : ''}`}
+              />
+              <span>{upgradeAllAgentsMutation.isPending ? '升级中...' : '一键升级全部探针'}</span>
+            </Button>
             <Button onClick={openNew} className="w-full sm:w-auto justify-center">
               <Plus className="h-3.5 w-3.5 shrink-0" />
               <span>添加服务器</span>
@@ -778,6 +815,35 @@ export function ServersPage() {
                           >
                             <Terminal className="h-3 w-3" />
                             <span>部署</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={!s.online || upgradingUuid === s.uuid}
+                            title={s.online ? '在线一键升级 Agent 到最新 Release' : '节点离线，无法在线升级'}
+                            onClick={async () => {
+                              const ok = await confirmAction({
+                                title: `升级节点「${s.name}」的探针？`,
+                                description:
+                                  '将下发最新 Release 版本（自动校验 SHA256 并由 systemd 原子替换重启，失败自动回滚）。',
+                                confirmText: '立即升级',
+                              });
+                              if (!ok) return;
+                              setErrorState(null);
+                              setNotice(null);
+                              setUpgradingUuid(s.uuid);
+                              try {
+                                const res = await upgradeAgentMutation.mutateAsync({ uuid: s.uuid });
+                                setNotice(`节点「${s.name}」→ ${res.version ?? 'latest'}：${res.message || '升级指令已下发'}`);
+                              } catch (err) {
+                                setErrorState(err);
+                              } finally {
+                                setUpgradingUuid(null);
+                              }
+                            }}
+                          >
+                            <RefreshCw className={`h-3 w-3 ${upgradingUuid === s.uuid ? 'animate-spin' : ''}`} />
+                            <span>{upgradingUuid === s.uuid ? '升级中' : '升级'}</span>
                           </Button>
                           <Button variant="outline" size="xs" onClick={() => openEdit(s)}>
                             <Pencil className="h-3 w-3" />

@@ -64,6 +64,7 @@ import { ChangePasswordSchema, ChangeUsernameSchema } from '../api/schemas';
 import {
   useCfCredentials,
   useCfEdgeConfig,
+  useCheckSystemUpdate,
   useDeleteCfCredentialMutation,
   useDeletePasskeyMutation,
   useGenerateProbeUuidMutation,
@@ -79,6 +80,7 @@ import {
   useTotpConfirmMutation,
   useTotpDisableMutation,
   useTotpSetupMutation,
+  useTriggerPanelUpgradeMutation,
   useUpdatePanelAccessConfigMutation,
   useUpsertCfCredentialMutation,
   useVerifyCfCredentialMutation,
@@ -259,6 +261,10 @@ export function SettingsCfPage() {
   const pushSshTotpMutation = usePushSshTotpMutation();
   const pollSshNowMutation = usePollSshQueueNowMutation();
   const updatePanelAccessMutation = useUpdatePanelAccessConfigMutation();
+  const [updateProxyPrefix, setUpdateProxyPrefix] = useState('');
+  const [updateCheckEnabled, setUpdateCheckEnabled] = useState(false);
+  const updateCheckQuery = useCheckSystemUpdate(undefined, updateProxyPrefix, updateCheckEnabled);
+  const triggerPanelUpgradeMutation = useTriggerPanelUpgradeMutation();
   const registerPasskeyMutation = useRegisterPasskeyMutation();
   const renamePasskeyMutation = useRenamePasskeyMutation();
   const deletePasskeyMutation = useDeletePasskeyMutation();
@@ -2014,6 +2020,111 @@ export function SettingsCfPage() {
                   {updatePanelAccessMutation.isPending ? '保存并同步中...' : '保存面板访问策略'}
                 </span>
               </Button>
+            </div>
+          </Card>
+
+          {/* Section 1.5: Panel Version Check & One-Click Upgrade */}
+          <Card className="p-4 sm:p-5 space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <h3 className="text-sm font-semibold flex items-center gap-1.5">
+                  <RefreshCw className="h-4 w-4 text-muted-foreground shrink-0" />
+                  <span>系统版本检查与面板一键升级</span>
+                </h3>
+                <p className="text-muted-foreground leading-relaxed">
+                  查询 GitHub Release 最新版本；点击「一键升级面板」将自动校验 SHA256、替换前后端并重启，失败自动回滚。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  variant="outline"
+                  disabled={updateCheckQuery.isFetching}
+                  onClick={() => {
+                    setErrorState(null);
+                    if (!updateCheckEnabled) {
+                      setUpdateCheckEnabled(true);
+                    } else {
+                      void updateCheckQuery.refetch();
+                    }
+                  }}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${updateCheckQuery.isFetching ? 'animate-spin' : ''}`} />
+                  <span>{updateCheckQuery.isFetching ? '检查中...' : '检查更新'}</span>
+                </Button>
+                <Button
+                  disabled={triggerPanelUpgradeMutation.isPending}
+                  onClick={async () => {
+                    const targetVer = updateCheckQuery.data?.latest_version || 'latest';
+                    const ok = await confirmAction({
+                      title: `确认一键升级面板至 ${targetVer}？`,
+                      description:
+                        '面板将下载并严格校验 SHA256，随后交由 systemd 原子替换二进制与前端资源并重启（约 3–5 秒恢复，失败自动回滚）。',
+                      confirmText: '立即升级面板',
+                    });
+                    if (!ok) return;
+                    setErrorState(null);
+                    setNotice(null);
+                    try {
+                      const res = await triggerPanelUpgradeMutation.mutateAsync({
+                        version: updateCheckQuery.data?.latest_version,
+                        github_proxy: updateProxyPrefix.trim() || undefined,
+                      });
+                      setNotice(res.message);
+                      if (res.updater_ready) {
+                        window.setTimeout(() => window.location.reload(), 6000);
+                      }
+                    } catch (err) {
+                      setErrorState(err);
+                    }
+                  }}
+                >
+                  {triggerPanelUpgradeMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>{triggerPanelUpgradeMutation.isPending ? '下载校验中...' : '一键升级面板'}</span>
+                </Button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-end">
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">
+                  GitHub 加速前缀（可选，国内面板机下载缓慢时填写，如 https://ghfast.top）
+                </Label>
+                <Input
+                  type="text"
+                  value={updateProxyPrefix}
+                  onChange={(e) => setUpdateProxyPrefix(e.target.value)}
+                  placeholder="留空直连 GitHub"
+                  className="font-mono"
+                />
+              </div>
+              {updateCheckQuery.data && (
+                <div className="p-2.5 rounded-lg bg-muted/40 border border-border text-[11px] space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-muted-foreground">当前:</span>
+                    <span className="font-mono text-foreground">{updateCheckQuery.data.current_version || 'dev'}</span>
+                    <span className="text-muted-foreground">最新:</span>
+                    <span className="font-mono font-medium text-foreground">{updateCheckQuery.data.latest_version}</span>
+                    <Pill variant={updateCheckQuery.data.has_update ? 'warning' : 'success'}>
+                      {updateCheckQuery.data.has_update ? '有新版本' : '已是最新'}
+                    </Pill>
+                    <Pill variant={updateCheckQuery.data.panel_updater_ready ? 'success' : 'muted'}>
+                      {updateCheckQuery.data.panel_updater_ready ? '自动升级器就绪' : '需先命令行 --upgrade 一次'}
+                    </Pill>
+                  </div>
+                  <div className="text-muted-foreground font-mono">
+                    仓库: {updateCheckQuery.data.repo} · 架构: {updateCheckQuery.data.panel_os}/{updateCheckQuery.data.panel_arch}
+                  </div>
+                </div>
+              )}
+              {updateCheckQuery.error && (
+                <div className="text-xs text-[var(--error)]">
+                  检查更新失败：{formatApiError(updateCheckQuery.error)}
+                </div>
+              )}
             </div>
           </Card>
 

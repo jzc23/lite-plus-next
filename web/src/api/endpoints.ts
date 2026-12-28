@@ -32,7 +32,11 @@ import type {
   OutboundItem,
   OutboundProbeNodeResult,
   PanelAccessConfig,
+  PanelUpgradeResult,
   PingProbeResult,
+  ServerAgentUpgradeItem,
+  UpdateCheckResult,
+  BulkAgentUpgradeResult,
   ProbeThemesListResponse,
   ProtectionBan,
   ProtectionGroup,
@@ -2932,6 +2936,67 @@ export function useBindRouteGroupMutation() {
       void qc.invalidateQueries({ queryKey: ['route-groups'] });
       void qc.invalidateQueries({ queryKey: ['topology'] });
       void qc.invalidateQueries({ queryKey: ['routes'] });
+    },
+  });
+}
+
+export function useCheckSystemUpdate(repo?: string, githubProxy?: string, enabled = false) {
+  const qs = new URLSearchParams();
+  if (repo?.trim()) qs.set('repo', repo.trim());
+  if (githubProxy?.trim()) qs.set('github_proxy', githubProxy.trim());
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return useQuery({
+    queryKey: ['system', 'update', 'check', repo ?? '', githubProxy ?? ''],
+    queryFn: () => apiRequest<UpdateCheckResult>(`/api/v1/system/update/check${suffix}`),
+    enabled,
+    retry: false,
+  });
+}
+
+export function useTriggerPanelUpgradeMutation() {
+  return useMutation({
+    mutationFn: (payload?: { version?: string; repo?: string; github_proxy?: string }) =>
+      apiRequest<PanelUpgradeResult>('/api/v1/system/update/panel', {
+        method: 'POST',
+        body: payload ?? {},
+      }),
+  });
+}
+
+export function useUpgradeServerAgentMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      uuid,
+      version,
+      repo,
+      github_proxy,
+    }: {
+      uuid: string;
+      version?: string;
+      repo?: string;
+      github_proxy?: string;
+    }) =>
+      apiRequest<ServerAgentUpgradeItem>(`/api/v1/servers/${uuid}/upgrade`, {
+        method: 'POST',
+        body: { version, repo, github_proxy },
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['servers'] });
+    },
+  });
+}
+
+export function useUpgradeAllServerAgentsMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload?: { version?: string; repo?: string; github_proxy?: string }) =>
+      apiRequest<BulkAgentUpgradeResult>('/api/v1/servers/upgrade-all', {
+        method: 'POST',
+        body: payload ?? {},
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['servers'] });
     },
   });
 }

@@ -876,6 +876,55 @@ export interface PanelAccessConfig {
   updated_at?: string;
 }
 
+export interface ReleaseAssetInfo {
+  name: string;
+  url: string;
+  sha256: string;
+}
+
+export interface UpdateCheckResult {
+  repo: string;
+  current_version: string;
+  current_commit: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  published_at?: string;
+  release_notes?: string;
+  panel_os: string;
+  panel_arch: string;
+  panel_updater_ready: boolean;
+  assets: Record<string, ReleaseAssetInfo>;
+}
+
+export interface PanelUpgradeResult {
+  ok: boolean;
+  version: string;
+  current_version: string;
+  staged: boolean;
+  updater_ready: boolean;
+  message: string;
+}
+
+export interface ServerAgentUpgradeItem {
+  server_uuid: string;
+  server_name: string;
+  ok: boolean;
+  version?: string;
+  current_version?: string;
+  updater_ready: boolean;
+  message?: string;
+  error?: string;
+}
+
+export interface BulkAgentUpgradeResult {
+  version: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  results: ServerAgentUpgradeItem[];
+}
+
 export interface DashboardSummary {
   db_size_bytes: number;
   db_file_bytes: number;

@@ -30,8 +30,9 @@ const (
 	TypeProtectionBan           = "protection.ban"
 	TypeProtectionGroupSnapshot = "protection.group_snapshot"
 
-	// Agent Runtime Config RPC
+	// Agent Runtime Config & Self-Upgrade RPCs
 	TypeAgentConfigApply = "agent.config.apply"
+	TypeAgentUpgrade     = "agent.upgrade"
 )
 
 // Locked adaptive metrics interval modes.
@@ -476,4 +477,24 @@ type GenericAckResponse struct {
 	OK         bool   `json:"ok"`
 	RolledBack bool   `json:"rolled_back,omitempty"`
 	Detail     string `json:"detail,omitempty"`
+}
+
+// AgentUpgradeRequest asks a running agent to download, SHA256-verify, and stage
+// a new binary into <data_dir>/pending-upgrade/ for atomic swap by the systemd.path updater.
+type AgentUpgradeRequest struct {
+	Version     string `json:"version"`
+	DownloadURL string `json:"download_url"`
+	SHA256      string `json:"sha256"`
+	Arch        string `json:"arch,omitempty"`
+}
+
+// AgentUpgradeResponse reports whether the agent binary was staged and whether
+// the host systemd.path updater unit is installed and ready to apply it.
+type AgentUpgradeResponse struct {
+	OK             bool   `json:"ok"`
+	Version        string `json:"version"`
+	CurrentVersion string `json:"current_version"`
+	Staged         bool   `json:"staged"`
+	UpdaterReady   bool   `json:"updater_ready"`
+	Message        string `json:"message,omitempty"`
 }

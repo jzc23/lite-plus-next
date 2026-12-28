@@ -50,7 +50,7 @@ jobs:
           PANEL_COMMIT="$(git rev-parse --short=7 HEAD)"
           PANEL_LDFLAGS="-s -w -X github.com/lite-plus/lite-plus-next/panel/internal/api.Version=${PANEL_VERSION} -X github.com/lite-plus/lite-plus-next/panel/internal/api.Commit=${PANEL_COMMIT}"
           AGENT_TAGS="with_utls,with_quic,with_gvisor"
-          AGENT_LDFLAGS="-s -w -X github.com/sagernet/sing-box/constant.Version=1.14.3"
+          AGENT_LDFLAGS="-s -w -X main.agentVersion=${PANEL_VERSION} -X github.com/sagernet/sing-box/constant.Version=1.14.3"
 
           # Panel (Linux amd64 / arm64)
           GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$PANEL_LDFLAGS" -o release-dist/lite-panel-linux-amd64 ./panel/cmd/lite-panel

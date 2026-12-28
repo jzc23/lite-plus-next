@@ -190,9 +190,9 @@ detect_public_ip() {
 
 do_uninstall() {
   log_info "正在停止并卸载 ${SERVICE_NAME}..."
-  systemctl stop "${SERVICE_NAME}.service" 2>/dev/null || true
-  systemctl disable "${SERVICE_NAME}.service" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+  systemctl stop "${SERVICE_NAME}.service" "${SERVICE_NAME}-updater.path" "${SERVICE_NAME}-updater.service" 2>/dev/null || true
+  systemctl disable "${SERVICE_NAME}.service" "${SERVICE_NAME}-updater.path" 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SERVICE_NAME}.service" "/etc/systemd/system/${SERVICE_NAME}-updater.path" "/etc/systemd/system/${SERVICE_NAME}-updater.service" "/usr/local/sbin/${SERVICE_NAME}-apply-upgrade.sh"
   systemctl daemon-reload
   rm -f "$PANEL_BIN" "$CTL_BIN"
 
@@ -327,6 +327,98 @@ EOF
   systemctl enable "${SERVICE_NAME}.service" >/dev/null
 }
 
+install_panel_updater() {
+  local data_dir="${INSTALL_DIR}/data"
+  local pending_dir="${data_dir}/pending-upgrade"
+  local helper="/usr/local/sbin/${SERVICE_NAME}-apply-upgrade.sh"
+  mkdir -p "$pending_dir"
+  chown -R "${RUN_USER}:${RUN_USER}" "$pending_dir"
+  touch "${data_dir}/.updater-enabled"
+  chown "${RUN_USER}:${RUN_USER}" "${data_dir}/.updater-enabled"
+
+  cat >"$helper" <<UEOF
+#!/usr/bin/env bash
+set -euo pipefail
+PENDING="${pending_dir}"
+TRIGGER="\${PENDING}/trigger.json"
+PROC="\${PENDING}/trigger.processing.json"
+[ -f "\$TRIGGER" ] || exit 0
+mv -f "\$TRIGGER" "\$PROC"
+
+PANEL_SHA="\$(awk -F'"' '/"panel_sha256"/{print \$4; exit}' "\$PROC" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
+CTL_SHA="\$(awk -F'"' '/"ctl_sha256"/{print \$4; exit}' "\$PROC" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
+[ -n "\$PANEL_SHA" ] && [ -f "\${PENDING}/lite-panel.new" ] || { rm -f "\$PROC"; exit 1; }
+
+ACTUAL="\$(sha256sum "\${PENDING}/lite-panel.new" | awk '{print \$1}')"
+if [ "\$ACTUAL" != "\$PANEL_SHA" ]; then
+  echo "ERROR: panel sha256 mismatch" >&2
+  rm -f "\$PROC" "\${PENDING}/lite-panel.new"
+  exit 1
+fi
+
+cp -a "${PANEL_BIN}" "${PANEL_BIN}.bak" 2>/dev/null || true
+[ -d "${INSTALL_DIR}/web" ] && { rm -rf "${INSTALL_DIR}/web.bak"; cp -a "${INSTALL_DIR}/web" "${INSTALL_DIR}/web.bak"; } || true
+
+chown root:root "\${PENDING}/lite-panel.new"
+chmod 0755 "\${PENDING}/lite-panel.new"
+mv -f "\${PENDING}/lite-panel.new" "${PANEL_BIN}"
+command -v setcap >/dev/null 2>&1 && setcap cap_net_bind_service=ep "${PANEL_BIN}" || true
+
+if [ -n "\$CTL_SHA" ] && [ -f "\${PENDING}/lite-ctl.new" ]; then
+  CTL_ACT="\$(sha256sum "\${PENDING}/lite-ctl.new" | awk '{print \$1}')"
+  if [ "\$CTL_ACT" = "\$CTL_SHA" ]; then
+    chown root:root "\${PENDING}/lite-ctl.new"
+    chmod 0755 "\${PENDING}/lite-ctl.new"
+    mv -f "\${PENDING}/lite-ctl.new" "${CTL_BIN}"
+  fi
+fi
+
+if [ -d "\${PENDING}/web" ]; then
+  rm -rf "${INSTALL_DIR}/web"
+  mv -f "\${PENDING}/web" "${INSTALL_DIR}/web"
+  chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}/web"
+fi
+
+systemctl restart "${SERVICE_NAME}.service" || true
+sleep 3
+if ! systemctl is-active --quiet "${SERVICE_NAME}.service"; then
+  echo "WARN: ${SERVICE_NAME} failed health check, rolling back" >&2
+  [ -f "${PANEL_BIN}.bak" ] && mv -f "${PANEL_BIN}.bak" "${PANEL_BIN}" || true
+  [ -d "${INSTALL_DIR}/web.bak" ] && { rm -rf "${INSTALL_DIR}/web"; mv -f "${INSTALL_DIR}/web.bak" "${INSTALL_DIR}/web"; chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}/web"; } || true
+  systemctl restart "${SERVICE_NAME}.service" || true
+  rm -f "\$PROC" "\${PENDING}/lite-web-dist.tar.gz"
+  exit 1
+fi
+
+rm -rf "${PANEL_BIN}.bak" "${INSTALL_DIR}/web.bak" "\$PROC" "\${PENDING}/lite-web-dist.tar.gz"
+UEOF
+  chmod 0755 "$helper"
+
+  cat >"/etc/systemd/system/${SERVICE_NAME}-updater.service" <<EOF
+[Unit]
+Description=Lite-Plus Next Panel Atomic Updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${helper}
+EOF
+
+  cat >"/etc/systemd/system/${SERVICE_NAME}-updater.path" <<EOF
+[Unit]
+Description=Watch for staged Lite-Plus Next Panel upgrades
+
+[Path]
+PathExists=${pending_dir}/trigger.json
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now "${SERVICE_NAME}-updater.path" >/dev/null 2>&1 || true
+}
+
 print_summary() {
   local final_port="$PORT"
   local port_file="${INSTALL_DIR}/data/panel.port"
@@ -397,11 +489,13 @@ main() {
 
   if [ "$ACTION" = "install" ]; then
     write_env_and_service
+    install_panel_updater
     systemctl restart "${SERVICE_NAME}.service"
   else
+    install_panel_updater
     systemctl daemon-reload
     systemctl restart "${SERVICE_NAME}.service"
-    log_ok "已原地升级并重启 ${SERVICE_NAME}.service（数据、证书与环境变量已原样保留）"
+    log_ok "已原地升级并重启 ${SERVICE_NAME}.service（数据、证书与环境变量已原样保留，已就绪面板一键升级器）"
   fi
 
   sleep 1
