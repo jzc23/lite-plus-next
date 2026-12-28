@@ -682,7 +682,7 @@ func TestMTProtoGrantVisibleInLandingAndExcludedFromProxyTargets(t *testing.T) {
 		t.Fatalf("unexpected Surge compiled output (count=%d):\n%s", surgeOut.NodeCount, surgeOut.Body)
 	}
 	for _, line := range strings.Split(surgeOut.Body, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "vless-reality = vless,") && strings.Contains(line, "tls=true") {
+		if strings.HasPrefix(line, "vless-reality = vless,") && strings.Contains(line, "tls=true") {
 			t.Fatalf("Surge VLESS+REALITY line must not include tls=true: %s", line)
 		}
 	}
@@ -702,6 +702,42 @@ func TestMTProtoGrantVisibleInLandingAndExcludedFromProxyTargets(t *testing.T) {
 	}
 	if !strings.Contains(kvPayload.LandingHTML, `data-client-filter="surge"`) || !strings.Contains(kvPayload.LandingHTML, "支持 2 节点") {
 		t.Fatalf("expected landing HTML to show Surge supporting 2 nodes")
+	}
+}
+
+func TestSurgeVLESSValidationAndFlowGuards(t *testing.T) {
+	nodes := []sub.SubNode{
+		{
+			Name:             "vless-reality-ws-bad",
+			Protocol:         "vless",
+			Server:           "1.2.3.4",
+			Port:             443,
+			UUID:             "11111111-1111-4111-8111-111111111111",
+			Transport:        "ws",
+			Security:         "reality",
+			RealityPublicKey: "pub",
+		},
+		{
+			Name:      "vless-plain-flow",
+			Protocol:  "vless",
+			Server:    "1.2.3.4",
+			Port:      8080,
+			UUID:      "22222222-2222-4222-8222-222222222222",
+			Transport: "tcp",
+			Security:  "none",
+			Flow:      "xtls-rprx-vision",
+		},
+	}
+
+	out := sub.CompileTarget(sub.TargetSurge, nodes, "alice")
+	if out.NodeCount != 1 {
+		t.Fatalf("expected only plain vless node (filtering reality+ws), got count=%d:\n%s", out.NodeCount, out.Body)
+	}
+	if strings.Contains(out.Body, "vless-reality-ws-bad") {
+		t.Fatalf("Surge must reject vless+reality+ws:\n%s", out.Body)
+	}
+	if strings.Contains(out.Body, "flow=xtls-rprx-vision") {
+		t.Fatalf("Surge must not emit flow when security is none:\n%s", out.Body)
 	}
 }
 

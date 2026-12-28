@@ -1971,10 +1971,12 @@ export function SettingsCfPage() {
               <div className="flex items-start justify-between gap-3">
                 <div className="space-y-1">
                   <div className="text-xs font-medium text-foreground">
-                    信任反向代理请求头（X-Forwarded-For / X-Real-IP / CF-Connecting-IP）
+                    信任反向代理请求头（X-Forwarded-For / X-Real-IP / CF-Connecting-IP / X-Forwarded-Host）
                   </div>
                   <p className="text-[11px] text-muted-foreground leading-relaxed">
-                    当面板通过 Nginx / Caddy / 1Panel 等反向代理接入公网时开启，自动解析访问者真实公网 IP（用于登录限流、审计日志、SSH 仅放行本机 IP 等），不再识别为 127.0.0.1；面板直接暴露公网时请保持关闭以防请求头伪造。注意：① 同时开启「关闭公网直连」时，经反代访问的管理员 IP 不再是 127.0.0.1，请确认已配置代理或 Telegram 应急开门避免自锁；② 环境变量 LITE_TRUSTED_PROXIES 始终合并生效，共享 Docker 网桥/多租户内网建议收窄自定义 CIDR。
+                    当面板通过 Nginx / Caddy / 1Panel 等反向代理接入公网时开启，自动解析访问者真实公网 IP（用于登录限流、审计日志、SSH 仅放行本机 IP 等）并兼容反代域名 CSRF 校验；面板直接暴露公网时请保持关闭以防请求头伪造。
+                    {' '}
+                    注意：若同时开启「关闭面板公网直连」，经反代访问时管理员 IP 将不再被视为 127.0.0.1，请确认已配置代理节点访问或可随时通过 Telegram 机器人恢复。
                   </p>
                 </div>
                 <Switch
@@ -1991,7 +1993,7 @@ export function SettingsCfPage() {
               {effectivePanelAccess.trust_proxy_headers && (
                 <div className="space-y-1.5 pt-2 border-t border-border/70">
                   <Label className="text-[11px] text-muted-foreground">
-                    受信任反代 IP / CIDR（可选，逗号分隔；留空默认信任本机回环与内网反代 127.0.0.1/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16）
+                    受信任反代 IP / CIDR（可选，逗号分隔；留空默认信任回环与内网 127.0.0.1/8, ::1/128, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16。同内网/Docker 网桥若存在不可信容器，建议收窄为精确反代 IP；经 Cloudflare 接入时请补充 CF 回源段以便从 X-Forwarded-For 跳过边缘 IP；环境变量 LITE_TRUSTED_PROXIES 会始终合并生效）
                   </Label>
                   <Input
                     type="text"

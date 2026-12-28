@@ -162,6 +162,7 @@ func BuildServer(ctx context.Context, opts Options) (*Instance, error) {
 	if err := nodemgtSvc.ApplyTrustedProxyConfig(ctx); err != nil {
 		logger.Warn("failed to apply persisted trusted proxy config", "err", err)
 	}
+	opsSvc.SetPanelHostOverrideLookup(nodemgtSvc.GetPanelHostOverride)
 	opsSvc.SetGeoIPLookup(nodemgtSvc.LookupCountryISO)
 	if opts.ACMEIssuer != nil {
 		nodemgtSvc.SetACMEIssuer(opts.ACMEIssuer)

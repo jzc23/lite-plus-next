@@ -18,6 +18,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/auth"
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -121,15 +122,13 @@ func (s *Service) loadTrustedProxySettings(ctx context.Context) (enabled bool, c
 		return false, "", nil
 	}
 	var rawEnabled string
-	qerr := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustProxyHeaders).Scan(&rawEnabled)
-	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+	if qerr := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustProxyHeaders).Scan(&rawEnabled); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
 		return false, "", fmt.Errorf("query %s: %w", settingKeyTrustProxyHeaders, qerr)
+	} else if qerr == nil {
+		v := strings.ToLower(strings.TrimSpace(rawEnabled))
+		enabled = v == "1" || v == "true"
 	}
-	v := strings.ToLower(strings.TrimSpace(rawEnabled))
-	enabled = v == "1" || v == "true"
-
-	qerr = s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustedProxyCIDRs).Scan(&cidrs)
-	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+	if qerr := s.db.QueryRowContext(ctx, `SELECT value FROM system_settings WHERE key = ?`, settingKeyTrustedProxyCIDRs).Scan(&cidrs); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
 		return false, "", fmt.Errorf("query %s: %w", settingKeyTrustedProxyCIDRs, qerr)
 	}
 	return enabled, strings.TrimSpace(cidrs), nil
@@ -163,13 +162,25 @@ func (s *Service) buildEffectiveTrustedProxies(enabled bool, cidrsRaw string) []
 }
 
 // ApplyTrustedProxyConfig loads the persisted reverse-proxy trust setting from system_settings
-// and applies it to auth.SetTrustedProxies immediately (used on startup and after config updates).
+// and applies it to auth.SetTrustedProxies immediately (used on startup).
 func (s *Service) ApplyTrustedProxyConfig(ctx context.Context) error {
 	enabled, cidrs, err := s.loadTrustedProxySettings(ctx)
 	if err != nil {
 		return err
 	}
 	return auth.SetTrustedProxies(s.buildEffectiveTrustedProxies(enabled, cidrs))
+}
+
+// GetPanelHostOverride returns the persisted panel_host_override value without exposing nodemgt internals.
+func (s *Service) GetPanelHostOverride(ctx context.Context) string {
+	if s.db == nil {
+		return ""
+	}
+	var override string
+	if err := s.db.QueryRowContext(ctx, `SELECT panel_host_override FROM panel_access_config WHERE id = 1`).Scan(&override); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(override)
 }
 
 func (s *Service) collectPanelTargets(ctx context.Context, hostOverride string) (port int, domains []string, ips []string) {
@@ -187,21 +198,7 @@ func (s *Service) collectPanelTargets(ctx context.Context, hostOverride string) 
 	ipSet := make(map[string]struct{})
 
 	addHost := func(raw string) {
-		h := strings.TrimSpace(raw)
-		if h == "" {
-			return
-		}
-		// Strip scheme if user pasted full URL.
-		if idx := strings.Index(h, "://"); idx >= 0 {
-			h = h[idx+3:]
-		}
-		if slash := strings.Index(h, "/"); slash >= 0 {
-			h = h[:slash]
-		}
-		if hostOnly, _, err := net.SplitHostPort(h); err == nil && hostOnly != "" {
-			h = hostOnly
-		}
-		h = strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
+		h := netguard.ExtractHostOnly(raw)
 		if h == "" {
 			return
 		}
@@ -350,15 +347,17 @@ func (s *Service) UpdatePanelAccessConfig(ctx context.Context, in PanelAccessCon
 	if in.TrustedProxyCIDRs != nil {
 		trustedProxyCIDRs = strings.TrimSpace(*in.TrustedProxyCIDRs)
 	}
-	// Validate trusted proxy CIDRs using pure parser before writing DB or mutating memory.
+
+	// Validate trusted proxy CIDRs strictly before starting DB writes or mutating memory.
 	if trustedProxyCIDRs != "" {
 		if _, perr := auth.ParseTrustedProxies(splitTrustedProxyCIDRs(trustedProxyCIDRs)); perr != nil {
 			return nil, apierr.BadRequest(apierr.CodeValidationFailed, perr.Error()).WithField("trusted_proxy_cidrs")
 		}
 	}
 	effectiveTrusted := s.buildEffectiveTrustedProxies(trustProxyHeaders, trustedProxyCIDRs)
-	if _, perr := auth.ParseTrustedProxies(effectiveTrusted); perr != nil {
-		return nil, apierr.BadRequest(apierr.CodeValidationFailed, perr.Error()).WithField("trusted_proxy_cidrs")
+	parsedPrefixes, err := auth.ParseTrustedProxies(effectiveTrusted)
+	if err != nil {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).WithField("trusted_proxy_cidrs")
 	}
 
 	userIDsBytes, _ := json.Marshal(userIDs)
@@ -366,7 +365,7 @@ func (s *Service) UpdatePanelAccessConfig(ctx context.Context, in PanelAccessCon
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("begin panel_access tx: %w", err)
+		return nil, fmt.Errorf("begin panel access tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -401,27 +400,43 @@ func (s *Service) UpdatePanelAccessConfig(ctx context.Context, in PanelAccessCon
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit panel_access tx: %w", err)
+		return nil, fmt.Errorf("commit panel access tx: %w", err)
 	}
 
-	// Only update in-memory trusted proxies AFTER DB commit succeeds.
-	if err := auth.SetTrustedProxies(effectiveTrusted); err != nil {
-		return nil, fmt.Errorf("apply trusted proxies: %w", err)
-	}
-
+	// Only update runtime auth state after persistence commits cleanly.
+	auth.SetTrustedProxyPrefixes(parsedPrefixes)
 	s.invalidatePanelAccessCache()
 
-	routesOrLockdownChanged := blockPub != cur.BlockPublicPanel ||
-		adminOnly != cur.AdminProxyOnly ||
+	routeChanged := adminOnly != cur.AdminProxyOnly ||
 		hostOverride != cur.PanelHostOverride ||
-		strings.Join(userIDs, ",") != strings.Join(cur.AdminProxyUserIDs, ",")
-	if routesOrLockdownChanged {
+		!equalSortedStrings(userIDs, cur.AdminProxyUserIDs)
+	fwChanged := blockPub != cur.BlockPublicPanel || hostOverride != cur.PanelHostOverride
+
+	if routeChanged {
 		if err := s.reconcilePanelAccessSystemRoutes(ctx, adminOnly, userIDs, hostOverride); err != nil {
 			return nil, err
 		}
+	}
+	if fwChanged {
 		_ = s.SyncPanelLockdownFirewall(ctx)
 	}
 	return s.GetPanelAccessConfig(ctx)
+}
+
+func equalSortedStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ca := append([]string(nil), a...)
+	cb := append([]string(nil), b...)
+	sort.Strings(ca)
+	sort.Strings(cb)
+	for i := range ca {
+		if ca[i] != cb[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // SetPublicPanelAccess directly toggles Switch 1 (permanent public panel open/close),

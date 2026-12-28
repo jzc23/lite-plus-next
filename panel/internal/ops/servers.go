@@ -9,11 +9,9 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/netip"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +21,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -1248,36 +1247,36 @@ func (s *Service) generateInstallCommandsWithHost(ctx context.Context, uuid stri
 
 // resolveInstallPanelURL selects the public panel URL for agent install commands in priority order:
 //  1. Per-node deployment profile custom_panel_url
-//  2. Global custom panel domain from panel_access_config.panel_host_override (preferring domain over IP)
-//  3. Reverse-proxy / incoming request Host (X-Forwarded-Host / r.Host) when LITE_PANEL_URL is not explicitly set
-//  4. Service fallback panelURL (LITE_PANEL_URL or auto-detected TLS endpoint)
+//  2. Explicit LITE_PANEL_URL (panelURLExplicit == true)
+//  3. Global custom panel domain from panel_host_override (preferring domain over IP)
+//  4. Reverse-proxy / incoming request Host (trusted X-Forwarded-Host / r.Host)
+//  5. Service fallback auto-detected TLS endpoint
 func (s *Service) resolveInstallPanelURL(ctx context.Context, customNodeURL string, reqHost string) string {
 	if v := strings.TrimSpace(customNodeURL); v != "" {
 		return v
+	}
+	if s.panelURLExplicit && s.panelURL != "" {
+		return s.panelURL
 	}
 	if override := s.loadPanelHostOverride(ctx); override != "" {
 		if preferred := pickPreferredPanelHost(override); preferred != "" {
 			return preferred
 		}
 	}
-	if !s.panelURLExplicit {
-		if host := sanitizeRequestPanelHost(reqHost); host != "" {
-			return host
-		}
+	if host := netguard.SanitizePanelHost(reqHost); host != "" {
+		return host
 	}
 	return s.panelURL
 }
 
 func (s *Service) loadPanelHostOverride(ctx context.Context) string {
-	if s.db == nil {
+	s.mu.RLock()
+	fn := s.panelHostOverrideLookup
+	s.mu.RUnlock()
+	if fn == nil {
 		return ""
 	}
-	var override string
-	err := s.db.QueryRowContext(ctx, `SELECT panel_host_override FROM panel_access_config WHERE id = 1`).Scan(&override)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(override)
+	return strings.TrimSpace(fn(ctx))
 }
 
 func pickPreferredPanelHost(override string) string {
@@ -1287,7 +1286,7 @@ func pickPreferredPanelHost(override string) string {
 		if entry == "" {
 			continue
 		}
-		hostOnly := extractHostOnly(entry)
+		hostOnly := netguard.ExtractHostOnly(entry)
 		if hostOnly == "" {
 			continue
 		}
@@ -1302,94 +1301,16 @@ func pickPreferredPanelHost(override string) string {
 	return firstIP
 }
 
-func extractHostOnly(raw string) string {
-	h := strings.TrimSpace(raw)
-	if idx := strings.Index(h, "://"); idx >= 0 {
-		h = h[idx+3:]
-	}
-	if slash := strings.Index(h, "/"); slash >= 0 {
-		h = h[:slash]
-	}
-	if host, _, err := net.SplitHostPort(h); err == nil && host != "" {
-		h = host
-	}
-	return strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
-}
-
-var safePanelHostnameRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
-
 func extractRequestPanelHost(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
 	if xfh := auth.TrustedForwardedHost(r); xfh != "" {
-		if sanitized := sanitizeRequestPanelHost(xfh); sanitized != "" {
+		if sanitized := netguard.SanitizePanelHost(xfh); sanitized != "" {
 			return sanitized
 		}
 	}
-	return sanitizeRequestPanelHost(r.Host)
-}
-
-func sanitizeRequestPanelHost(raw string) string {
-	h := strings.TrimSpace(raw)
-	if h == "" {
-		return ""
-	}
-	host := h
-	portStr := ""
-	if strings.HasPrefix(h, "[") {
-		if splitH, splitP, err := net.SplitHostPort(h); err == nil {
-			host = splitH
-			portStr = splitP
-		} else if strings.HasSuffix(h, "]") {
-			host = h[1 : len(h)-1]
-		} else {
-			return ""
-		}
-	} else if strings.Count(h, ":") == 1 {
-		splitH, splitP, err := net.SplitHostPort(h)
-		if err != nil {
-			return ""
-		}
-		host = splitH
-		portStr = splitP
-	}
-
-	if portStr != "" {
-		p, err := strconv.Atoi(portStr)
-		if err != nil || p < 1 || p > 65535 {
-			return ""
-		}
-	}
-
-	hostLower := strings.ToLower(strings.TrimSpace(host))
-	if hostLower == "" || hostLower == "localhost" {
-		return ""
-	}
-	if addr, err := netip.ParseAddr(hostLower); err == nil {
-		addr = addr.Unmap()
-		if addr.IsLoopback() || addr.IsUnspecified() {
-			return ""
-		}
-		if addr.Is6() {
-			if portStr != "" {
-				return "[" + addr.String() + "]:" + portStr
-			}
-			return "[" + addr.String() + "]"
-		}
-		if portStr != "" {
-			return addr.String() + ":" + portStr
-		}
-		return addr.String()
-	}
-
-	if len(hostLower) > 253 || !safePanelHostnameRe.MatchString(hostLower) {
-		return ""
-	}
-	if portStr != "" {
-		return hostLower + ":" + portStr
-	}
-	return hostLower
+	return netguard.SanitizePanelHost(r.Host)
 }
 
 // enforceHTTPSPanelBase converts any panel URL (http://, https://, ws://, wss://, or schemeless)
@@ -1400,24 +1321,24 @@ func enforceHTTPSPanelBase(raw string) string {
 		return "https://panel.example.com"
 	}
 	low := strings.ToLower(u)
-	rest := u
 	switch {
 	case strings.HasPrefix(low, "https://"):
-		rest = u[len("https://"):]
+		u = u[len("https://"):]
 	case strings.HasPrefix(low, "http://"):
-		rest = u[len("http://"):]
+		u = u[len("http://"):]
 	case strings.HasPrefix(low, "wss://"):
-		rest = u[len("wss://"):]
+		u = u[len("wss://"):]
 	case strings.HasPrefix(low, "ws://"):
-		rest = u[len("ws://"):]
+		u = u[len("ws://"):]
 	}
-	rest = strings.TrimSuffix(rest, "/api/agent/ws")
-	rest = strings.TrimRight(rest, "/")
-	// Bracket bare IPv6 literals (e.g. 2001:db8::1 -> [2001:db8::1]) so URLs remain valid.
-	if addr, err := netip.ParseAddr(rest); err == nil && addr.Is6() {
-		rest = "[" + addr.String() + "]"
+	u = strings.TrimSuffix(u, "/api/agent/ws")
+	u = strings.TrimRight(u, "/")
+	if slash := strings.Index(u, "/"); slash >= 0 {
+		u = netguard.FormatURLHost(u[:slash]) + u[slash:]
+	} else {
+		u = netguard.FormatURLHost(u)
 	}
-	return "https://" + rest
+	return "https://" + u
 }
 
 // enforceWSSAgentEndpoint converts any panel URL into a strict wss://<host[:port][basePath]>/api/agent/ws endpoint.

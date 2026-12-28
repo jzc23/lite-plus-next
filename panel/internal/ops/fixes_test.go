@@ -464,6 +464,7 @@ func TestInstallCommandsMatchCustomPanelDomainAndReverseProxy(t *testing.T) {
 		t.Fatalf("create server: %v", err)
 	}
 
+	// Reverse-proxy host used when no explicit LITE_PANEL_URL or panel_host_override is set.
 	cmdsProxy, err := env.svc.generateInstallCommandsWithHost(ctx, srv.Server.UUID, "tok123", "liteplus.963775.xyz")
 	if err != nil {
 		t.Fatalf("generateInstallCommandsWithHost: %v", err)
@@ -473,14 +474,27 @@ func TestInstallCommandsMatchCustomPanelDomainAndReverseProxy(t *testing.T) {
 		t.Fatalf("expected reverse-proxy host in linux command, got: %s", cmdsProxy.Commands["linux"])
 	}
 
-	_, err = env.store.DB.ExecContext(ctx, `
-		INSERT INTO panel_access_config(id, block_public_panel, admin_proxy_only, admin_proxy_user_ids_json, panel_host_override, updated_at)
-		VALUES(1, 0, 0, '[]', '168.110.220.22, liteplus.963775.xyz', '2026-12-27T00:00:00Z')
-		ON CONFLICT(id) DO UPDATE SET panel_host_override = excluded.panel_host_override
-	`)
+	// Shell injection attempts in request Host must be rejected and fall back safely.
+	cmdsInject, err := env.svc.generateInstallCommandsWithHost(ctx, srv.Server.UUID, "tok123", "evil.com'$(id)'")
 	if err != nil {
-		t.Fatalf("seed panel_access_config: %v", err)
+		t.Fatalf("generateInstallCommandsWithHost inject: %v", err)
 	}
+	if strings.Contains(cmdsInject.Commands["linux"], "evil.com") || strings.Contains(cmdsInject.Commands["linux"], "$(id)") {
+		t.Fatalf("expected injected host to be rejected, got: %s", cmdsInject.Commands["linux"])
+	}
+
+	// Bare IPv6 panel_host_override must be bracketed cleanly.
+	env.svc.SetPanelHostOverrideLookup(func(context.Context) string { return "2001:db8::1" })
+	cmdsV6, err := env.svc.GenerateInstallCommands(ctx, srv.Server.UUID, "")
+	if err != nil {
+		t.Fatalf("GenerateInstallCommands ipv6: %v", err)
+	}
+	if !strings.Contains(cmdsV6.Commands["linux"], "https://[2001:db8::1]/install-agent.sh") {
+		t.Fatalf("expected bracketed IPv6 URL, got: %s", cmdsV6.Commands["linux"])
+	}
+
+	// Domain in panel_host_override is preferred over bare IP.
+	env.svc.SetPanelHostOverrideLookup(func(context.Context) string { return "168.110.220.22, liteplus.963775.xyz" })
 	cmdsOverride, err := env.svc.GenerateInstallCommands(ctx, srv.Server.UUID, "")
 	if err != nil {
 		t.Fatalf("GenerateInstallCommands with panel_host_override: %v", err)
@@ -494,6 +508,18 @@ func TestInstallCommandsMatchCustomPanelDomainAndReverseProxy(t *testing.T) {
 		}
 	}
 
+	// Explicit LITE_PANEL_URL must NOT be silently clobbered by panel_host_override.
+	env.svc.panelURL = "https://explicit-gw.example.com:8443"
+	env.svc.panelURLExplicit = true
+	cmdsExplicit, err := env.svc.GenerateInstallCommands(ctx, srv.Server.UUID, "")
+	if err != nil {
+		t.Fatalf("GenerateInstallCommands with explicit panelURL: %v", err)
+	}
+	if !strings.Contains(cmdsExplicit.Commands["linux"], "wss://explicit-gw.example.com:8443/api/agent/ws") {
+		t.Fatalf("explicit LITE_PANEL_URL should take priority over panel_host_override, got: %s", cmdsExplicit.Commands["linux"])
+	}
+
+	// Per-node CustomPanelURL still takes highest priority.
 	prof, err := env.svc.GetDeploymentProfile(ctx, srv.Server.UUID)
 	if err != nil {
 		t.Fatalf("get deployment profile: %v", err)
@@ -508,20 +534,5 @@ func TestInstallCommandsMatchCustomPanelDomainAndReverseProxy(t *testing.T) {
 	}
 	if !strings.Contains(cmdsNode.Commands["linux"], "wss://custom-node.example.com/api/agent/ws") {
 		t.Fatalf("per-node CustomPanelURL should take highest priority, got: %s", cmdsNode.Commands["linux"])
-	}
-
-	// 4. Reject shell metacharacters and untrusted X-Forwarded-Host; bracket bare IPv6.
-	if got := sanitizeRequestPanelHost("evil.com';id#"); got != "" {
-		t.Fatalf("expected shell metacharacters rejected, got %q", got)
-	}
-	if got := enforceHTTPSPanelBase("2001:db8::1"); got != "https://[2001:db8::1]" {
-		t.Fatalf("expected bare IPv6 bracketed, got %q", got)
-	}
-	untrustedReq := httptest.NewRequest(http.MethodGet, "/api/v1/servers/x/install-commands", nil)
-	untrustedReq.RemoteAddr = "198.51.100.50:12345"
-	untrustedReq.Host = "127.0.0.1:37572"
-	untrustedReq.Header.Set("X-Forwarded-Host", "attacker.example.com")
-	if got := extractRequestPanelHost(untrustedReq); got != "" {
-		t.Fatalf("untrusted peer must not inject X-Forwarded-Host, got %q", got)
 	}
 }

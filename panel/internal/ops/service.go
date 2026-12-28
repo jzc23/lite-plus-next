@@ -43,10 +43,11 @@ type Service struct {
 	onPanelPublicToggle func(ctx context.Context, open bool) error
 	extraFirewallRules func(ctx context.Context, nodeUUID string) []wsproto.FirewallRuleSpec
 	extraPortRedirects func(ctx context.Context, nodeUUID string) []wsproto.FirewallPortRedirectSpec
-	geoIPLookup      func(ctx context.Context, ip string) string
-	panelURL         string
-	panelURLExplicit bool
-	dbPath           string
+	geoIPLookup             func(ctx context.Context, ip string) string
+	panelHostOverrideLookup func(ctx context.Context) string
+	panelURL                string
+	panelURLExplicit        bool
+	dbPath                  string
 	dataDir       string
 	staticWebDir  string
 	now           func() time.Time
@@ -107,7 +108,7 @@ func WithPanelURL(u string) Option {
 }
 
 // WithDetectedPanelURL sets an auto-detected fallback panel URL (e.g. from TLS IP:port)
-// that may be overridden by panel_host_override or incoming reverse-proxy Host headers.
+// that may be overridden by panel_host_override or incoming trusted reverse-proxy Host headers.
 func WithDetectedPanelURL(u string) Option {
 	return func(s *Service) {
 		s.panelURL = strings.TrimRight(strings.TrimSpace(u), "/")
@@ -179,6 +180,13 @@ func (s *Service) SetExtraFirewallRulesProvider(fn func(ctx context.Context, nod
 func (s *Service) SetExtraPortRedirectsProvider(fn func(ctx context.Context, nodeUUID string) []wsproto.FirewallPortRedirectSpec) {
 	s.mu.Lock()
 	s.extraPortRedirects = fn
+	s.mu.Unlock()
+}
+
+// SetPanelHostOverrideLookup registers a callback returning the global panel_host_override setting.
+func (s *Service) SetPanelHostOverrideLookup(fn func(ctx context.Context) string) {
+	s.mu.Lock()
+	s.panelHostOverrideLookup = fn
 	s.mu.Unlock()
 }
 

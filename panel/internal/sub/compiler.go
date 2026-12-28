@@ -173,8 +173,8 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 		if n.Security == "reality" && n.Protocol != "vless" {
 			return "Surge does not support REALITY for " + n.Protocol
 		}
-		if n.Protocol == "vless" && n.Security == "reality" && n.Transport != "" && n.Transport != "tcp" && n.Transport != "raw" {
-			return "Surge does not support VLESS+REALITY over " + n.Transport
+		if n.Security == "reality" && n.Transport != "" && n.Transport != "tcp" && n.Transport != "raw" {
+			return "Surge does not support REALITY over " + n.Transport + " transport"
 		}
 		if isXHTTPTransport(n.Transport) || n.Transport == "grpc" {
 			return "Surge does not support " + n.Transport + " transport"
@@ -531,7 +531,7 @@ func formatSurgeProxy(n SubNode) string {
 			fmt.Sprintf("%s = vless, %s, %d", n.Name, n.Server, n.Port),
 			"username=" + n.UUID,
 		}
-		if n.Flow != "" && (n.Security == "tls" || n.Security == "reality") && (n.Transport == "" || n.Transport == "tcp" || n.Transport == "raw") {
+		if n.Flow != "" && (n.Transport == "" || n.Transport == "tcp" || n.Transport == "raw") && (n.Security == "tls" || n.Security == "reality") {
 			parts = append(parts, "flow="+n.Flow)
 		}
 		switch n.Security {
