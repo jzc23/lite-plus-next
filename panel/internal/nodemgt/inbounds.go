@@ -459,6 +459,10 @@ func (s *Service) CreateInbound(ctx context.Context, in InboundInput) (*Inbound,
 		if err := s.syncInboundFirewall(ctx, created, srv); err != nil {
 			return nil, nil, err
 		}
+	} else if created.Enabled && inboundHasPortHopping(created) {
+		if err := s.pushFirewallApply(ctx, created.NodeUUID); err != nil {
+			return nil, nil, err
+		}
 	}
 	_ = s.syncInboundConnLimit(ctx, created, "")
 	_ = s.PushNodeSnapshot(ctx, created.NodeUUID)
@@ -677,6 +681,12 @@ func (s *Service) UpdateInbound(ctx context.Context, id string, in InboundInput)
 		if in.Settings.EgressIPs == nil {
 			in.Settings.EgressIPs = existing.Settings.EgressIPs
 		}
+		if !in.Settings.HasPortHoppingPorts && in.Protocol == existing.Protocol && in.Settings.PortHoppingPorts == "" {
+			in.Settings.PortHoppingPorts = existing.Settings.PortHoppingPorts
+		}
+		if !in.Settings.HasHopIntervalSec && in.Protocol == existing.Protocol && in.Settings.HopIntervalSec == 0 {
+			in.Settings.HopIntervalSec = existing.Settings.HopIntervalSec
+		}
 	}
 	if egress, eerr := NormalizeEgressIPs(in.Settings.EgressIPs); eerr != nil {
 		return nil, nil, eerr
@@ -871,12 +881,20 @@ func (s *Service) UpdateInbound(ctx context.Context, id string, in InboundInput)
 	// Recompute firewall only if linkage turned on/off, node moved, or trigger parameters changed.
 	// Note: changing only Name does NOT trigger firewall recompute (Spec Section 2.2.A.2).
 	nodeMoved := existing.NodeUUID != updated.NodeUUID
-	if nodeMoved && existing.FirewallAllow {
-		_ = s.unlinkInboundFirewall(ctx, existing.NodeUUID, existing.ID)
+	if nodeMoved {
+		if existing.FirewallAllow {
+			_ = s.unlinkInboundFirewall(ctx, existing.NodeUUID, existing.ID)
+		} else if inboundHasPortHopping(existing) {
+			_ = s.pushFirewallApply(ctx, existing.NodeUUID)
+		}
 	}
 	if !nextFWAllow {
 		if existing.FirewallAllow {
 			if err := s.unlinkInboundFirewall(ctx, updated.NodeUUID, updated.ID); err != nil {
+				return nil, nil, err
+			}
+		} else if (inboundHasPortHopping(existing) || inboundHasPortHopping(updated)) && (nodeMoved || portHoppingConfigChanged(existing, updated)) {
+			if err := s.pushFirewallApply(ctx, updated.NodeUUID); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -955,6 +973,12 @@ func (s *Service) updateExternalInbound(ctx context.Context, existing *Inbound, 
 		}
 		if in.Settings.EgressIPs == nil {
 			in.Settings.EgressIPs = existing.Settings.EgressIPs
+		}
+		if !in.Settings.HasPortHoppingPorts && in.Protocol == existing.Protocol && in.Settings.PortHoppingPorts == "" {
+			in.Settings.PortHoppingPorts = existing.Settings.PortHoppingPorts
+		}
+		if !in.Settings.HasHopIntervalSec && in.Protocol == existing.Protocol && in.Settings.HopIntervalSec == 0 {
+			in.Settings.HopIntervalSec = existing.Settings.HopIntervalSec
 		}
 	}
 
@@ -1066,7 +1090,8 @@ func (s *Service) DeleteInbound(ctx context.Context, id string, dryRun bool) (*D
 	}
 
 	// Spec 2.2.A.5: Must unlink firewall rules before deleting inbound.
-	if existing.FirewallAllow || existing.FirewallPublic || len(existing.FirewallLinkedOutbounds) > 0 {
+	hadFirewallLinkage := existing.FirewallAllow || existing.FirewallPublic || len(existing.FirewallLinkedOutbounds) > 0
+	if hadFirewallLinkage {
 		if err := s.unlinkInboundFirewall(ctx, existing.NodeUUID, existing.ID); err != nil {
 			return nil, err
 		}
@@ -1076,6 +1101,9 @@ func (s *Service) DeleteInbound(ctx context.Context, id string, dryRun bool) (*D
 
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbounds WHERE id = ?`, id); err != nil {
 		return nil, fmt.Errorf("delete inbound: %w", err)
+	}
+	if !hadFirewallLinkage && inboundHasPortHopping(existing) {
+		_ = s.pushFirewallApply(ctx, existing.NodeUUID)
 	}
 	_ = s.PushNodeSnapshot(ctx, existing.NodeUUID)
 	s.notifySubDirty(ctx, userIDs, false)
@@ -1498,7 +1526,9 @@ func isZeroInboundSettings(st InboundSettings) bool {
 		st.MTProtoDomain == "" && st.MTProtoAdTag == "" && st.MTProtoOutboundTag == "" &&
 		st.Sniffing == nil && len(st.DestOverride) == 0 && st.RouteOnly == nil &&
 		st.VLESSEncryption == "" && st.XHTTPExtra == "" &&
-		!st.Insecure && len(st.EgressIPs) == 0 && st.ExternalRemark == ""
+		!st.Insecure && len(st.EgressIPs) == 0 && st.ExternalRemark == "" &&
+		st.PortHoppingPorts == "" && st.HopIntervalSec == 0 &&
+		!st.HasPortHoppingPorts && !st.HasHopIntervalSec
 }
 
 func sameStringSlice(a, b []string) bool {

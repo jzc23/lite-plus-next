@@ -100,6 +100,29 @@ type InboundSettings struct {
 	Insecure        bool     `json:"insecure,omitempty"`         // skip TLS cert verification (external self-signed nodes)
 	EgressIPs       []string `json:"egress_ips,omitempty"`       // egress IPv4/IPv6/CIDR for landing firewall whitelist linkage
 	ExternalRemark  string   `json:"external_remark,omitempty"`  // optional operator remark for external inbound
+
+	// Hysteria2 UDP port hopping
+	PortHoppingPorts    string `json:"port_hopping_ports,omitempty"`
+	HopIntervalSec      int    `json:"hop_interval_sec,omitempty"`
+	HasPortHoppingPorts bool   `json:"-"`
+	HasHopIntervalSec   bool   `json:"-"`
+}
+
+// UnmarshalJSON tracks whether port_hopping_ports and hop_interval_sec keys were
+// explicitly present in JSON so partial updates can distinguish explicit clear ("")
+// from field omission (preserve existing).
+func (s *InboundSettings) UnmarshalJSON(data []byte) error {
+	type inboundSettingsAlias InboundSettings
+	if err := json.Unmarshal(data, (*inboundSettingsAlias)(s)); err != nil {
+		return err
+	}
+	var rawKeys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawKeys); err != nil {
+		return err
+	}
+	_, s.HasPortHoppingPorts = rawKeys["port_hopping_ports"]
+	_, s.HasHopIntervalSec = rawKeys["hop_interval_sec"]
+	return nil
 }
 
 // InboundSecrets holds sensitive inbound-level secrets stored encrypted in secrets_enc.
@@ -611,6 +634,11 @@ func (s *Service) validateAndNormalizeInbound(ctx context.Context, in *InboundIn
 		}
 	}
 
+	// Hysteria2 UDP port hopping validation & normalization
+	if err := validateAndNormalizePortHopping(in.Protocol, st); err != nil {
+		return nil, err
+	}
+
 	// Dual-loopback fallback strict validation (Spec Section 2.1.B2)
 	if err := validateDualLoopbackFallback(in.Protocol, in.Core, in.Security, st); err != nil {
 		return nil, err
@@ -725,7 +753,7 @@ func (s *Service) validateAndNormalizeInbound(ctx context.Context, in *InboundIn
 		if existing != nil {
 			excludeID = existing.ID
 		}
-		if err := s.checkInboundPortCollision(ctx, in.NodeUUID, excludeID, in.Protocol, in.Transport, st.SSNetwork, in.Stack, in.Port); err != nil {
+		if err := s.checkInboundPortCollision(ctx, in.NodeUUID, excludeID, in.Protocol, in.Transport, st.SSNetwork, in.Stack, in.Port, st.PortHoppingPorts); err != nil {
 			return nil, err
 		}
 	}
@@ -796,14 +824,56 @@ func validateDualLoopbackFallback(protocol, core, security string, st *InboundSe
 	return nil
 }
 
-// checkInboundPortCollision checks (l4_proto, stack, port) across ALL enabled inbounds on nodeUUID
+// validateAndNormalizePortHopping validates and canonicalizes Hysteria2 UDP port hopping settings.
+// Non-hysteria2 protocols must leave port_hopping_ports empty and hop_interval_sec zero.
+func validateAndNormalizePortHopping(protocol string, st *InboundSettings) error {
+	if protocol != "hysteria2" {
+		if strings.TrimSpace(st.PortHoppingPorts) != "" || st.HopIntervalSec != 0 {
+			return apierr.BadRequest(apierr.CodeValidationFailed, "port hopping is only supported on hysteria2 inbounds").
+				WithField("settings.port_hopping_ports")
+		}
+		return nil
+	}
+	if strings.TrimSpace(st.PortHoppingPorts) == "" {
+		st.PortHoppingPorts = ""
+		st.HopIntervalSec = 0
+		return nil
+	}
+	ranges, err := georule.ParsePortHoppingSpec(st.PortHoppingPorts)
+	if err != nil {
+		return apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).
+			WithField("settings.port_hopping_ports")
+	}
+	st.PortHoppingPorts = georule.FormatPortHoppingSpec(ranges)
+	interval, err := georule.NormalizeHopIntervalSec(st.HopIntervalSec)
+	if err != nil {
+		return apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).
+			WithField("settings.hop_interval_sec")
+	}
+	st.HopIntervalSec = interval
+	return nil
+}
+
+func stacksOverlap(a, b []string) bool {
+	for _, sa := range a {
+		for _, sb := range b {
+			if sa == sb {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkInboundPortCollision checks (l4_proto, stack, port) and Hysteria2 UDP port hopping
+// ranges bidirectionally across ALL enabled inbounds on nodeUUID
 // (spanning both xray and sing-box cores).
-func (s *Service) checkInboundPortCollision(ctx context.Context, nodeUUID, excludeID, protocol, transport, ssNetwork, stack string, port int) error {
+func (s *Service) checkInboundPortCollision(ctx context.Context, nodeUUID, excludeID, protocol, transport, ssNetwork, stack string, port int, portHoppingPorts string) error {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, name, core, protocol, transport, stack, port, settings_json
 		FROM inbounds
-		WHERE node_uuid = ? AND enabled = 1 AND port = ?
-	`, nodeUUID, port)
+		WHERE node_uuid = ? AND enabled = 1
+	`, nodeUUID)
 	if err != nil {
 		return fmt.Errorf("query inbound port collisions: %w", err)
 	}
@@ -811,6 +881,11 @@ func (s *Service) checkInboundPortCollision(ctx context.Context, nodeUUID, exclu
 
 	candL4 := ExpandInboundL4Protos(protocol, transport, ssNetwork)
 	candStacks := ExpandStacks(stack)
+	candHasUDP := containsString(candL4, "udp")
+	var candRanges []georule.PortRange
+	if protocol == "hysteria2" && strings.TrimSpace(portHoppingPorts) != "" {
+		candRanges, _ = georule.ParsePortHoppingSpec(portHoppingPorts)
+	}
 
 	for rows.Next() {
 		var id, name, core, proto, transp, stck, settingsJSON string
@@ -826,23 +901,60 @@ func (s *Service) checkInboundPortCollision(ctx context.Context, nodeUUID, exclu
 
 		otherL4 := ExpandInboundL4Protos(proto, transp, otherSettings.SSNetwork)
 		otherStacks := ExpandStacks(stck)
+		if !stacksOverlap(candStacks, otherStacks) {
+			continue
+		}
 
-		for _, l4a := range candL4 {
-			for _, l4b := range otherL4 {
-				if l4a != l4b {
-					continue
-				}
-				for _, sa := range candStacks {
-					for _, sb := range otherStacks {
-						if sa == sb {
-							return apierr.Conflict(apierr.CodeInboundPortConflict,
-								fmt.Sprintf("port conflict on (%s, %s, %d): already used by enabled inbound %q (%s/%s)",
-									l4a, sa, port, name, core, proto)).
-								WithField("port").
-								WithSuggestion("choose another port, use a non-overlapping IP stack, or disable the conflicting inbound")
+		// 1. Direct listener port collision across shared L4 proto & stack.
+		if p == port {
+			for _, l4a := range candL4 {
+				for _, l4b := range otherL4 {
+					if l4a != l4b {
+						continue
+					}
+					for _, sa := range candStacks {
+						for _, sb := range otherStacks {
+							if sa == sb {
+								return apierr.Conflict(apierr.CodeInboundPortConflict,
+									fmt.Sprintf("port conflict on (%s, %s, %d): already used by enabled inbound %q (%s/%s)",
+										l4a, sa, port, name, core, proto)).
+									WithField("port").
+									WithSuggestion("choose another port, use a non-overlapping IP stack, or disable the conflicting inbound")
+							}
 						}
 					}
 				}
+			}
+		}
+
+		// 2. Bidirectional UDP port hopping range collisions.
+		if candHasUDP && containsString(otherL4, "udp") {
+			var otherRanges []georule.PortRange
+			if proto == "hysteria2" && strings.TrimSpace(otherSettings.PortHoppingPorts) != "" {
+				otherRanges, _ = georule.ParsePortHoppingSpec(otherSettings.PortHoppingPorts)
+			}
+			if len(candRanges) > 0 {
+				if georule.PortHoppingContains(candRanges, p) {
+					return apierr.Conflict(apierr.CodeInboundPortConflict,
+						fmt.Sprintf("udp port hopping range %q conflicts with listener port %d of enabled inbound %q (%s/%s)",
+							portHoppingPorts, p, name, core, proto)).
+						WithField("settings.port_hopping_ports").
+						WithSuggestion("adjust port_hopping_ports to exclude occupied UDP ports or disable the conflicting inbound")
+				}
+				if len(otherRanges) > 0 && georule.PortHoppingOverlaps(candRanges, otherRanges) {
+					return apierr.Conflict(apierr.CodeInboundPortConflict,
+						fmt.Sprintf("udp port hopping range %q overlaps with port hopping range %q of enabled inbound %q (%s/%s)",
+							portHoppingPorts, otherSettings.PortHoppingPorts, name, core, proto)).
+						WithField("settings.port_hopping_ports").
+						WithSuggestion("choose non-overlapping UDP port hopping ranges across inbounds on the same node and stack")
+				}
+			}
+			if len(otherRanges) > 0 && georule.PortHoppingContains(otherRanges, port) {
+				return apierr.Conflict(apierr.CodeInboundPortConflict,
+					fmt.Sprintf("udp port %d conflicts with port hopping range %q of enabled inbound %q (%s/%s)",
+						port, otherSettings.PortHoppingPorts, name, core, proto)).
+					WithField("port").
+					WithSuggestion("choose another UDP port outside the existing port hopping range")
 			}
 		}
 	}
@@ -1096,6 +1208,10 @@ func validateAndNormalizeExternalInbound(in *InboundInput, existing *Inbound, ex
 			fmt.Sprintf("external inbound protocol %q is not supported for subscription delivery", in.Protocol)).
 			WithField("protocol").
 			WithAllowedValues("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "http", "socks")
+	}
+
+	if err := validateAndNormalizePortHopping(in.Protocol, &in.Settings); err != nil {
+		return InboundSecrets{}, err
 	}
 
 	in.PublicHost = strings.TrimSpace(in.PublicHost)

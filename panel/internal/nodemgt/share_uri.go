@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 )
 
 // ParseShareURI parses a standard proxy share link (vless://, vmess://, trojan://, ss://,
@@ -195,6 +196,16 @@ func parseURLBasedURI(scheme, raw string, forInbound bool) (*OutboundInput, erro
 				}
 			}
 		}
+	}
+
+	var authHoppingPorts string
+	if scheme == "hysteria2" || scheme == "hy2" {
+		cleanURI, _, hopping, splitErr := georule.SplitURIAuthorityPorts(normalizedRaw)
+		if splitErr != nil {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid share uri port: "+splitErr.Error())
+		}
+		normalizedRaw = cleanURI
+		authHoppingPorts = hopping
 	}
 
 	u, err := url.Parse(normalizedRaw)
@@ -408,6 +419,33 @@ func parseURLBasedURI(scheme, raw string, forInbound bool) (*OutboundInput, erro
 		if v := strings.TrimSpace(q.Get("obfs-password")); v != "" {
 			settings["obfs_password"] = v
 		}
+		if mport := strings.TrimSpace(q.Get("mport")); mport != "" {
+			ranges, perr := georule.ParsePortHoppingSpec(mport)
+			if perr != nil {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid mport: "+perr.Error())
+			}
+			if len(ranges) > 0 {
+				settings["port_hopping_ports"] = georule.FormatPortHoppingSpec(ranges)
+			}
+		} else if authHoppingPorts != "" {
+			settings["port_hopping_ports"] = authHoppingPorts
+		}
+		hopIntervalRaw := strings.TrimSpace(q.Get("hop-interval"))
+		if hopIntervalRaw == "" {
+			hopIntervalRaw = strings.TrimSpace(q.Get("hop_interval"))
+		}
+		if hopIntervalRaw != "" {
+			cleaned := strings.TrimSpace(strings.TrimSuffix(strings.ToLower(hopIntervalRaw), "s"))
+			sec, aerr := strconv.Atoi(cleaned)
+			if aerr != nil {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid hop-interval")
+			}
+			normSec, nerr := georule.NormalizeHopIntervalSec(sec)
+			if nerr != nil {
+				return nil, apierr.BadRequest(apierr.CodeValidationFailed, nerr.Error())
+			}
+			settings["hop_interval_sec"] = normSec
+		}
 	}
 	if v := strings.TrimSpace(q.Get("congestion_control")); v != "" {
 		settings["congestion_control"] = v
@@ -471,6 +509,24 @@ func ParseShareURIForInbound(raw string) (*InboundInput, error) {
 		}
 		return false
 	}
+	intSetting := func(k string) int {
+		if ob.Settings == nil {
+			return 0
+		}
+		switch v := ob.Settings[k].(type) {
+		case int:
+			return v
+		case int64:
+			return int(v)
+		case float64:
+			return int(v)
+		case string:
+			n, _ := strconv.Atoi(strings.TrimSpace(v))
+			return n
+		default:
+			return 0
+		}
+	}
 	strSecret := func(k string) string {
 		if ob.Secrets == nil {
 			return ""
@@ -518,6 +574,8 @@ func ParseShareURIForInbound(raw string) (*InboundInput, error) {
 		AnyTLSKeepalive:   strSetting("anytls_keepalive"),
 		ObfsType:          strSetting("obfs_type"),
 		ObfsPassword:      strSetting("obfs_password"),
+		PortHoppingPorts:  strSetting("port_hopping_ports"),
+		HopIntervalSec:    intSetting("hop_interval_sec"),
 		CongestionControl: strSetting("congestion_control"),
 		VLESSEncryption:   strSetting("vless_encryption"),
 		XHTTPExtra:        strSetting("xhttp_extra"),

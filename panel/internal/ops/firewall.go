@@ -675,11 +675,16 @@ func (s *Service) buildFirewallApplyPayload(ctx context.Context, nodeUUID string
 
 	s.mu.RLock()
 	extraFn := s.extraFirewallRules
+	extraRedirectsFn := s.extraPortRedirects
 	s.mu.RUnlock()
 	if extraFn != nil {
 		if extra := extraFn(ctx, nodeUUID); len(extra) > 0 {
 			specs = append(specs, extra...)
 		}
+	}
+	var portRedirects []wsproto.FirewallPortRedirectSpec
+	if extraRedirectsFn != nil {
+		portRedirects = extraRedirectsFn(ctx, nodeUUID)
 	}
 
 	return wsproto.FirewallApplyPayload{
@@ -692,6 +697,7 @@ func (s *Service) buildFirewallApplyPayload(ctx context.Context, nodeUUID string
 		SSHWhitelistEnabled: srv.SSHWhitelistEnabled,
 		SSHWhitelistCIDRs:   cidrs,
 		Rules:               specs,
+		PortRedirects:       portRedirects,
 		GeoAssets:           geoAssets,
 	}, nil
 }
