@@ -344,6 +344,7 @@ func TestCFHTTPRoutesAndScopeEnforcement(t *testing.T) {
 
 	// Session cookie succeeds on POST /api/v1/cf/credentials
 	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/cf/credentials", bytes.NewReader([]byte(`{"name":"t","root_domain":"a.com","zone_id":"z1","token":"secret12345678"}`)))
+	req2.Header.Set("Content-Type", "application/json")
 	req2.AddCookie(sessionCookie)
 	r2, _ := ts.Client().Do(req2)
 	_ = r2.Body.Close()

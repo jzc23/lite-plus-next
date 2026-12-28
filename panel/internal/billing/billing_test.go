@@ -397,6 +397,7 @@ func TestBillingHTTPRoutesAndIdempotency(t *testing.T) {
 		Currency:     "USD",
 	})
 	req1, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/billing/records", bytes.NewReader(recBody))
+	req1.Header.Set("Content-Type", "application/json")
 	req1.AddCookie(cookie)
 	req1.Header.Set("Idempotency-Key", "idem-billing-1")
 	r1, err := ts.Client().Do(req1)
@@ -408,6 +409,7 @@ func TestBillingHTTPRoutesAndIdempotency(t *testing.T) {
 	_ = r1.Body.Close()
 
 	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/billing/records", bytes.NewReader(recBody))
+	req2.Header.Set("Content-Type", "application/json")
 	req2.AddCookie(cookie)
 	req2.Header.Set("Idempotency-Key", "idem-billing-1")
 	r2, err := ts.Client().Do(req2)
