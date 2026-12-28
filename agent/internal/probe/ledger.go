@@ -101,11 +101,12 @@ func (l *TrafficLedger) UpdateSchedule(sched ResetSchedule) {
 }
 
 // RecordSample records a raw host NIC cumulative counter observation (rx, tx).
-// Detects reboots / counter resets when raw counter drops below last observed raw counter.
+// On initial setup (no prior net_static.json state), seeds cycle and daily totals
+// directly from the current NIC counters. Subsequent samples detect reboots /
+// counter resets when raw counter drops below last observed raw counter.
 func (l *TrafficLedger) RecordSample(rawRx, rawTx uint64) (cycleRx, cycleTx uint64) {
 	now := l.nowFn()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	loc := loadLocation(l.schedule.Timezone)
 	localNow := now.In(loc)
@@ -117,8 +118,19 @@ func (l *TrafficLedger) RecordSample(rawRx, rawTx uint64) (cycleRx, cycleTx uint
 		l.state.CycleKey = cycleKey
 		l.state.LastRawRx = rawRx
 		l.state.LastRawTx = rawTx
+		l.state.CycleRx = rawRx
+		l.state.CycleTx = rawTx
 		l.state.UpdatedAt = now.Unix()
-		return l.state.CycleRx, l.state.CycleTx
+		rec := l.state.Daily[dayKey]
+		rec.Date = dayKey
+		rec.RxBytes += rawRx
+		rec.TxBytes += rawTx
+		l.state.Daily[dayKey] = rec
+		l.pruneRetentionLocked(localNow)
+		cycleRx, cycleTx = l.state.CycleRx, l.state.CycleTx
+		l.mu.Unlock()
+		_ = l.Persist()
+		return cycleRx, cycleTx
 	}
 
 	// Monthly reset boundary check.
@@ -157,7 +169,9 @@ func (l *TrafficLedger) RecordSample(rawRx, rawTx uint64) (cycleRx, cycleTx uint
 	l.state.Daily[dayKey] = rec
 
 	l.pruneRetentionLocked(localNow)
-	return l.state.CycleRx, l.state.CycleTx
+	cycleRx, cycleTx = l.state.CycleRx, l.state.CycleTx
+	l.mu.Unlock()
+	return cycleRx, cycleTx
 }
 
 // Snapshot returns a copy of the current NetStaticState.
