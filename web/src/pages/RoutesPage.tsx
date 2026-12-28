@@ -2742,6 +2742,7 @@ export function RoutesPage() {
         open={editingGroup !== null}
         onClose={() => setEditingGroup(null)}
         initialGroup={editingGroup}
+        saveLabel="保存修改"
         onSave={handleSaveRouteGroup}
       />
 
@@ -2800,7 +2801,7 @@ export function RoutesPage() {
               </div>
             </div>
 
-            <div className="max-h-72 overflow-y-auto divide-y divide-border rounded-lg border border-border">
+            <div className="max-h-[55vh] overflow-y-auto divide-y divide-border rounded-lg border border-border">
               {migrationPreview.items.map((item) => (
                 <div key={item.route_id} className="p-2.5 space-y-1">
                   <div className="flex items-center justify-between gap-2">

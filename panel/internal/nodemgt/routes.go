@@ -814,6 +814,12 @@ func (s *Service) UpdateRoute(ctx context.Context, id string, in RouteInput) (*R
 	if in.UserIDs == nil {
 		in.UserIDs = existing.UserIDs
 	}
+	if strings.TrimSpace(in.FailoverPolicy) == "" && !in.BackupDirect {
+		in.FailoverPolicy = existing.FailoverPolicy
+		if strings.TrimSpace(in.BackupOutboundTag) == "" {
+			in.BackupOutboundTag = existing.BackupOutboundTag
+		}
+	}
 	in.UserIDs = dedupStrings(in.UserIDs)
 	if err := s.validateRouteInput(ctx, &in); err != nil {
 		return nil, nil, err

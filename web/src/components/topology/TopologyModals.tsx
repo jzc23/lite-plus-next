@@ -733,6 +733,7 @@ export function RouteGroupEditorModal({
   initialGroup,
   isGlobalBaseDefault,
   geoCatalog,
+  saveLabel,
   onSave,
 }: {
   open: boolean;
@@ -740,6 +741,7 @@ export function RouteGroupEditorModal({
   initialGroup: RouteGroup | null;
   isGlobalBaseDefault?: boolean;
   geoCatalog?: TopologyGraphSnapshot['geo_catalog'];
+  saveLabel?: string;
   onSave: (groupId: string | undefined, input: RouteGroupInput) => void;
 }) {
   const [name, setName] = useState('');
@@ -926,7 +928,12 @@ export function RouteGroupEditorModal({
           </Button>
           <Button onClick={handleSave}>
             <GitBranch className="h-3.5 w-3.5" />
-            {isGlobalBase ? '保存全局前置规则（暂存）' : '添加到画布（暂存）'}
+            {saveLabel ||
+              (isGlobalBase
+                ? '保存全局前置规则（暂存）'
+                : initialGroup
+                  ? '保存修改（暂存）'
+                  : '添加到画布（暂存）')}
           </Button>
         </>
       }
