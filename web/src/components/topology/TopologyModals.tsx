@@ -705,6 +705,11 @@ const RULE_ACTION_OPTIONS: readonly SelectOption[] = [
   { value: 'block', label: '拦截 (Block)' },
 ];
 
+const GLOBAL_BASE_ACTION_OPTIONS: readonly SelectOption[] = [
+  { value: 'direct', label: '直连 (Direct)' },
+  { value: 'block', label: '拦截 (Block)' },
+];
+
 interface DraftRuleRow {
   id?: string;
   name: string;
@@ -891,13 +896,17 @@ export function RouteGroupEditorModal({
       onClose={onClose}
       size="lg"
       title={
-        initialGroup
-          ? `编辑分流开关板：${initialGroup.name}`
-          : isGlobalBase
-            ? '配置全局公共前置规则'
+        isGlobalBase
+          ? '配置全局公共前置规则'
+          : initialGroup
+            ? `编辑分流开关板：${initialGroup.name}`
             : '新建虚拟分流开关板'
       }
-      subtitle="只需定义分流规则条件（GeoSite / GeoIP），入站与目标出站直接在画布上拖线连接"
+      subtitle={
+        isGlobalBase
+          ? '定义所有启用继承的开关板优先执行的公共前置规则（支持直连 / 拦截）'
+          : '只需定义分流规则条件（GeoSite / GeoIP），入站与目标出站直接在画布上拖线连接'
+      }
       footer={
         <>
           <Button variant="outline" onClick={onClose}>
@@ -905,23 +914,27 @@ export function RouteGroupEditorModal({
           </Button>
           <Button onClick={handleSave}>
             <GitBranch className="h-3.5 w-3.5" />
-            添加到画布（暂存）
+            {isGlobalBase ? '保存全局前置规则（暂存）' : '添加到画布（暂存）'}
           </Button>
         </>
       }
     >
       <div className="space-y-4">
         <div className="space-y-1.5">
-          <Label className="text-[11px] text-muted-foreground">开关板名称</Label>
+          <Label className="text-[11px] text-muted-foreground">
+            {isGlobalBase ? '规则组名称' : '开关板名称'}
+          </Label>
           <Input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="例如 AI + 流媒体分流"
+            placeholder={isGlobalBase ? '例如 全局公共前置规则' : '例如 AI + 流媒体分流'}
           />
         </div>
 
         <div className="rounded-lg border border-blue-500/25 bg-blue-500/8 px-3 py-2 text-[11px] text-blue-600 dark:text-blue-400">
-          无需在此选择入站或目标出站：保存到画布后，把左侧入站拖到开关板左侧圆点，再把各规则（或 Final 兜底行）右侧圆点拖到目标落地机/外部出站即可自动关联。
+          {isGlobalBase
+            ? '全局公共前置规则不会在画布上单独生成节点：保存后，所有开启「继承全局公共前置规则」的分流开关板都会在自身规则之前自动优先执行（仅支持直连或拦截）。'
+            : '无需在此选择入站或目标出站：保存到画布后，把左侧入站拖到开关板左侧圆点，再把各规则（或 Final 兜底行）右侧圆点拖到目标落地机/外部出站即可自动关联。'}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/25 px-3 py-2.5">
@@ -958,7 +971,7 @@ export function RouteGroupEditorModal({
                     domains: [],
                     ips: [],
                     ports: '',
-                    actionMode: 'wire',
+                    actionMode: isGlobalBase ? 'direct' : 'wire',
                     wiredOutboundTag: '',
                     failover_policy: 'none',
                     backup_outbound_tag: '',
@@ -973,7 +986,9 @@ export function RouteGroupEditorModal({
 
           {rules.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
-              暂无规则，流量将走开关板底部 Final 兜底出口（可在画布拖线指定）。
+              {isGlobalBase
+                ? '暂无全局公共前置规则，点击右上角「添加规则」新增（如广告拦截、国内直连）。'
+                : '暂无规则，流量将走开关板底部 Final 兜底出口（可在画布拖线指定）。'}
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -1066,7 +1081,7 @@ export function RouteGroupEditorModal({
                     />
                   </div>
 
-                  {/* Action Mode (Canvas Wiring vs Direct vs Block — no manual outbound selector!) */}
+                  {/* Action Mode */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                     <div className="flex-1 min-w-[200px] space-y-1">
                       <Label className="text-[10.5px] text-muted-foreground">命中动作</Label>
@@ -1081,11 +1096,23 @@ export function RouteGroupEditorModal({
                             ),
                           )
                         }
-                        options={RULE_ACTION_OPTIONS}
+                        options={
+                          isGlobalBase
+                            ? r.actionMode === 'wire' && r.wiredOutboundTag
+                              ? [
+                                  {
+                                    value: 'wire',
+                                    label: `保留既有出站：${r.wiredOutboundTag}`,
+                                  },
+                                  ...GLOBAL_BASE_ACTION_OPTIONS,
+                                ]
+                              : GLOBAL_BASE_ACTION_OPTIONS
+                            : RULE_ACTION_OPTIONS
+                        }
                         ariaLabel="命中动作"
                       />
                     </div>
-                    {r.actionMode === 'wire' && (
+                    {!isGlobalBase && r.actionMode === 'wire' && (
                       <div className="pt-4">
                         {r.wiredOutboundTag ? (
                           <Pill variant="primary" className="font-mono text-[10.5px]">
