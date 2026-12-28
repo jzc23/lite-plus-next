@@ -2950,6 +2950,7 @@ export function useCheckSystemUpdate(repo?: string, githubProxy?: string, enable
     queryFn: () => apiRequest<UpdateCheckResult>(`/api/v1/system/update/check${suffix}`),
     enabled,
     retry: false,
+    staleTime: 5 * 60 * 1000,
   });
 }
 

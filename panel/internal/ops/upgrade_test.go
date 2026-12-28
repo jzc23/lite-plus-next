@@ -72,3 +72,28 @@ func TestExtractTarGzSafelyRejectsPathTraversal(t *testing.T) {
 		t.Fatal("expected path traversal tar entry to be rejected")
 	}
 }
+
+func TestIsNewerVersion(t *testing.T) {
+	cases := []struct {
+		current string
+		latest  string
+		want    bool
+	}{
+		{"v3.3.2", "v3.4.0", true},
+		{"3.3.2", "v3.3.10", true},
+		{"v3.4.0", "v3.4.0", false},
+		{"v3.4.1", "v3.4.0", false},
+		{"v3.10.0", "v3.9.9", false},
+		{"dev", "v3.4.0", true},
+		{"", "v3.4.0", true},
+		{"v3.4.0", "", false},
+		{"v3.4.0-rc1", "v3.4.0", true},
+		{"v3.4.0", "v3.4.0-rc1", false},
+	}
+	for _, tc := range cases {
+		if got := isNewerVersion(tc.current, tc.latest); got != tc.want {
+			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", tc.current, tc.latest, got, tc.want)
+		}
+	}
+}
+

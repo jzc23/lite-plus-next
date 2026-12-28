@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +34,13 @@ const (
 	maxUpgradeAssetBytes = 200 * 1024 * 1024 // 200 MiB
 	maxWebDistBytes      = 50 * 1024 * 1024  // 50 MiB
 	maxWebDistFiles      = 2000
+	releaseCacheTTL      = 5 * time.Minute
 )
+
+type cachedReleaseEntry struct {
+	result    *UpdateCheckResult
+	fetchedAt time.Time
+}
 
 var (
 	releaseRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -187,6 +194,63 @@ func normalizeVersionForCompare(v string) string {
 	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "v")
 }
 
+func parseSemverCore(v string) ([3]int, string, bool) {
+	norm := normalizeVersionForCompare(v)
+	if norm == "" {
+		return [3]int{}, "", false
+	}
+	if plus := strings.IndexByte(norm, '+'); plus >= 0 {
+		norm = norm[:plus]
+	}
+	pre := ""
+	if dash := strings.IndexByte(norm, '-'); dash >= 0 {
+		pre = norm[dash+1:]
+		norm = norm[:dash]
+	}
+	parts := strings.Split(norm, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return [3]int{}, "", false
+	}
+	var out [3]int
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return [3]int{}, "", false
+		}
+		out[i] = n
+	}
+	return out, pre, true
+}
+
+// isNewerVersion reports whether latest represents a newer release than current.
+func isNewerVersion(current, latest string) bool {
+	lat := strings.TrimSpace(latest)
+	if lat == "" {
+		return false
+	}
+	cur := strings.TrimSpace(current)
+	if cur == "" || strings.EqualFold(cur, "dev") {
+		return true
+	}
+	curCore, curPre, curOK := parseSemverCore(cur)
+	latCore, latPre, latOK := parseSemverCore(lat)
+	if curOK && latOK {
+		for i := 0; i < 3; i++ {
+			if latCore[i] != curCore[i] {
+				return latCore[i] > curCore[i]
+			}
+		}
+		if curPre != "" && latPre == "" {
+			return true
+		}
+		if curPre == "" && latPre != "" {
+			return false
+		}
+		return latPre > curPre
+	}
+	return normalizeVersionForCompare(cur) != normalizeVersionForCompare(lat)
+}
+
 func (s *Service) fetchReleaseInfo(ctx context.Context, repo, version, ghProxy string) (*UpdateCheckResult, error) {
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
 	if v := strings.TrimSpace(version); v != "" && !strings.EqualFold(v, "latest") {
@@ -270,7 +334,7 @@ func (s *Service) fetchReleaseInfo(ctx context.Context, repo, version, ghProxy s
 	}
 
 	curVer := strings.TrimSpace(api.Version)
-	hasUpdate := curVer == "" || curVer == "dev" || normalizeVersionForCompare(curVer) != normalizeVersionForCompare(rel.TagName)
+	hasUpdate := isNewerVersion(curVer, rel.TagName)
 	notes := strings.TrimSpace(rel.Body)
 	if len(notes) > 2000 {
 		notes = notes[:2000] + "..."
@@ -597,10 +661,36 @@ func (s *Service) handleCheckSystemUpdate(w http.ResponseWriter, r *http.Request
 		apierr.WriteError(w, err)
 		return
 	}
-	res, err := s.fetchReleaseInfo(r.Context(), repo, q.Get("version"), q.Get("github_proxy"))
+	version := strings.TrimSpace(q.Get("version"))
+	ghProxy := strings.TrimSpace(q.Get("github_proxy"))
+	refresh := q.Get("refresh") == "1" || strings.EqualFold(q.Get("refresh"), "true")
+	cacheable := (version == "" || strings.EqualFold(version, "latest"))
+	cacheKey := repo + "|" + ghProxy
+
+	if cacheable && !refresh {
+		s.mu.RLock()
+		if entry, ok := s.releaseCache[cacheKey]; ok && entry.result != nil && time.Since(entry.fetchedAt) < releaseCacheTTL {
+			cached := *entry.result
+			s.mu.RUnlock()
+			apierr.WriteJSON(w, http.StatusOK, &cached)
+			return
+		}
+		s.mu.RUnlock()
+	}
+
+	res, err := s.fetchReleaseInfo(r.Context(), repo, version, ghProxy)
 	if err != nil {
 		apierr.WriteError(w, err)
 		return
+	}
+	if cacheable {
+		s.mu.Lock()
+		if s.releaseCache == nil {
+			s.releaseCache = make(map[string]cachedReleaseEntry)
+		}
+		copied := *res
+		s.releaseCache[cacheKey] = cachedReleaseEntry{result: &copied, fetchedAt: time.Now()}
+		s.mu.Unlock()
 	}
 	apierr.WriteJSON(w, http.StatusOK, res)
 }

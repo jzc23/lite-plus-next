@@ -76,6 +76,7 @@ type Service struct {
 	lastProbeHist      time.Time
 	lastProbeMetaH     string
 	panelShutdown      bool
+	releaseCache       map[string]cachedReleaseEntry
 }
 
 // Option customizes ops.Service.

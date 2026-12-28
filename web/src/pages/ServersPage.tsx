@@ -1,4 +1,15 @@
-import { Check, Copy, Globe, Pencil, Plus, RefreshCw, Search, Terminal, Trash2 } from 'lucide-react';
+import {
+  ArrowUpCircle,
+  Check,
+  Copy,
+  Globe,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { confirmAction } from '@/components/ui/confirm-dialog';
@@ -18,6 +29,7 @@ import { SegmentedTabs, UnderlineTabs } from '@/components/ui/tabs';
 import { ApiClientError } from '../api/client';
 import {
   useCalibrateTrafficMutation,
+  useCheckSystemUpdate,
   useDeleteServerMutation,
   useDetectServerRegionsMutation,
   useFxRates,
@@ -44,6 +56,7 @@ import {
   MICROS_PER_UNIT,
   parseYmd,
 } from '../lib/billing';
+import { isAgentOutdated } from '../lib/version';
 import { copyText, formatBytes, formatDateShort, formatSpeed } from '../lib/format';
 
 type EditTab = 'basic' | 'traffic' | 'billing';
@@ -272,7 +285,9 @@ export function ServersPage() {
   const detectRegionsMutation = useDetectServerRegionsMutation();
   const upgradeAgentMutation = useUpgradeServerAgentMutation();
   const upgradeAllAgentsMutation = useUpgradeAllServerAgentsMutation();
+  const updateCheckQuery = useCheckSystemUpdate(undefined, undefined, true);
   const [upgradingUuid, setUpgradingUuid] = useState<string | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   const [search, setSearch] = useState('');
   const [editOpen, setEditOpen] = useState(false);
@@ -293,6 +308,38 @@ export function ServersPage() {
 
   const installQuery = useServerInstallCommand(installUuid, installRawToken);
   const servers = useMemo(() => serversQuery.data ?? [], [serversQuery.data]);
+  const latestAgentVersion = updateCheckQuery.data?.latest_version ?? '';
+  const outdatedOnlineServers = useMemo(
+    () =>
+      latestAgentVersion
+        ? servers.filter((s) => s.online && isAgentOutdated(s.agent_version, latestAgentVersion))
+        : [],
+    [servers, latestAgentVersion],
+  );
+
+  const handleUpgradeAllAgents = async () => {
+    const onlineTotal = servers.filter((x) => x.online).length;
+    const versionHint = latestAgentVersion ? `（目标版本 ${latestAgentVersion}）` : '';
+    const ok = await confirmAction({
+      title: '一键升级全部在线探针？',
+      description: `将向当前 ${onlineTotal} 台在线节点下发最新版 lite-agent${versionHint}（自动校验 SHA256 并由 systemd 原子替换重启，失败自动回滚）。升级期间单节点约短暂断开 3–5 秒。`,
+      confirmText: '开始批量升级',
+    });
+    if (!ok) return;
+    setErrorState(null);
+    setNotice(null);
+    try {
+      const res = await upgradeAllAgentsMutation.mutateAsync({});
+      const notReady = res.results.filter((r) => r.ok && !r.updater_ready).length;
+      setNotice(
+        `批量升级 ${res.version} 完成：成功 ${res.succeeded} / ${res.total} 台` +
+          (res.failed > 0 ? `，失败 ${res.failed} 台` : '') +
+          (notReady > 0 ? `（其中 ${notReady} 台未安装自动升级器，需先命令行 --upgrade 一次）` : ' ✓'),
+      );
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
   const activeInstallServer = useMemo(
     () => servers.find((s) => s.uuid === installUuid) ?? null,
     [servers, installUuid],
@@ -579,35 +626,24 @@ export function ServersPage() {
             </Button>
             <Button
               variant="outline"
-              className="w-full sm:w-auto justify-center"
+              className={`w-full sm:w-auto justify-center ${
+                outdatedOnlineServers.length > 0
+                  ? 'border-[var(--warning)]/60 text-[var(--warning)] hover:bg-[var(--warning)]/10'
+                  : ''
+              }`}
               disabled={upgradeAllAgentsMutation.isPending || servers.filter((x) => x.online).length === 0}
-              onClick={async () => {
-                const onlineCount = servers.filter((x) => x.online).length;
-                const ok = await confirmAction({
-                  title: '一键升级全部在线探针？',
-                  description: `将向当前 ${onlineCount} 台在线节点下发最新版 lite-agent（自动校验 SHA256 并由 systemd 原子替换重启，失败自动回滚）。升级期间单节点约短暂断开 3–5 秒。`,
-                  confirmText: '开始批量升级',
-                });
-                if (!ok) return;
-                setErrorState(null);
-                setNotice(null);
-                try {
-                  const res = await upgradeAllAgentsMutation.mutateAsync({});
-                  const notReady = res.results.filter((r) => r.ok && !r.updater_ready).length;
-                  setNotice(
-                    `批量升级 ${res.version} 完成：成功 ${res.succeeded} / ${res.total} 台` +
-                      (res.failed > 0 ? `，失败 ${res.failed} 台` : '') +
-                      (notReady > 0 ? `（其中 ${notReady} 台未安装自动升级器，需先命令行 --upgrade 一次）` : ' ✓'),
-                  );
-                } catch (err) {
-                  setErrorState(err);
-                }
-              }}
+              onClick={() => void handleUpgradeAllAgents()}
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 shrink-0 ${upgradeAllAgentsMutation.isPending ? 'animate-spin' : ''}`}
               />
-              <span>{upgradeAllAgentsMutation.isPending ? '升级中...' : '一键升级全部探针'}</span>
+              <span>
+                {upgradeAllAgentsMutation.isPending
+                  ? '升级中...'
+                  : outdatedOnlineServers.length > 0
+                    ? `一键升级探针 (${outdatedOnlineServers.length} 可更新)`
+                    : '一键升级全部探针'}
+              </span>
             </Button>
             <Button onClick={openNew} className="w-full sm:w-auto justify-center">
               <Plus className="h-3.5 w-3.5 shrink-0" />
@@ -625,6 +661,58 @@ export function ServersPage() {
           setNotice(null);
         }}
       />
+
+      {outdatedOnlineServers.length > 0 && !updateBannerDismissed && (
+        <div
+          role="status"
+          className="p-3 rounded-lg soft-warning-box flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+        >
+          <div className="flex items-start sm:items-center gap-2 min-w-0">
+            <ArrowUpCircle className="h-4 w-4 shrink-0 text-[var(--warning)] mt-0.5 sm:mt-0" />
+            <div className="leading-relaxed">
+              <span className="font-medium text-foreground">
+                发现探针新版本 <span className="font-mono">{latestAgentVersion}</span>
+              </span>
+              <span className="text-muted-foreground">
+                ：当前有 <span className="font-semibold text-foreground">{outdatedOnlineServers.length}</span> 台在线节点可更新
+                {updateCheckQuery.data?.release_url && (
+                  <>
+                    {' · '}
+                    <a
+                      href={updateCheckQuery.data.release_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline hover:text-foreground"
+                    >
+                      查看更新日志
+                    </a>
+                  </>
+                )}
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={upgradeAllAgentsMutation.isPending}
+              onClick={() => void handleUpgradeAllAgents()}
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${upgradeAllAgentsMutation.isPending ? 'animate-spin' : ''}`}
+              />
+              <span>{upgradeAllAgentsMutation.isPending ? '升级中...' : '立即全部升级'}</span>
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => setUpdateBannerDismissed(true)}
+            >
+              忽略
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Top 3 Compact KPIs */}
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3 text-xs">
@@ -704,6 +792,11 @@ export function ServersPage() {
                     .filter(Boolean)
                     .join(' · ');
 
+                  const hasAgentUpdate =
+                    s.online &&
+                    Boolean(latestAgentVersion) &&
+                    isAgentOutdated(s.agent_version, latestAgentVersion);
+
                   return (
                     <TableRow key={s.uuid}>
                       <TableCell className="py-3 px-4 whitespace-nowrap">
@@ -715,6 +808,26 @@ export function ServersPage() {
                           {s.hidden && (
                             <Pill variant="warning" className="text-[10px] px-1.5 py-0">
                               隐藏
+                            </Pill>
+                          )}
+                          {s.agent_version && (
+                            <span
+                              className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-muted text-muted-foreground"
+                              title={
+                                hasAgentUpdate
+                                  ? `当前探针版本 ${s.agent_version}，可更新至 ${latestAgentVersion}`
+                                  : `当前探针版本 ${s.agent_version}`
+                              }
+                            >
+                              {s.agent_version}
+                            </span>
+                          )}
+                          {hasAgentUpdate && (
+                            <Pill
+                              variant="warning"
+                              className="text-[10px] px-1.5 py-0"
+                            >
+                              可更新 {latestAgentVersion}
                             </Pill>
                           )}
                         </div>
@@ -819,13 +932,26 @@ export function ServersPage() {
                           <Button
                             variant="outline"
                             size="xs"
+                            className={
+                              hasAgentUpdate
+                                ? 'border-[var(--warning)]/60 text-[var(--warning)] hover:bg-[var(--warning)]/10'
+                                : undefined
+                            }
                             disabled={!s.online || upgradingUuid === s.uuid}
-                            title={s.online ? '在线一键升级 Agent 到最新 Release' : '节点离线，无法在线升级'}
+                            title={
+                              !s.online
+                                ? '节点离线，无法在线升级'
+                                : hasAgentUpdate
+                                  ? `发现新版本：${s.agent_version || '未知'} → ${latestAgentVersion}`
+                                  : '在线一键升级 Agent 到最新 Release'
+                            }
                             onClick={async () => {
                               const ok = await confirmAction({
                                 title: `升级节点「${s.name}」的探针？`,
                                 description:
-                                  '将下发最新 Release 版本（自动校验 SHA256 并由 systemd 原子替换重启，失败自动回滚）。',
+                                  hasAgentUpdate
+                                    ? `将从 ${s.agent_version || '当前版本'} 升级至 ${latestAgentVersion}（自动校验 SHA256 并由 systemd 原子替换重启，失败自动回滚）。`
+                                    : '将下发最新 Release 版本（自动校验 SHA256 并由 systemd 原子替换重启，失败自动回滚）。',
                                 confirmText: '立即升级',
                               });
                               if (!ok) return;
@@ -843,7 +969,7 @@ export function ServersPage() {
                             }}
                           >
                             <RefreshCw className={`h-3 w-3 ${upgradingUuid === s.uuid ? 'animate-spin' : ''}`} />
-                            <span>{upgradingUuid === s.uuid ? '升级中' : '升级'}</span>
+                            <span>{upgradingUuid === s.uuid ? '升级中' : hasAgentUpdate ? '有更新' : '升级'}</span>
                           </Button>
                           <Button variant="outline" size="xs" onClick={() => openEdit(s)}>
                             <Pencil className="h-3 w-3" />
