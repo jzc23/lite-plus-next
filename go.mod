@@ -4,8 +4,6 @@ go 1.27.4
 
 godebug multipathtcp=0
 
-replace github.com/xtls/reality => github.com/xtls/reality v0.0.0-20260908045812-e1986a4d31ca
-
 require (
 	github.com/anytls/sing-anytls v0.0.11
 	github.com/coder/websocket v1.8.14
