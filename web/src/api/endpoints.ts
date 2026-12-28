@@ -20,6 +20,7 @@ import type {
   GeoRuleContentResponse,
   InboundItem,
   InboundUpsertPayload,
+  LegacyRouteMigrationResult,
   CFSMThemeCommit,
   CFSMThemeMarketResponse,
   McpJsonRpcResponse,
@@ -1013,6 +1014,7 @@ export function useUpsertRouteMutation() {
         network: payload.network,
         protocols: payload.protocols,
         sources: payload.source_cidrs,
+        user_ids: payload.user_ids,
         target_outbound_tag: payload.target_outbound_tag,
         failover_policy: payload.failover_policy,
         backup_outbound_tag: payload.backup_outbound_tag,
@@ -1028,7 +1030,11 @@ export function useUpsertRouteMutation() {
           });
       return mapBackendRoute(res);
     },
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['routes'] }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['routes'] });
+      void qc.invalidateQueries({ queryKey: ['route-groups'] });
+      void qc.invalidateQueries({ queryKey: ['topology'] });
+    },
   });
 }
 
@@ -1037,7 +1043,11 @@ export function useDeleteRouteMutation() {
   return useMutation({
     mutationFn: (id: string) =>
       apiRequest<{ ok: boolean }>(`/api/v1/routes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['routes'] }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['routes'] });
+      void qc.invalidateQueries({ queryKey: ['route-groups'] });
+      void qc.invalidateQueries({ queryKey: ['topology'] });
+    },
   });
 }
 
@@ -1049,7 +1059,29 @@ export function useReorderRoutesMutation() {
         method: 'POST',
         body: { ids },
       }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['routes'] }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['routes'] });
+      void qc.invalidateQueries({ queryKey: ['route-groups'] });
+      void qc.invalidateQueries({ queryKey: ['topology'] });
+    },
+  });
+}
+
+export function useMigrateLegacyRoutesMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (dryRun: boolean) =>
+      apiRequest<LegacyRouteMigrationResult>('/api/v1/routes/migrate-to-groups', {
+        method: 'POST',
+        body: { dry_run: dryRun },
+      }),
+    onSuccess: (_res, dryRun) => {
+      if (!dryRun) {
+        void qc.invalidateQueries({ queryKey: ['routes'] });
+        void qc.invalidateQueries({ queryKey: ['route-groups'] });
+        void qc.invalidateQueries({ queryKey: ['topology'] });
+      }
+    },
   });
 }
 
@@ -2897,6 +2929,7 @@ export function useBindRouteGroupMutation() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['route-groups'] });
       void qc.invalidateQueries({ queryKey: ['topology'] });
+      void qc.invalidateQueries({ queryKey: ['routes'] });
     },
   });
 }

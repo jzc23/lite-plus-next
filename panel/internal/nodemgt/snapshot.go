@@ -294,11 +294,38 @@ func (s *Service) CompileNodeSnapshot(ctx context.Context, nodeUUID string) (wsp
 			if !rt.Enabled {
 				return
 			}
+			ruleAuthUsers := authUsers
+			if len(rt.UserIDs) > 0 {
+				allowed := make(map[string]struct{})
+				for _, uid := range rt.UserIDs {
+					for _, au := range authUsersByUserID[uid] {
+						allowed[au] = struct{}{}
+					}
+				}
+				if len(ruleAuthUsers) > 0 {
+					filtered := make([]string, 0, len(ruleAuthUsers))
+					for _, au := range ruleAuthUsers {
+						if _, ok := allowed[au]; ok {
+							filtered = append(filtered, au)
+						}
+					}
+					ruleAuthUsers = filtered
+				} else {
+					for au := range allowed {
+						ruleAuthUsers = append(ruleAuthUsers, au)
+					}
+				}
+				ruleAuthUsers = dedupStrings(ruleAuthUsers)
+				// Never widen a user-restricted rule when none of those users have active credentials on this source.
+				if len(ruleAuthUsers) == 0 {
+					return
+				}
+			}
 			spec := wsproto.ProxyRouteSpec{
 				ID:             fmt.Sprintf("rg:%s:%s:%d:%s", grp.ID, inbID, vid, rt.ID),
 				Priority:       groupSeq,
 				InboundTags:    []string{tag},
-				AuthUsers:      authUsers,
+				AuthUsers:      ruleAuthUsers,
 				Domains:        rt.Domains,
 				IPs:            rt.IPs,
 				Ports:          rt.Ports,

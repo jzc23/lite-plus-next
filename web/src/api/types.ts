@@ -956,6 +956,8 @@ export interface RouteGroupRule {
   network?: string;
   protocols: string[];
   sources?: string[];
+  user_ids?: string[];
+  user_names?: string[];
   target_outbound_tag: string;
   failover_policy: 'none' | 'failover';
   backup_outbound_tag?: string;
@@ -985,6 +987,7 @@ export interface RouteGroupRuleInput {
   network?: string;
   protocols?: string[];
   sources?: string[];
+  user_ids?: string[];
   target_outbound_tag: string;
   failover_policy?: 'none' | 'failover';
   backup_outbound_tag?: string;
@@ -1119,6 +1122,35 @@ export interface TopologyOperation {
   source_ref?: string;
   stack?: 'v4' | 'v6';
   comment?: string;
+}
+
+export interface LegacyRouteMigrationItem {
+  route_id: string;
+  route_name: string;
+  action: 'migrated_active' | 'shadowed_disabled' | 'partial_shadowed_disabled' | 'skipped_orphan';
+  target_group_ids?: string[];
+  target_group_names?: string[];
+  active_slot_count: number;
+  shadowed_slot_count: number;
+  detail?: string;
+}
+
+export interface LegacyRouteMigrationGroupSummary {
+  group_id: string;
+  name: string;
+  binding_count: number;
+  rule_count: number;
+}
+
+export interface LegacyRouteMigrationResult {
+  dry_run: boolean;
+  total: number;
+  migrated_count: number;
+  shadowed_disabled_count: number;
+  skipped_count: number;
+  created_groups: LegacyRouteMigrationGroupSummary[];
+  items: LegacyRouteMigrationItem[];
+  affected_nodes: string[];
 }
 
 export interface TopologyDiffItem {

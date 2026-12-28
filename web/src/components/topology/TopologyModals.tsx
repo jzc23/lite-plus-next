@@ -716,6 +716,10 @@ interface DraftRuleRow {
   domains: string[];
   ips: string[];
   ports: string;
+  network?: string;
+  protocols?: string[];
+  sources?: string[];
+  user_ids?: string[];
   actionMode: 'wire' | 'direct' | 'block';
   wiredOutboundTag: string;
   failover_policy: 'none' | 'failover';
@@ -729,6 +733,7 @@ export function RouteGroupEditorModal({
   initialGroup,
   isGlobalBaseDefault,
   geoCatalog,
+  saveLabel,
   onSave,
 }: {
   open: boolean;
@@ -736,6 +741,7 @@ export function RouteGroupEditorModal({
   initialGroup: RouteGroup | null;
   isGlobalBaseDefault?: boolean;
   geoCatalog?: TopologyGraphSnapshot['geo_catalog'];
+  saveLabel?: string;
   onSave: (groupId: string | undefined, input: RouteGroupInput) => void;
 }) {
   const [name, setName] = useState('');
@@ -801,6 +807,10 @@ export function RouteGroupEditorModal({
             domains: [...(r.domains ?? [])],
             ips: [...(r.ips ?? [])],
             ports: r.ports ?? '',
+            network: r.network ?? '',
+            protocols: [...(r.protocols ?? [])],
+            sources: [...(r.sources ?? [])],
+            user_ids: [...(r.user_ids ?? [])],
             actionMode: mode,
             wiredOutboundTag: mode === 'wire' ? tag : '',
             failover_policy: r.failover_policy ?? 'none',
@@ -870,6 +880,10 @@ export function RouteGroupEditorModal({
         domains: r.domains,
         ips: r.ips,
         ports: r.ports.trim() || undefined,
+        network: r.network || undefined,
+        protocols: r.protocols && r.protocols.length > 0 ? r.protocols : undefined,
+        sources: r.sources && r.sources.length > 0 ? r.sources : undefined,
+        user_ids: r.user_ids && r.user_ids.length > 0 ? r.user_ids : undefined,
         target_outbound_tag: resolvedTag,
         failover_policy: r.actionMode === 'wire' ? r.failover_policy : 'none',
         backup_outbound_tag:
@@ -914,7 +928,12 @@ export function RouteGroupEditorModal({
           </Button>
           <Button onClick={handleSave}>
             <GitBranch className="h-3.5 w-3.5" />
-            {isGlobalBase ? '保存全局前置规则（暂存）' : '添加到画布（暂存）'}
+            {saveLabel ||
+              (isGlobalBase
+                ? '保存全局前置规则（暂存）'
+                : initialGroup
+                  ? '保存修改（暂存）'
+                  : '添加到画布（暂存）')}
           </Button>
         </>
       }
