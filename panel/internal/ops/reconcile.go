@@ -186,7 +186,13 @@ func (s *Service) nodeNeedsFirewallReconcile(ctx context.Context, nodeUUID strin
 		return true
 	}
 	_ = s.db.QueryRowContext(ctx, `SELECT ssh_whitelist_enabled FROM servers WHERE uuid = ?`, nodeUUID).Scan(&sshWL)
-	return sshWL == 1
+	if sshWL == 1 {
+		return true
+	}
+	s.mu.RLock()
+	extraRedirectsFn := s.extraPortRedirects
+	s.mu.RUnlock()
+	return extraRedirectsFn != nil && len(extraRedirectsFn(ctx, nodeUUID)) > 0
 }
 
 func (s *Service) reconcileSSHTempGrants(ctx context.Context, nodeUUID string) {

@@ -5,8 +5,10 @@ package firewall
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
@@ -17,7 +19,28 @@ const netlinkNetfilter = 12
 
 // PlatformBackend executes host firewall operations on Linux via pure-Go Netlink probe
 // and non-root CAP_NET_ADMIN nftables / iptables commands.
-type PlatformBackend struct{}
+type PlatformBackend struct {
+	mu            sync.Mutex
+	appliedNFTNAT bool
+	appliedV4NAT  bool
+	appliedV6NAT  bool
+}
+
+// SetExpectedNAT configures which managed NAT table/chains VerifyIntegrity should check.
+func (b *PlatformBackend) SetExpectedNAT(expectNFT bool, expectV4, expectV6 bool) {
+	b.mu.Lock()
+	b.appliedNFTNAT = expectNFT
+	b.appliedV4NAT = expectV4
+	b.appliedV6NAT = expectV6
+	b.mu.Unlock()
+}
+
+// AppliedNAT returns which managed NAT table/chains are currently applied and expected by VerifyIntegrity.
+func (b *PlatformBackend) AppliedNAT() (expectNFT, expectV4, expectV6 bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.appliedNFTNAT, b.appliedV4NAT, b.appliedV6NAT
+}
 
 // NewPlatformBackend returns the Linux firewall backend implementation.
 func NewPlatformBackend() Backend {
@@ -56,19 +79,22 @@ func (b *PlatformBackend) ScanHostRules(ctx context.Context) ([]wsproto.Firewall
 	// Extract non-managed tables/rules summary as host rules for snapshot/adopt.
 	var rules []wsproto.FirewallRuleSpec
 	lines := strings.Split(string(out), "\n")
-	inManaged := false
+	managedDepth := 0
 	idx := 0
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(line, "table inet "+TableName) || strings.HasPrefix(line, "table inet liteplus_protection") {
-			inManaged = true
+		if managedDepth > 0 {
+			managedDepth += strings.Count(line, "{") - strings.Count(line, "}")
+			if managedDepth < 0 {
+				managedDepth = 0
+			}
 			continue
 		}
-		if inManaged && line == "}" {
-			inManaged = false
-			continue
-		}
-		if inManaged {
+		if isManagedNFTTableHeader(line) {
+			managedDepth += strings.Count(line, "{") - strings.Count(line, "}")
+			if managedDepth < 0 {
+				managedDepth = 0
+			}
 			continue
 		}
 		if strings.Contains(line, "dport ") && (strings.Contains(line, "accept") || strings.Contains(line, "drop")) {
@@ -123,9 +149,34 @@ func (b *PlatformBackend) SupportsGeoIP(_ context.Context) bool {
 
 // ApplyPolicyWithScript applies pre-rendered nftables script (including GeoIP sets) when nft is available,
 // or falls back to iptables-restore / ip6tables-restore (rejecting GeoIP rules cleanly if nft is absent).
+// NAT port redirects live in an isolated table/chain so older kernels lacking inet nat or ip6table_nat
+// never break filter/SSH protection or cause VerifyIntegrity self-heal loops.
 func (b *PlatformBackend) ApplyPolicyWithScript(ctx context.Context, p wsproto.FirewallApplyPayload, nftScript string) error {
 	if b.useNFT() {
-		return b.ApplyNFT(ctx, nftScript)
+		if err := b.ApplyNFT(ctx, nftScript); err != nil {
+			return err
+		}
+		if len(p.PortRedirects) == 0 {
+			b.deleteNFTNATTable(ctx)
+			b.SetExpectedNAT(false, false, false)
+			return nil
+		}
+		natScript := RenderNFTablesNATScript(p)
+		if !strings.Contains(natScript, "chain "+NATChainName) {
+			b.deleteNFTNATTable(ctx)
+			b.SetExpectedNAT(false, false, false)
+			return nil
+		}
+		if err := b.ApplyNFT(ctx, natScript); err != nil {
+			// Older Linux kernels (< 5.2) lack `inet nat` and return Operation not supported.
+			// Keep filter/SSH rules applied and clear appliedNFTNAT so VerifyIntegrity won't loop.
+			slog.Warn("nftables inet nat port redirect apply failed; filter/SSH rules remain active", "err", err)
+			b.deleteNFTNATTable(ctx)
+			b.SetExpectedNAT(false, false, false)
+			return nil
+		}
+		b.SetExpectedNAT(true, false, false)
+		return nil
 	}
 	if PayloadUsesGeoIP(p) {
 		return fmt.Errorf("geoip firewall rules require Linux nftables backend (nft not available on host)")
@@ -148,13 +199,50 @@ func (b *PlatformBackend) ApplyPolicyWithScript(ctx context.Context, p wsproto.F
 			return err
 		}
 	}
+
+	v4NAT, v6NAT := RenderIPTablesNATScripts(p)
+	var v4NATOK, v6NATOK bool
+	if v4NAT != "" {
+		if err := runRestore(ctx, "iptables-restore", v4NAT); err != nil {
+			slog.Warn("iptables nat port redirect apply failed; filter/SSH rules remain active", "err", err)
+			clearIPTablesNAT(ctx, "iptables")
+		} else if err := ensureIPTablesNATJump(ctx, "iptables"); err != nil {
+			slog.Warn("iptables nat PREROUTING jump failed; filter/SSH rules remain active", "err", err)
+			clearIPTablesNAT(ctx, "iptables")
+		} else {
+			v4NATOK = true
+		}
+	} else {
+		clearIPTablesNAT(ctx, "iptables")
+	}
+
+	if commandExists("ip6tables-restore") && commandExists("ip6tables") {
+		if v6NAT != "" {
+			if err := runRestore(ctx, "ip6tables-restore", v6NAT); err != nil {
+				slog.Warn("ip6tables nat port redirect apply failed; v4 and filter/SSH rules remain active", "err", err)
+				clearIPTablesNAT(ctx, "ip6tables")
+			} else if err := ensureIPTablesNATJump(ctx, "ip6tables"); err != nil {
+				slog.Warn("ip6tables nat PREROUTING jump failed; v4 and filter/SSH rules remain active", "err", err)
+				clearIPTablesNAT(ctx, "ip6tables")
+			} else {
+				v6NATOK = true
+			}
+		} else {
+			clearIPTablesNAT(ctx, "ip6tables")
+		}
+	}
+
+	b.SetExpectedNAT(false, v4NATOK, v6NATOK)
 	return nil
 }
 
-// ClearPolicy removes the managed nftables table or flushes/unhooks LITEPLUS_INPUT in iptables.
+// ClearPolicy removes the managed nftables tables or flushes/unhooks LITEPLUS_INPUT and LITEPLUS_PREROUTING in iptables.
 func (b *PlatformBackend) ClearPolicy(ctx context.Context) error {
+	b.SetExpectedNAT(false, false, false)
 	if b.useNFT() {
-		return b.ApplyNFT(ctx, fmt.Sprintf("table inet %s\ndelete table inet %s\n", TableName, TableName))
+		filterErr := b.ApplyNFT(ctx, fmt.Sprintf("table inet %s\ndelete table inet %s\n", TableName, TableName))
+		b.deleteNFTNATTable(ctx)
+		return filterErr
 	}
 	for _, bin := range []string{"iptables", "ip6tables"} {
 		if !commandExists(bin) {
@@ -163,8 +251,38 @@ func (b *PlatformBackend) ClearPolicy(ctx context.Context) error {
 		_ = exec.CommandContext(ctx, bin, "-D", "INPUT", "-j", IPTablesChainName).Run()
 		_ = exec.CommandContext(ctx, bin, "-F", IPTablesChainName).Run()
 		_ = exec.CommandContext(ctx, bin, "-F", IPTablesSSHTempChain).Run()
+		clearIPTablesNAT(ctx, bin)
 	}
 	return nil
+}
+
+func (b *PlatformBackend) deleteNFTNATTable(ctx context.Context) {
+	_ = b.ApplyNFT(ctx, fmt.Sprintf("table inet %s\ndelete table inet %s\n", NATTableName, NATTableName))
+}
+
+func ensureIPTablesNATJump(ctx context.Context, bin string) error {
+	if !commandExists(bin) {
+		return nil
+	}
+	if err := exec.CommandContext(ctx, bin, "-t", "nat", "-C", "PREROUTING", "-j", IPTablesNATChainName).Run(); err == nil {
+		return nil
+	}
+	if out, err := exec.CommandContext(ctx, bin, "-t", "nat", "-I", "PREROUTING", "1", "-j", IPTablesNATChainName).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s nat PREROUTING jump insert failed: %w: %s", bin, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func clearIPTablesNAT(ctx context.Context, bin string) {
+	if !commandExists(bin) {
+		return
+	}
+	for i := 0; i < 8; i++ {
+		if err := exec.CommandContext(ctx, bin, "-t", "nat", "-D", "PREROUTING", "-j", IPTablesNATChainName).Run(); err != nil {
+			break
+		}
+	}
+	_ = exec.CommandContext(ctx, bin, "-t", "nat", "-F", IPTablesNATChainName).Run()
 }
 
 // ApplySSHTempPolicy applies temporary SSH access via nftables native-TTL sets when available,
@@ -226,20 +344,48 @@ func (b *PlatformBackend) ExecSSHTemp(ctx context.Context, cmds [][]string) erro
 }
 
 func (b *PlatformBackend) VerifyIntegrity(ctx context.Context) (bool, error) {
+	b.mu.Lock()
+	expectNFT := b.appliedNFTNAT
+	expectV4 := b.appliedV4NAT
+	expectV6 := b.appliedV6NAT
+	b.mu.Unlock()
+
 	if b.useNFT() {
 		out, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", TableName).CombinedOutput()
 		if err != nil {
 			return false, nil
 		}
-		return strings.Contains(string(out), "chain "+ChainName), nil
+		if !strings.Contains(string(out), "chain "+ChainName) {
+			return false, nil
+		}
+		if expectNFT {
+			natOut, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", NATTableName).CombinedOutput()
+			if err != nil {
+				return false, nil
+			}
+			if !strings.Contains(string(natOut), "chain "+NATChainName) {
+				return false, nil
+			}
+		}
+		return true, nil
 	}
 	if commandExists("iptables") {
 		if err := exec.CommandContext(ctx, "iptables", "-C", "INPUT", "-j", IPTablesChainName).Run(); err != nil {
 			return false, nil
 		}
+		if expectV4 {
+			if err := exec.CommandContext(ctx, "iptables", "-t", "nat", "-C", "PREROUTING", "-j", IPTablesNATChainName).Run(); err != nil {
+				return false, nil
+			}
+		}
 		if commandExists("ip6tables-restore") && commandExists("ip6tables") {
 			if err := exec.CommandContext(ctx, "ip6tables", "-C", "INPUT", "-j", IPTablesChainName).Run(); err != nil {
 				return false, nil
+			}
+			if expectV6 {
+				if err := exec.CommandContext(ctx, "ip6tables", "-t", "nat", "-C", "PREROUTING", "-j", IPTablesNATChainName).Run(); err != nil {
+					return false, nil
+				}
 			}
 		}
 		return true, nil
@@ -284,6 +430,16 @@ func hasThirdPartyIPTables(ctx context.Context) bool {
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	return len(lines) > 1
+}
+
+func isManagedNFTTableHeader(line string) bool {
+	for _, name := range []string{TableName, NATTableName, "liteplus_protection"} {
+		prefix := "table inet " + name
+		if line == prefix || strings.HasPrefix(line, prefix+" ") || strings.HasPrefix(line, prefix+"{") {
+			return true
+		}
+	}
+	return false
 }
 
 func extractDPort(line string) string {

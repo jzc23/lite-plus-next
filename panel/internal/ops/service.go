@@ -42,6 +42,7 @@ type Service struct {
 	onServersChanged   func(ctx context.Context)
 	onPanelPublicToggle func(ctx context.Context, open bool) error
 	extraFirewallRules func(ctx context.Context, nodeUUID string) []wsproto.FirewallRuleSpec
+	extraPortRedirects func(ctx context.Context, nodeUUID string) []wsproto.FirewallPortRedirectSpec
 	geoIPLookup        func(ctx context.Context, ip string) string
 	panelURL      string
 	dbPath        string
@@ -159,6 +160,14 @@ func (s *Service) SetPanelPublicToggleHandler(fn func(ctx context.Context, open 
 func (s *Service) SetExtraFirewallRulesProvider(fn func(ctx context.Context, nodeUUID string) []wsproto.FirewallRuleSpec) {
 	s.mu.Lock()
 	s.extraFirewallRules = fn
+	s.mu.Unlock()
+}
+
+// SetExtraPortRedirectsProvider registers an optional provider of NAT PREROUTING
+// UDP port redirect rules (e.g., Hysteria2 port hopping derived from managed inbounds).
+func (s *Service) SetExtraPortRedirectsProvider(fn func(ctx context.Context, nodeUUID string) []wsproto.FirewallPortRedirectSpec) {
+	s.mu.Lock()
+	s.extraPortRedirects = fn
 	s.mu.Unlock()
 }
 

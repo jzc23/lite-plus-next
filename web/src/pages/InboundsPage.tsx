@@ -225,6 +225,8 @@ interface InboundDraft {
   down_mbps: number;
   obfs_type: Hysteria2ObfsType;
   obfs_password: string;
+  port_hopping_ports: string;
+  hop_interval_sec: string;
   congestion_control: TuicCongestionControl;
   zero_rtt_handshake: boolean;
   heartbeat: string;
@@ -297,6 +299,8 @@ function makeNewDraft(defaultNodeUuid: string): InboundDraft {
     down_mbps: 0,
     obfs_type: '',
     obfs_password: '',
+    port_hopping_ports: '',
+    hop_interval_sec: '',
     congestion_control: 'bbr',
     zero_rtt_handshake: false,
     heartbeat: '',
@@ -392,6 +396,10 @@ function inboundToDraft(item: InboundItem): InboundDraft {
     down_mbps: item.settings.down_mbps ?? 0,
     obfs_type: obfsType,
     obfs_password: item.settings.obfs_password ?? '',
+    port_hopping_ports: item.settings?.port_hopping_ports ?? '',
+    hop_interval_sec: item.settings?.hop_interval_sec
+      ? String(item.settings.hop_interval_sec)
+      : '',
     congestion_control: congestionControl,
     zero_rtt_handshake: item.settings.zero_rtt_handshake ?? false,
     heartbeat: item.settings.heartbeat ?? '',
@@ -434,6 +442,8 @@ interface ExternalInboundDraft {
   http_mode: 'auto' | 'packet-up' | 'stream-up' | 'stream-one';
   obfs_type: Hysteria2ObfsType;
   obfs_password: string;
+  port_hopping_ports: string;
+  hop_interval_sec: string;
   congestion_control: TuicCongestionControl;
   anytls_keepalive: string;
   vless_encryption: string;
@@ -485,6 +495,8 @@ function makeNewExternalDraft(sortIndex: number): ExternalInboundDraft {
     http_mode: 'auto',
     obfs_type: '',
     obfs_password: '',
+    port_hopping_ports: '',
+    hop_interval_sec: '',
     congestion_control: 'bbr',
     anytls_keepalive: '',
     vless_encryption: '',
@@ -528,6 +540,10 @@ function externalInboundToDraft(item: InboundItem): ExternalInboundDraft {
     http_mode: item.settings.http_mode || 'auto',
     obfs_type: item.settings.obfs_type === 'salamander' ? 'salamander' : '',
     obfs_password: item.settings.obfs_password || '',
+    port_hopping_ports: item.settings?.port_hopping_ports ?? '',
+    hop_interval_sec: item.settings?.hop_interval_sec
+      ? String(item.settings.hop_interval_sec)
+      : '',
     congestion_control: cc === 'cubic' || cc === 'new_reno' ? cc : 'bbr',
     anytls_keepalive: item.settings.anytls_keepalive || '',
     vless_encryption: item.settings.vless_encryption || '',
@@ -1269,6 +1285,8 @@ export function InboundsPage() {
         http_mode: st.http_mode || 'auto',
         obfs_type: st.obfs_type === 'salamander' ? 'salamander' : '',
         obfs_password: st.obfs_password || '',
+        port_hopping_ports: st.port_hopping_ports ?? '',
+        hop_interval_sec: st.hop_interval_sec ? String(st.hop_interval_sec) : '',
         congestion_control: cc === 'cubic' || cc === 'new_reno' ? cc : 'bbr',
         anytls_keepalive: st.anytls_keepalive || '',
         vless_encryption: st.vless_encryption || '',
@@ -1308,6 +1326,18 @@ export function InboundsPage() {
       .split(/[\n,;\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+    const isExtHysteria2 = externalDraft.protocol === 'hysteria2';
+    const extHopPorts = isExtHysteria2 ? externalDraft.port_hopping_ports.trim() : '';
+    const extHopIntervalRaw = isExtHysteria2 ? externalDraft.hop_interval_sec.trim() : '';
+    if (extHopPorts && extHopIntervalRaw && !/^-?\d+$/.test(extHopIntervalRaw)) {
+      setExtModalError(new Error('跳跃间隔必须是 5 ~ 600 之间的整数（秒），或留空使用默认 30 秒'));
+      return;
+    }
+    const extHopIntervalSec = extHopPorts
+      ? extHopIntervalRaw
+        ? Number.parseInt(extHopIntervalRaw, 10)
+        : 0
+      : 0;
     try {
       await upsertMutation.mutateAsync({
         id: externalDraft.id,
@@ -1350,13 +1380,15 @@ export function InboundsPage() {
               : undefined,
           http_mode: externalDraft.transport === 'xhttp' ? externalDraft.http_mode : undefined,
           obfs_type:
-            externalDraft.protocol === 'hysteria2' && externalDraft.obfs_type
+            isExtHysteria2 && externalDraft.obfs_type
               ? externalDraft.obfs_type
               : undefined,
           obfs_password:
-            externalDraft.protocol === 'hysteria2' && externalDraft.obfs_type === 'salamander'
+            isExtHysteria2 && externalDraft.obfs_type === 'salamander'
               ? externalDraft.obfs_password.trim()
               : undefined,
+          port_hopping_ports: isExtHysteria2 ? extHopPorts : undefined,
+          hop_interval_sec: isExtHysteria2 ? extHopIntervalSec : undefined,
           congestion_control:
             externalDraft.protocol === 'tuic' ? externalDraft.congestion_control : undefined,
           anytls_keepalive:
@@ -1478,6 +1510,18 @@ export function InboundsPage() {
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
     const isHysteria2 = draft.protocol === 'hysteria2';
+    const hopPorts = isHysteria2 ? draft.port_hopping_ports.trim() : '';
+    const hopIntervalRaw = isHysteria2 ? draft.hop_interval_sec.trim() : '';
+    if (hopPorts && hopIntervalRaw && !/^-?\d+$/.test(hopIntervalRaw)) {
+      setActiveTab('transport');
+      setModalError(new Error('跳跃间隔必须是 5 ~ 600 之间的整数（秒），或留空使用默认 30 秒'));
+      return;
+    }
+    const hopIntervalSec = hopPorts
+      ? hopIntervalRaw
+        ? Number.parseInt(hopIntervalRaw, 10)
+        : 0
+      : 0;
     const isTuic = draft.protocol === 'tuic';
     const isAnytls = draft.protocol === 'anytls';
     const isProxyAuthProto = draft.protocol === 'http' || draft.protocol === 'socks';
@@ -1563,6 +1607,8 @@ export function InboundsPage() {
             isHysteria2 && draft.obfs_type === 'salamander' && draft.obfs_password.trim()
               ? draft.obfs_password.trim()
               : undefined,
+          port_hopping_ports: isHysteria2 ? hopPorts : undefined,
+          hop_interval_sec: isHysteria2 ? hopIntervalSec : undefined,
           congestion_control: isTuic ? draft.congestion_control : undefined,
           zero_rtt_handshake: isTuic ? draft.zero_rtt_handshake : undefined,
           heartbeat: isTuic && draft.heartbeat.trim() ? draft.heartbeat.trim() : undefined,
@@ -1967,7 +2013,21 @@ export function InboundsPage() {
                       </span>
                     </TableCell>
                     <TableCell className="py-3 px-3 whitespace-nowrap font-mono tabular-nums text-muted-foreground">
-                      {bindAddr}
+                      <div className="flex items-center gap-1.5">
+                        <span>{bindAddr}</span>
+                        {inb.protocol === 'hysteria2' && inb.settings?.port_hopping_ports && (
+                          <span
+                            title={`端口跳跃：${inb.settings.port_hopping_ports}（间隔 ${inb.settings.hop_interval_sec || 30} 秒）`}
+                          >
+                            <Pill
+                              variant="muted"
+                              className="text-[10px] font-sans max-w-[160px] truncate"
+                            >
+                              跳跃 {inb.settings.port_hopping_ports}
+                            </Pill>
+                          </span>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell className="py-3 px-4">
                       {isExternal ? (
@@ -2282,8 +2342,20 @@ export function InboundsPage() {
                   </div>
                   <div className="min-w-0">
                     <div className="text-muted-foreground">绑定地址</div>
-                    <div className="font-mono tabular-nums text-foreground break-all mt-0.5">
-                      {bindAddr}
+                    <div className="font-mono tabular-nums text-foreground break-all mt-0.5 flex flex-wrap items-center gap-1.5">
+                      <span>{bindAddr}</span>
+                      {inb.protocol === 'hysteria2' && inb.settings?.port_hopping_ports && (
+                        <span
+                          title={`端口跳跃：${inb.settings.port_hopping_ports}（间隔 ${inb.settings.hop_interval_sec || 30} 秒）`}
+                        >
+                          <Pill
+                            variant="muted"
+                            className="text-[10px] font-sans max-w-full truncate"
+                          >
+                            跳跃 {inb.settings.port_hopping_ports}
+                          </Pill>
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="min-w-0">
@@ -3561,7 +3633,36 @@ export function InboundsPage() {
                       </div>
                     </div>
                   )}
+                  <label className="space-y-1">
+                    <span className="block text-muted-foreground">端口跳跃范围</span>
+                    <Input
+                      value={draft.port_hopping_ports}
+                      onChange={(e) =>
+                        setDraft({ ...draft, port_hopping_ports: e.target.value })
+                      }
+                      placeholder="20000-50000 或 20000-30000,40000-45000"
+                      className="font-mono"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-muted-foreground">跳跃间隔（秒）</span>
+                    <Input
+                      type="number"
+                      min={5}
+                      max={600}
+                      step={1}
+                      value={draft.hop_interval_sec}
+                      onChange={(e) =>
+                        setDraft({ ...draft, hop_interval_sec: e.target.value })
+                      }
+                      placeholder="30"
+                      className="font-mono tabular-nums"
+                    />
+                  </label>
                 </div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  留空关闭。推荐高位端口段，请避开宿主机或 Docker 已占用的 UDP 端口；后端将自动配置 NAT REDIRECT 并同步到各客户端订阅。跳跃间隔默认 30 秒（范围 5–600 秒）。
+                </p>
               </div>
             )}
 
@@ -5025,6 +5126,41 @@ export function InboundsPage() {
                     />
                   </label>
                 )}
+                <label className="space-y-1">
+                  <span className="block text-muted-foreground">端口跳跃范围</span>
+                  <Input
+                    value={externalDraft.port_hopping_ports}
+                    onChange={(e) =>
+                      setExternalDraft({
+                        ...externalDraft,
+                        port_hopping_ports: e.target.value,
+                      })
+                    }
+                    placeholder="20000-50000 或 20000-30000,40000-45000"
+                    className="font-mono"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="block text-muted-foreground">跳跃间隔（秒）</span>
+                  <Input
+                    type="number"
+                    min={5}
+                    max={600}
+                    step={1}
+                    value={externalDraft.hop_interval_sec}
+                    onChange={(e) =>
+                      setExternalDraft({
+                        ...externalDraft,
+                        hop_interval_sec: e.target.value,
+                      })
+                    }
+                    placeholder="30"
+                    className="font-mono tabular-nums"
+                  />
+                </label>
+                <p className="sm:col-span-2 text-[11px] text-muted-foreground leading-relaxed">
+                  留空关闭。外部入站仅将端口跳跃参数输出到各客户端订阅，不会在节点上自动配置防火墙 NAT REDIRECT 规则。跳跃间隔默认 30 秒（范围 5–600 秒）。
+                </p>
               </div>
             )}
           </div>

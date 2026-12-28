@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 )
 
 // SubNode is the protocol-normalized proxy node fed into all 8 zero-template client compilers.
@@ -40,6 +42,8 @@ type SubNode struct {
 	CongestionCtrl   string
 	UpMbps           int
 	DownMbps         int
+	PortHoppingPorts string
+	HopIntervalSec   int
 	VLESSEncryption  string // optional VLESS encryption (e.g. mlkem768x25519plus...) for external nodes
 	XHTTPExtra       string // optional XHTTP extra JSON
 	Insecure         bool   // skip TLS certificate verification (external self-signed nodes)
@@ -383,6 +387,10 @@ func formatClashProxy(n SubNode) string {
 			sb.WriteString("    obfs: " + yamlQuote(n.ObfsType) + "\n")
 			sb.WriteString("    obfs-password: " + yamlQuote(n.ObfsPassword) + "\n")
 		}
+		if ranges, canon, intervalSec := resolveNodePortHopping(n); len(ranges) > 0 {
+			sb.WriteString("    ports: " + yamlQuote(canon) + "\n")
+			sb.WriteString(fmt.Sprintf("    hop-interval: %d\n", intervalSec))
+		}
 	case "tuic":
 		sb.WriteString("    uuid: " + yamlQuote(n.UUID) + "\n")
 		sb.WriteString("    password: " + yamlQuote(n.Password) + "\n")
@@ -552,6 +560,12 @@ func formatSurgeProxy(n SubNode) string {
 		if n.SNI != "" {
 			parts = append(parts, "sni="+n.SNI)
 		}
+		if ranges, _, intervalSec := resolveNodePortHopping(n); len(ranges) > 0 {
+			parts = append(parts,
+				fmt.Sprintf(`port-hopping="%s"`, georule.FormatPortHoppingSemicolon(ranges)),
+				fmt.Sprintf("port-hopping-interval=%d", intervalSec),
+			)
+		}
 		return strings.Join(parts, ", ")
 	case "tuic":
 		parts := []string{
@@ -652,7 +666,11 @@ func formatLoonProxy(n SubNode) string {
 	case "vmess":
 		return fmt.Sprintf("%s = vmess, %s, %d, auto, %q, transport=%s", n.Name, n.Server, n.Port, n.UUID, defaultStr(n.Transport, "tcp"))
 	case "hysteria2":
-		return fmt.Sprintf("%s = Hysteria2, %s, %d, %q, sni=%s", n.Name, n.Server, n.Port, n.Password, n.SNI)
+		line := fmt.Sprintf("%s = Hysteria2, %s, %d, %q, sni=%s", n.Name, n.Server, n.Port, n.Password, n.SNI)
+		if ranges, _, intervalSec := resolveNodePortHopping(n); len(ranges) > 0 {
+			line += fmt.Sprintf(`, server-ports="%s", hop-interval=%d`, georule.FormatPortHoppingLoon(ranges), intervalSec)
+		}
+		return line
 	case "tuic":
 		return fmt.Sprintf("%s = TUIC, %s, %d, %q, %q, sni=%s", n.Name, n.Server, n.Port, n.UUID, n.Password, n.SNI)
 	case "anytls":
@@ -739,6 +757,12 @@ func buildSingBoxOutbound(n SubNode) map[string]any {
 		ob["alter_id"] = 0
 	case "trojan", "hysteria2", "anytls":
 		ob["password"] = n.Password
+		if n.Protocol == "hysteria2" {
+			if ranges, _, intervalSec := resolveNodePortHopping(n); len(ranges) > 0 {
+				ob["server_ports"] = georule.FormatPortHoppingColon(ranges)
+				ob["hop_interval"] = fmt.Sprintf("%ds", intervalSec)
+			}
+		}
 	case "tuic":
 		ob["uuid"] = n.UUID
 		ob["password"] = n.Password
@@ -930,7 +954,16 @@ func FormatNodeShareURI(n SubNode) string {
 			q.Set("obfs", n.ObfsType)
 			q.Set("obfs-password", n.ObfsPassword)
 		}
-		return fmt.Sprintf("hysteria2://%s@%s?%s#%s", url.QueryEscape(n.Password), hostPort, q.Encode(), frag)
+		query := q.Encode()
+		if ranges, canon, intervalSec := resolveNodePortHopping(n); len(ranges) > 0 {
+			hopPart := fmt.Sprintf("mport=%s&hop-interval=%d", canon, intervalSec)
+			if query != "" {
+				query += "&" + hopPart
+			} else {
+				query = hopPart
+			}
+		}
+		return fmt.Sprintf("hysteria2://%s@%s?%s#%s", url.QueryEscape(n.Password), hostPort, query, frag)
 
 	case "tuic":
 		q := url.Values{}
@@ -993,6 +1026,21 @@ func formatHostPort(host string, port int) string {
 		return fmt.Sprintf("[%s]:%d", host, port)
 	}
 	return fmt.Sprintf("%s:%d", host, port)
+}
+
+func resolveNodePortHopping(n SubNode) (ranges []georule.PortRange, canon string, intervalSec int) {
+	if !strings.EqualFold(strings.TrimSpace(n.Protocol), "hysteria2") || strings.TrimSpace(n.PortHoppingPorts) == "" {
+		return nil, "", 0
+	}
+	parsed, err := georule.ParsePortHoppingSpec(n.PortHoppingPorts)
+	if err != nil || len(parsed) == 0 {
+		return nil, "", 0
+	}
+	sec, err := georule.NormalizeHopIntervalSec(n.HopIntervalSec)
+	if err != nil {
+		sec = georule.DefaultHopIntervalSec
+	}
+	return parsed, georule.FormatPortHoppingSpec(parsed), sec
 }
 
 func defaultStr(v, def string) string {

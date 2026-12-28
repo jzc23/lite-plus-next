@@ -145,6 +145,8 @@ export interface InboundSettings {
   down_mbps?: number;
   obfs_type?: '' | 'salamander';
   obfs_password?: string;
+  port_hopping_ports?: string;
+  hop_interval_sec?: number;
   congestion_control?: 'bbr' | 'cubic' | 'new_reno';
   zero_rtt_handshake?: boolean;
   heartbeat?: string;

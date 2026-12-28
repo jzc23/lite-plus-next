@@ -336,17 +336,27 @@ type FirewallRuleSpec struct {
 	Comment    string `json:"comment,omitempty"`
 }
 
+// FirewallPortRedirectSpec describes a NAT PREROUTING REDIRECT rule for UDP port hopping.
+type FirewallPortRedirectSpec struct {
+	ID          string `json:"id"`
+	Protocol    string `json:"protocol"`     // "udp"
+	SourcePorts string `json:"source_ports"` // single port or lo-hi range (validated via georule.ValidatePortExpr)
+	TargetPort  int    `json:"target_port"`  // local listener port (1..65535)
+	Stack       string `json:"stack"`        // "v4" | "v6"
+}
+
 type FirewallApplyPayload struct {
-	Revision            int64              `json:"revision"`
-	DefaultDenyV4       bool               `json:"default_deny_v4"`
-	DefaultDenyV6       bool               `json:"default_deny_v6"`
-	BlockPingV4         bool               `json:"block_ping_v4"`
-	BlockPingV6         bool               `json:"block_ping_v6"`
-	SSHPort             int                `json:"ssh_port"`
-	SSHWhitelistEnabled bool               `json:"ssh_whitelist_enabled"`
-	SSHWhitelistCIDRs   []string           `json:"ssh_whitelist_cidrs,omitempty"`
-	Rules               []FirewallRuleSpec `json:"rules"`
-	GeoAssets           []GeoAssetRef      `json:"geo_assets,omitempty"`
+	Revision            int64                      `json:"revision"`
+	DefaultDenyV4       bool                       `json:"default_deny_v4"`
+	DefaultDenyV6       bool                       `json:"default_deny_v6"`
+	BlockPingV4         bool                       `json:"block_ping_v4"`
+	BlockPingV6         bool                       `json:"block_ping_v6"`
+	SSHPort             int                        `json:"ssh_port"`
+	SSHWhitelistEnabled bool                       `json:"ssh_whitelist_enabled"`
+	SSHWhitelistCIDRs   []string                   `json:"ssh_whitelist_cidrs,omitempty"`
+	Rules               []FirewallRuleSpec         `json:"rules"`
+	PortRedirects       []FirewallPortRedirectSpec `json:"port_redirects,omitempty"`
+	GeoAssets           []GeoAssetRef              `json:"geo_assets,omitempty"`
 }
 
 type FirewallSnapshotResponse struct {

@@ -18,6 +18,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/cf"
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 )
 
 // UserSubContext contains everything needed to render or sync a user's subscription.
@@ -307,6 +308,8 @@ func (s *Service) collectUserNodes(ctx context.Context, userID string) ([]SubNod
 			ObfsType         string `json:"obfs_type"`
 			ObfsPassword     string `json:"obfs_password"`
 			CongestionCtrl   string `json:"congestion_control"`
+			PortHoppingPorts string `json:"port_hopping_ports"`
+			HopIntervalSec   int    `json:"hop_interval_sec"`
 			MTProtoDomain    string `json:"mtproto_domain"`
 			VLESSEncryption  string `json:"vless_encryption"`
 			XHTTPExtra       string `json:"xhttp_extra"`
@@ -439,6 +442,8 @@ func (s *Service) collectUserNodes(ctx context.Context, userID string) ([]SubNod
 			ObfsType:         st.ObfsType,
 			ObfsPassword:     st.ObfsPassword,
 			CongestionCtrl:   st.CongestionCtrl,
+			PortHoppingPorts: st.PortHoppingPorts,
+			HopIntervalSec:   st.HopIntervalSec,
 			VLESSEncryption:  st.VLESSEncryption,
 			XHTTPExtra:       st.XHTTPExtra,
 			Insecure:         st.Insecure,
@@ -642,7 +647,17 @@ func parseExtraURI(raw, remarkOverride, prefix string) (SubNode, bool) {
 		}, true
 
 	case "vless", "trojan", "hysteria2", "hy2", "tuic", "anytls", "http", "https", "socks", "socks5":
-		u, err := url.Parse(s)
+		parseInput := s
+		authHoppingPorts := ""
+		if scheme == "hysteria2" || scheme == "hy2" {
+			cleanURI, _, hopPorts, serr := georule.SplitURIAuthorityPorts(s)
+			if serr != nil {
+				return SubNode{}, false
+			}
+			parseInput = cleanURI
+			authHoppingPorts = hopPorts
+		}
+		u, err := url.Parse(parseInput)
 		if err != nil {
 			return SubNode{}, false
 		}
@@ -696,6 +711,27 @@ func parseExtraURI(raw, remarkOverride, prefix string) (SubNode, bool) {
 		}
 		if n.Security == "" && (scheme == "https" || proto == "trojan" || proto == "hysteria2" || proto == "tuic" || proto == "anytls") {
 			n.Security = "tls"
+		}
+		if proto == "hysteria2" {
+			if mport := strings.TrimSpace(q.Get("mport")); mport != "" {
+				if ranges, perr := georule.ParsePortHoppingSpec(mport); perr == nil && len(ranges) > 0 {
+					n.PortHoppingPorts = georule.FormatPortHoppingSpec(ranges)
+				}
+			} else if authHoppingPorts != "" {
+				n.PortHoppingPorts = authHoppingPorts
+			}
+			hopIntervalRaw := strings.TrimSpace(q.Get("hop-interval"))
+			if hopIntervalRaw == "" {
+				hopIntervalRaw = strings.TrimSpace(q.Get("hop_interval"))
+			}
+			if hopIntervalRaw != "" {
+				cleaned := strings.TrimSpace(strings.TrimSuffix(strings.ToLower(hopIntervalRaw), "s"))
+				if sec, aerr := strconv.Atoi(cleaned); aerr == nil {
+					if normSec, nerr := georule.NormalizeHopIntervalSec(sec); nerr == nil {
+						n.HopIntervalSec = normSec
+					}
+				}
+			}
 		}
 		if u.User != nil {
 			usr := u.User.Username()

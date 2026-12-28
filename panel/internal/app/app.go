@@ -232,6 +232,7 @@ func BuildServer(ctx context.Context, opts Options) (*Instance, error) {
 		_ = nodemgtSvc.OnServerIPChanged(hctx, nodeUUID)
 	})
 	opsSvc.SetExtraFirewallRulesProvider(nodemgtSvc.PanelLockdownFirewallRules)
+	opsSvc.SetExtraPortRedirectsProvider(nodemgtSvc.NodePortRedirects)
 	opsSvc.SetOnServersChanged(func(hctx context.Context) {
 		_ = nodemgtSvc.SyncPanelLockdownFirewall(hctx)
 	})

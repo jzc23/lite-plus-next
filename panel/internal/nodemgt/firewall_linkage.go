@@ -12,6 +12,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -67,6 +68,10 @@ func firewallTriggerChanged(oldInb, newInb *Inbound) bool {
 			return true
 		}
 	} else if oldInb.Transport != newInb.Transport {
+		return true
+	}
+	if oldInb.Settings.PortHoppingPorts != newInb.Settings.PortHoppingPorts ||
+		oldInb.Settings.HopIntervalSec != newInb.Settings.HopIntervalSec {
 		return true
 	}
 	if !sameStringSlice(oldInb.FirewallAllowNodes, newInb.FirewallAllowNodes) {
@@ -141,10 +146,85 @@ func (s *Service) listFirewallLinkedOutbounds(ctx context.Context, landingInboun
 	return out
 }
 
+func inboundHasPortHopping(inb *Inbound) bool {
+	return inb != nil && inb.SourceType != InboundSourceExternal && inb.Protocol == "hysteria2" && strings.TrimSpace(inb.Settings.PortHoppingPorts) != ""
+}
+
+func portHoppingConfigChanged(oldInb, newInb *Inbound) bool {
+	if oldInb == nil || newInb == nil {
+		return true
+	}
+	return oldInb.Enabled != newInb.Enabled ||
+		oldInb.Port != newInb.Port ||
+		oldInb.Stack != newInb.Stack ||
+		oldInb.Protocol != newInb.Protocol ||
+		oldInb.Settings.PortHoppingPorts != newInb.Settings.PortHoppingPorts
+}
+
+// NodePortRedirects returns deterministic NAT PREROUTING REDIRECT specs derived
+// from all enabled managed hysteria2 inbounds on nodeUUID with port_hopping_ports configured.
+// Note: filter INPUT rules stay on inb.Port only because PREROUTING REDIRECT rewrites
+// the destination port to inb.Port before INPUT, so existing allow/GeoIP rules enforce cleanly.
+func (s *Service) NodePortRedirects(ctx context.Context, nodeUUID string) []wsproto.FirewallPortRedirectSpec {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, port, stack, settings_json
+		FROM inbounds
+		WHERE node_uuid = ? AND source_type = 'managed' AND enabled = 1 AND protocol = 'hysteria2'
+		ORDER BY id ASC
+	`, nodeUUID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var out []wsproto.FirewallPortRedirectSpec
+	for rows.Next() {
+		var inbID, stack, settingsJSON string
+		var port int
+		if err := rows.Scan(&inbID, &port, &stack, &settingsJSON); err != nil {
+			continue
+		}
+		var st InboundSettings
+		if err := json.Unmarshal([]byte(settingsJSON), &st); err != nil {
+			continue
+		}
+		if strings.TrimSpace(st.PortHoppingPorts) == "" {
+			continue
+		}
+		ranges, err := georule.ParsePortHoppingSpec(st.PortHoppingPorts)
+		if err != nil || len(ranges) == 0 {
+			continue
+		}
+		ranges = georule.ExcludeSinglePort(ranges, port)
+		if len(ranges) == 0 {
+			continue
+		}
+		stacks := ExpandStacks(stack)
+		for _, stCode := range stacks {
+			for idx, r := range ranges {
+				srcPorts := strconv.Itoa(int(r.Start))
+				if r.Start != r.End {
+					srcPorts = fmt.Sprintf("%d-%d", r.Start, r.End)
+				}
+				out = append(out, wsproto.FirewallPortRedirectSpec{
+					ID:          fmt.Sprintf("hy2hop-%s-%s-%d", inbID, stCode, idx),
+					Protocol:    "udp",
+					SourcePorts: srcPorts,
+					TargetPort:  port,
+					Stack:       stCode,
+				})
+			}
+		}
+	}
+	return out
+}
+
 // syncInboundFirewall computes and replaces all auto-managed ('inbound' and 'outbound') firewall rules
 // for managed landing inbound inb, bumps revision, and dispatches firewall.apply asynchronously.
 // Even when FirewallPublic is true, outbound-linked ('outbound') and external-inbound allow rules
 // remain explicitly recorded in firewall_rules so turning off public access seamlessly preserves them.
+// For Hysteria2 port hopping, filter INPUT rules remain scoped to inb.Port only because NAT PREROUTING
+// REDIRECT rewrites hopped packet destination ports to inb.Port before INPUT is evaluated.
 func (s *Service) syncInboundFirewall(ctx context.Context, inb *Inbound, srv *serverRecord) error {
 	if inb == nil || inb.SourceType == InboundSourceExternal || inb.NodeUUID == "" {
 		return nil
@@ -629,6 +709,7 @@ func (s *Service) buildFirewallApplyPayload(ctx context.Context, nodeUUID string
 	if extra := s.PanelLockdownFirewallRules(ctx, nodeUUID); len(extra) > 0 {
 		p.Rules = append(p.Rules, extra...)
 	}
+	p.PortRedirects = s.NodePortRedirects(ctx, nodeUUID)
 	return p, nil
 }
 
