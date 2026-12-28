@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	_ "golang.org/x/crypto/x509roots/fallback"
+
 	"github.com/lite-plus/lite-plus-next/agent/internal/decoy"
 	"github.com/lite-plus/lite-plus-next/agent/internal/diag"
 	"github.com/lite-plus/lite-plus-next/agent/internal/firewall"

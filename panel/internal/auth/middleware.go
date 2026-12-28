@@ -66,6 +66,16 @@ func isTrustedProxyAddr(addr netip.Addr) bool {
 	return false
 }
 
+// IsTrustedProxyRequest reports whether the request's immediate TCP peer (RemoteAddr)
+// belongs to a configured trusted reverse proxy CIDR.
+func IsTrustedProxyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	_, remoteAddr, ok := parseRemoteAddrIP(r.RemoteAddr)
+	return ok && isTrustedProxyAddr(remoteAddr)
+}
+
 func parseRemoteAddrIP(remoteAddr string) (string, netip.Addr, bool) {
 	raw := strings.TrimSpace(remoteAddr)
 	if raw == "" {

@@ -139,7 +139,11 @@ func BuildServer(ctx context.Context, opts Options) (*Instance, error) {
 		opsOpts = append(opsOpts, ops.WithStaticWebDir(cfg.StaticWebDir))
 	}
 	if panelURL != "" {
-		opsOpts = append(opsOpts, ops.WithPanelURL(panelURL))
+		if opts.PanelURL != "" {
+			opsOpts = append(opsOpts, ops.WithPanelURL(panelURL))
+		} else {
+			opsOpts = append(opsOpts, ops.WithDetectedPanelURL(panelURL))
+		}
 	}
 	if opts.OpsKVClient != nil {
 		opsOpts = append(opsOpts, ops.WithKVClient(opts.OpsKVClient))

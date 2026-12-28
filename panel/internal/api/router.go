@@ -270,7 +270,14 @@ func (s *Server) csrfSameOriginMiddleware(next http.Handler) http.Handler {
 				}
 				if rHostPort, rOk := normalizeHostPort(oScheme, r.Host); rOk && rHostPort == oHostPort {
 					originTrusted = true
-				} else {
+				} else if auth.IsTrustedProxyRequest(r) {
+					if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); xfh != "" {
+						if xfHostPort, xfOk := normalizeHostPort(oScheme, xfh); xfOk && xfHostPort == oHostPort {
+							originTrusted = true
+						}
+					}
+				}
+				if !originTrusted {
 					apierr.WriteError(w, apierr.Forbidden("AUTH_FORBIDDEN", "origin does not match request host"))
 					return
 				}
