@@ -2,7 +2,9 @@ package ops
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -182,13 +184,54 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 	}
 
 	// 2. Compute safe traffic delta with glitch/reboot protection.
+	// On a brand-new server with no persisted traffic ledger history yet,
+	// seed the initial NIC counters directly as initial used traffic.
+	s.mu.RLock()
+	existingTS := s.trafficTrack[nodeUUID]
+	needTrafficInit := existingTS == nil || !existingTS.initialized
+	s.mu.RUnlock()
+
+	hasLedgerHistory := false
+	if needTrafficInit {
+		var exists int
+		err := s.db.QueryRowContext(ctx, `
+			SELECT 1 FROM traffic_daily_ledgers WHERE server_uuid = ? LIMIT 1
+		`, nodeUUID).Scan(&exists)
+		if err == nil && exists == 1 {
+			hasLedgerHistory = true
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			hasLedgerHistory = true
+		} else {
+			err = s.db.QueryRowContext(ctx, `
+				SELECT 1 FROM traffic_cycle_first_days WHERE server_uuid = ? LIMIT 1
+			`, nodeUUID).Scan(&exists)
+			if err == nil && exists == 1 {
+				hasLedgerHistory = true
+			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				hasLedgerHistory = true
+			}
+		}
+	}
+
 	s.mu.Lock()
 	tsState, ok := s.trafficTrack[nodeUUID]
 	if !ok {
 		tsState = &trafficSampleState{}
 		s.trafficTrack[nodeUUID] = tsState
 	}
-	deltaUp, deltaDown := ComputeSafeTrafficDelta(tsState, payload.NetOutTotal, payload.NetInTotal, now)
+	var deltaUp, deltaDown int64
+	seededInitial := false
+	if !tsState.initialized && !hasLedgerHistory {
+		tsState.initialized = true
+		tsState.lastUp = payload.NetOutTotal
+		tsState.lastDown = payload.NetInTotal
+		tsState.lastAt = now
+		deltaUp = clampUint64ToInt64(payload.NetOutTotal)
+		deltaDown = clampUint64ToInt64(payload.NetInTotal)
+		seededInitial = deltaUp > 0 || deltaDown > 0
+	} else {
+		deltaUp, deltaDown = ComputeSafeTrafficDelta(tsState, payload.NetOutTotal, payload.NetInTotal, now)
+	}
 
 	// 3. Record into raw ring + 3-level rollup + today's hourly traffic.
 	nt, ok := s.telemetry[nodeUUID]
@@ -244,7 +287,7 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 
 	var flushUp, flushDown int64
 	if (nt.pendingUp > 0 || nt.pendingDown > 0) &&
-		(nt.lastTrafficFlushAt.IsZero() || now.Sub(nt.lastTrafficFlushAt) >= dbTrafficFlushEvery || (nt.pendingUp+nt.pendingDown) >= dbTrafficFlushBytes) {
+		(seededInitial || nt.lastTrafficFlushAt.IsZero() || now.Sub(nt.lastTrafficFlushAt) >= dbTrafficFlushEvery || (nt.pendingUp+nt.pendingDown) >= dbTrafficFlushBytes) {
 		flushUp = nt.pendingUp
 		flushDown = nt.pendingDown
 		nt.pendingUp = 0
@@ -752,4 +795,11 @@ func addRollupSample(buckets *[]RollupBucket, start time.Time, cpu, memPct float
 	if idx > 0 {
 		*buckets = append([]RollupBucket(nil), (*buckets)[idx:]...)
 	}
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
 }

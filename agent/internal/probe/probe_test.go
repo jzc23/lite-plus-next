@@ -84,17 +84,20 @@ func TestTrafficLedgerRebootMonthlyResetAnd31dRetention(t *testing.T) {
 	now := time.Date(2026, 3, 15, 10, 0, 0, 0, cst)
 	ledger.nowFn = func() time.Time { return now }
 
-	// Baseline sample
-	ledger.RecordSample(1000, 2000)
+	// Initial sample seeds cycle & daily traffic directly from current NIC counters.
+	rx, tx := ledger.RecordSample(1000, 2000)
+	if rx != 1000 || tx != 2000 {
+		t.Fatalf("expected initial seeded cycle (1000, 2000), got (%d, %d)", rx, tx)
+	}
 	// Normal increment (+500 rx, +300 tx)
-	rx, tx := ledger.RecordSample(1500, 2300)
-	if rx != 500 || tx != 300 {
-		t.Fatalf("expected cycle (500, 300), got (%d, %d)", rx, tx)
+	rx, tx = ledger.RecordSample(1500, 2300)
+	if rx != 1500 || tx != 2300 {
+		t.Fatalf("expected cycle (1500, 2300), got (%d, %d)", rx, tx)
 	}
 	// Simulated reboot (raw counters reset to 200, 100)
 	rx, tx = ledger.RecordSample(200, 100)
-	if rx != 700 || tx != 400 {
-		t.Fatalf("expected reboot-safe cycle (700, 400), got (%d, %d)", rx, tx)
+	if rx != 1700 || tx != 2400 {
+		t.Fatalf("expected reboot-safe cycle (1700, 2400), got (%d, %d)", rx, tx)
 	}
 	if err := ledger.Persist(); err != nil {
 		t.Fatalf("persist net_static.json: %v", err)

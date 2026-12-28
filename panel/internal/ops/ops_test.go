@@ -1228,8 +1228,32 @@ func TestServerLiveMetricsEnrichmentAndMonitorProbeScheduler(t *testing.T) {
 	if s.NetUpBPS != 9_000 || s.NetDownBPS != 15_000 || s.Load1 != 0.55 || s.OS != "linux" || s.Arch != "amd64" {
 		t.Fatalf("unexpected net/load/os fields: %+v", s)
 	}
-	if s.MonthUsedBytes != 250_000 {
-		t.Fatalf("expected month_used_bytes=250000 (including buffered delta), got %d", s.MonthUsedBytes)
+	if s.MonthUsedBytes != 3_250_000 {
+		t.Fatalf("expected month_used_bytes=3250000 (initial NIC seed + delta), got %d", s.MonthUsedBytes)
+	}
+
+	// Simulate graceful disconnect + panel restart: flush pending traffic, then clear in-memory caches.
+	// Existing traffic_daily_ledgers history must prevent double-counting the counters.
+	env.svc.FlushPendingTraffic(ctx, srvRes.Server.UUID)
+	env.svc.mu.Lock()
+	delete(env.svc.trafficTrack, srvRes.Server.UUID)
+	delete(env.svc.telemetry, srvRes.Server.UUID)
+	env.svc.mu.Unlock()
+
+	*env.now = env.now.Add(12 * time.Second)
+	f3, _ := wsproto.NewFrame(wsproto.TypeMetricsSystem, "", 3, wsproto.SystemMetricsPayload{
+		NetInTotal:  1_150_000,
+		NetOutTotal: 2_100_000,
+	})
+	if _, err := env.svc.HandleMetricsSystem(ctx, srvRes.Server.UUID, f3); err != nil {
+		t.Fatalf("metrics frame 3 after restart: %v", err)
+	}
+	listAfter, err := env.svc.ListServers(ctx, "", "", "")
+	if err != nil || len(listAfter) != 1 {
+		t.Fatalf("list servers after restart: %+v err=%v", listAfter, err)
+	}
+	if listAfter[0].MonthUsedBytes != 3_250_000 {
+		t.Fatalf("expected month_used_bytes to stay 3250000 after panel restart, got %d", listAfter[0].MonthUsedBytes)
 	}
 
 	// 2. Connect mock agent handling net.ping and net.traceroute, then run RunDueMonitorProbes.
