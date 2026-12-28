@@ -387,6 +387,50 @@ func TestHy2PortHoppingFirewallApplyWithoutFirewallAllow(t *testing.T) {
 	}
 }
 
+func TestHy2PortHoppingDeleteFirewallLinkedInboundRemovesPortRedirects(t *testing.T) {
+	ctx := context.Background()
+	_, _, hub, _, svc := setupTestEnv(t)
+	cert := createTestCert(t, ctx, svc, "fwdel.example.com")
+
+	created, _, err := svc.CreateInbound(ctx, nodemgt.InboundInput{
+		NodeUUID:       "node-relay",
+		Name:           "hy2-fw-linked",
+		Protocol:       "hysteria2",
+		Core:           "sing-box",
+		Port:           443,
+		Stack:          "ipv4",
+		Security:       "tls",
+		CertID:         cert.ID,
+		FirewallPublic: boolPtr(true),
+		Settings:       nodemgt.InboundSettings{PortHoppingPorts: "20000-21000", HopIntervalSec: 30},
+	})
+	if err != nil {
+		t.Fatalf("CreateInbound: %v", err)
+	}
+	if !created.FirewallAllow {
+		t.Fatalf("expected firewall_allow=true when firewall_public=true")
+	}
+	initP, ok := lastFirewallApplyForNode(t, hub, "node-relay")
+	if !ok || len(initP.PortRedirects) != 1 || len(initP.Rules) == 0 {
+		t.Fatalf("expected initial firewall.apply with PortRedirects and filter rules, ok=%v redirects=%+v rules=%+v", ok, initP.PortRedirects, initP.Rules)
+	}
+
+	clearSentFrames(hub)
+	if _, err := svc.DeleteInbound(ctx, created.ID, false); err != nil {
+		t.Fatalf("DeleteInbound: %v", err)
+	}
+	lastP, ok := lastFirewallApplyForNode(t, hub, "node-relay")
+	if !ok {
+		t.Fatalf("expected firewall.apply push after deleting firewall-linked hy2 inbound")
+	}
+	if len(lastP.PortRedirects) != 0 {
+		t.Fatalf("expected last firewall.apply to have 0 PortRedirects after delete, got %+v", lastP.PortRedirects)
+	}
+	if len(lastP.Rules) != 0 {
+		t.Fatalf("expected last firewall.apply to have 0 filter rules after delete, got %+v", lastP.Rules)
+	}
+}
+
 func TestExternalHy2PortHoppingAndShareURI(t *testing.T) {
 	ctx := context.Background()
 	_, _, _, _, svc := setupTestEnv(t)

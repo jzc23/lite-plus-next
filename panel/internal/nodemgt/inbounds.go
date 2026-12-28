@@ -1102,7 +1102,7 @@ func (s *Service) DeleteInbound(ctx context.Context, id string, dryRun bool) (*D
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM inbounds WHERE id = ?`, id); err != nil {
 		return nil, fmt.Errorf("delete inbound: %w", err)
 	}
-	if !hadFirewallLinkage && inboundHasPortHopping(existing) {
+	if inboundHasPortHopping(existing) {
 		_ = s.pushFirewallApply(ctx, existing.NodeUUID)
 	}
 	_ = s.PushNodeSnapshot(ctx, existing.NodeUUID)
