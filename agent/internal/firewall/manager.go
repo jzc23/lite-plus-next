@@ -355,4 +355,7 @@ func (m *Manager) loadSavedSnapshot() {
 	} else {
 		m.activeScript = RenderNFTablesScript(p)
 	}
+	if nb, ok := m.backend.(NATIntegrityBackend); ok {
+		nb.SetExpectedNAT(len(p.PortRedirects) > 0, HasPortRedirectsForStack(p, "v4"), HasPortRedirectsForStack(p, "v6"))
+	}
 }

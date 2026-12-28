@@ -3,6 +3,7 @@ package firewall
 import (
 	"fmt"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 
@@ -12,16 +13,25 @@ import (
 )
 
 const (
-	TableName        = "liteplus"
-	ChainName        = "input"
-	ChainPriority    = -150
-	MaxCustomRules   = 200
-	MaxCommentLen    = 120
-	DefaultSSHPort   = 22
-	DefaultSSHTTLSec = 1800 // 30m default
-	WatchdogTimeout  = 6 * time.Second
-	TamperCheckEvery = 3 * time.Second
+	TableName            = "liteplus"
+	ChainName            = "input"
+	NATTableName         = "liteplus_nat"
+	NATChainName         = "prerouting"
+	IPTablesNATChainName = "LITEPLUS_PREROUTING"
+	ChainPriority        = -150
+	MaxCustomRules       = 200
+	MaxCommentLen        = 120
+	DefaultSSHPort       = 22
+	DefaultSSHTTLSec     = 1800 // 30m default
+	WatchdogTimeout      = 6 * time.Second
+	TamperCheckEvery     = 3 * time.Second
 )
+
+// NATIntegrityBackend optionally verifies integrity of the managed NAT table/chains
+// that were actually applied (skipping unavailable kernel features like ip6table_nat / inet nat <5.2).
+type NATIntegrityBackend interface {
+	SetExpectedNAT(expectNFT bool, expectV4, expectV6 bool)
+}
 
 // BackendKind identifies the detected host firewall backend.
 type BackendKind string
@@ -189,6 +199,51 @@ func ValidateAndNormalizePayload(p wsproto.FirewallApplyPayload) (wsproto.Firewa
 		}
 	}
 	out.Rules = normRules
+
+	if len(out.PortRedirects) > 0 {
+		normRedirects := make([]wsproto.FirewallPortRedirectSpec, 0, len(out.PortRedirects))
+		for _, r := range out.PortRedirects {
+			r.ID = strings.TrimSpace(r.ID)
+			if r.ID == "" {
+				return out, apierr.BadRequest(apierr.CodeValidationFailed, "port redirect id must not be empty")
+			}
+			r.Protocol = strings.ToLower(strings.TrimSpace(r.Protocol))
+			if r.Protocol != "udp" {
+				return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid port redirect protocol %q (only udp is supported)", r.Protocol))
+			}
+			r.Stack = strings.ToLower(strings.TrimSpace(r.Stack))
+			if r.Stack != "v4" && r.Stack != "v6" && r.Stack != "dual" {
+				return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid port redirect stack %q (expected v4, v6, or dual)", r.Stack))
+			}
+			r.SourcePorts = strings.TrimSpace(r.SourcePorts)
+			if r.SourcePorts == "" || r.SourcePorts == "*" {
+				return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("port redirect %q source_ports must not be empty or wildcard", r.ID))
+			}
+			if err := georule.ValidatePortExpr(r.SourcePorts); err != nil {
+				return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid port redirect source_ports %q: %v", r.SourcePorts, err))
+			}
+			if r.TargetPort < 1 || r.TargetPort > 65535 {
+				return out, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid port redirect target_port %d (must be 1..65535)", r.TargetPort))
+			}
+			normRedirects = append(normRedirects, r)
+		}
+		sort.SliceStable(normRedirects, func(i, j int) bool {
+			if normRedirects[i].ID != normRedirects[j].ID {
+				return normRedirects[i].ID < normRedirects[j].ID
+			}
+			if normRedirects[i].Stack != normRedirects[j].Stack {
+				return normRedirects[i].Stack < normRedirects[j].Stack
+			}
+			if normRedirects[i].SourcePorts != normRedirects[j].SourcePorts {
+				return normRedirects[i].SourcePorts < normRedirects[j].SourcePorts
+			}
+			return normRedirects[i].TargetPort < normRedirects[j].TargetPort
+		})
+		out.PortRedirects = normRedirects
+	} else {
+		out.PortRedirects = nil
+	}
+
 	return out, nil
 }
 

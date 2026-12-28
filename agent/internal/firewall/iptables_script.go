@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/lite-plus/lite-plus-next/shared/georule"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -122,6 +124,70 @@ func formatIPTablesRuleLine(r wsproto.FirewallRuleSpec) string {
 	}
 	parts = append(parts, "-j", target)
 	return strings.Join(parts, " ")
+}
+
+// RenderIPTablesNATScripts builds deterministic `iptables-restore --noflush` (IPv4) and
+// `ip6tables-restore --noflush` (IPv6) `*nat` scripts for UDP port hopping redirects.
+// Rules live inside the isolated LITEPLUS_PREROUTING chain so host PREROUTING is never flushed.
+// Returns "" for a family when it has no effective redirect rules.
+func RenderIPTablesNATScripts(p wsproto.FirewallApplyPayload) (v4Script, v6Script string) {
+	return renderIPTablesNATFamily(p, "v4"), renderIPTablesNATFamily(p, "v6")
+}
+
+func renderIPTablesNATFamily(p wsproto.FirewallApplyPayload, stack string) string {
+	if !HasPortRedirectsForStack(p, stack) {
+		return ""
+	}
+
+	sorted := append([]wsproto.FirewallPortRedirectSpec(nil), p.PortRedirects...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].ID != sorted[j].ID {
+			return sorted[i].ID < sorted[j].ID
+		}
+		if sorted[i].Stack != sorted[j].Stack {
+			return sorted[i].Stack < sorted[j].Stack
+		}
+		if sorted[i].SourcePorts != sorted[j].SourcePorts {
+			return sorted[i].SourcePorts < sorted[j].SourcePorts
+		}
+		return sorted[i].TargetPort < sorted[j].TargetPort
+	})
+
+	var ruleLines []string
+	for _, r := range sorted {
+		st := strings.ToLower(strings.TrimSpace(r.Stack))
+		if st != stack && st != "dual" {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(r.Protocol)) != "udp" {
+			continue
+		}
+		srcPorts := strings.TrimSpace(r.SourcePorts)
+		if srcPorts == "" || srcPorts == "*" || georule.ValidatePortExpr(srcPorts) != nil {
+			continue
+		}
+		if r.TargetPort < 1 || r.TargetPort > 65535 {
+			continue
+		}
+		if srcPorts == strconv.Itoa(r.TargetPort) {
+			continue
+		}
+		iptPorts := strings.ReplaceAll(srcPorts, "-", ":")
+		ruleLines = append(ruleLines, fmt.Sprintf("-A %s -p udp --dport %s -j REDIRECT --to-ports %d", IPTablesNATChainName, iptPorts, r.TargetPort))
+	}
+	if len(ruleLines) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.WriteString("*nat\n")
+	b.WriteString(fmt.Sprintf(":%s - [0:0]\n", IPTablesNATChainName))
+	b.WriteString(fmt.Sprintf("-F %s\n", IPTablesNATChainName))
+	for _, line := range ruleLines {
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("COMMIT\n")
+	return b.String()
 }
 
 // IPTablesCommand represents a single iptables / ip6tables CLI invocation.

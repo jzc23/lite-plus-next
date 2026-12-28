@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/lite-plus/lite-plus-next/shared/georule"
@@ -210,6 +211,96 @@ func formatNFTRuleLines(r wsproto.FirewallRuleSpec) []string {
 		}
 	}
 	return []string{fmt.Sprintf("%s %s %s%s", srcPart, l4Part, verdict, commentSuffix)}
+}
+
+// HasPortRedirectsForStack reports whether p contains any port redirect matching stack ("v4" or "v6"),
+// treating "dual" entries as matching both stacks.
+func HasPortRedirectsForStack(p wsproto.FirewallApplyPayload, stack string) bool {
+	want := strings.ToLower(strings.TrimSpace(stack))
+	if want != "v4" && want != "v6" {
+		return false
+	}
+	for _, r := range p.PortRedirects {
+		st := strings.ToLower(strings.TrimSpace(r.Stack))
+		if st == want || st == "dual" {
+			return true
+		}
+	}
+	return false
+}
+
+// RenderNFTablesNATScript builds the deterministic nftables ruleset for the isolated
+// `table inet liteplus_nat` (hook prerouting priority dstnat) so Linux <5.2 kernels without
+// inet nat support never break `table inet liteplus` filter/SSH protection.
+func RenderNFTablesNATScript(p wsproto.FirewallApplyPayload) string {
+	var b strings.Builder
+	b.WriteString("#!/usr/sbin/nft -f\n")
+	b.WriteString("# Managed by lite-agent (non-root CAP_NET_ADMIN)\n")
+	b.WriteString(fmt.Sprintf("table inet %s\n", NATTableName))
+	b.WriteString(fmt.Sprintf("delete table inet %s\n", NATTableName))
+
+	if len(p.PortRedirects) == 0 {
+		return b.String()
+	}
+
+	sorted := append([]wsproto.FirewallPortRedirectSpec(nil), p.PortRedirects...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].ID != sorted[j].ID {
+			return sorted[i].ID < sorted[j].ID
+		}
+		if sorted[i].Stack != sorted[j].Stack {
+			return sorted[i].Stack < sorted[j].Stack
+		}
+		if sorted[i].SourcePorts != sorted[j].SourcePorts {
+			return sorted[i].SourcePorts < sorted[j].SourcePorts
+		}
+		return sorted[i].TargetPort < sorted[j].TargetPort
+	})
+
+	var ruleLines []string
+	commentReplacer := strings.NewReplacer(`"`, `'`, "\n", "", "\r", "")
+	for _, r := range sorted {
+		if strings.ToLower(strings.TrimSpace(r.Protocol)) != "udp" {
+			continue
+		}
+		srcPorts := strings.TrimSpace(r.SourcePorts)
+		if srcPorts == "" || srcPorts == "*" || georule.ValidatePortExpr(srcPorts) != nil {
+			continue
+		}
+		if r.TargetPort < 1 || r.TargetPort > 65535 {
+			continue
+		}
+		if srcPorts == strconv.Itoa(r.TargetPort) {
+			continue
+		}
+		safeID := commentReplacer.Replace(strings.TrimSpace(r.ID))
+		st := strings.ToLower(strings.TrimSpace(r.Stack))
+		switch st {
+		case "v4":
+			ruleLines = append(ruleLines, fmt.Sprintf(`meta nfproto ipv4 udp dport %s redirect to :%d comment %q`, srcPorts, r.TargetPort, safeID))
+		case "v6":
+			ruleLines = append(ruleLines, fmt.Sprintf(`meta nfproto ipv6 udp dport %s redirect to :%d comment %q`, srcPorts, r.TargetPort, safeID))
+		case "dual":
+			ruleLines = append(ruleLines,
+				fmt.Sprintf(`meta nfproto ipv4 udp dport %s redirect to :%d comment %q`, srcPorts, r.TargetPort, safeID),
+				fmt.Sprintf(`meta nfproto ipv6 udp dport %s redirect to :%d comment %q`, srcPorts, r.TargetPort, safeID),
+			)
+		}
+	}
+
+	if len(ruleLines) == 0 {
+		return b.String()
+	}
+
+	b.WriteString(fmt.Sprintf("\ntable inet %s {\n", NATTableName))
+	b.WriteString(fmt.Sprintf("    chain %s {\n", NATChainName))
+	b.WriteString("        type nat hook prerouting priority dstnat; policy accept;\n")
+	for _, line := range ruleLines {
+		b.WriteString("        " + line + "\n")
+	}
+	b.WriteString("    }\n")
+	b.WriteString("}\n")
+	return b.String()
 }
 
 // BuildSSHTempNFTCommands builds the exact nftables set commands for firewall.ssh_temp.
