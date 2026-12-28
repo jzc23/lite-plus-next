@@ -26,6 +26,7 @@ import {
   useGeoDataConfig,
   useGeoRuleContent,
   useInbounds,
+  useMigrateLegacyRoutesMutation,
   useOutbounds,
   useProxyUsers,
   useRefreshGeoDataMutation,
@@ -35,15 +36,19 @@ import {
   useRoutes,
   useSaveGeoDataConfigMutation,
   useServers,
+  useUpsertRouteGroupMutation,
   useUpsertRouteMutation,
 } from '../api/endpoints';
 import type {
   GeoDataSourceConfig,
+  LegacyRouteMigrationResult,
   RouteGroup,
+  RouteGroupInput,
   RouteHitTestResult,
   RouteItem,
   RouteSourceRef,
 } from '../api/types';
+import { RouteGroupEditorModal } from '@/components/topology/TopologyModals';
 import { Button } from '@/components/ui/button';
 import { MultiCombobox, SearchableSelect, type ComboboxOption } from '@/components/ui/combobox';
 import { confirmAction } from '@/components/ui/confirm-dialog';
@@ -162,7 +167,9 @@ export function RoutesPage() {
 
   const upsertRouteMutation = useUpsertRouteMutation();
   const deleteRouteMutation = useDeleteRouteMutation();
+  const upsertRouteGroupMutation = useUpsertRouteGroupMutation();
   const deleteRouteGroupMutation = useDeleteRouteGroupMutation();
+  const migrateLegacyRoutesMutation = useMigrateLegacyRoutesMutation();
   const reorderRoutesMutation = useReorderRoutesMutation();
   const saveGeoMutation = useSaveGeoDataConfigMutation();
   const refreshGeoMutation = useRefreshGeoDataMutation();
@@ -176,6 +183,9 @@ export function RoutesPage() {
   const [dragOverRouteId, setDragOverRouteId] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [draft, setDraft] = useState<RouteDraft>(EMPTY_ROUTE);
+  const [editingGroup, setEditingGroup] = useState<RouteGroup | null>(null);
+  const [migrationPreview, setMigrationPreview] = useState<LegacyRouteMigrationResult | null>(null);
+  const [migrationOpen, setMigrationOpen] = useState(false);
 
   const [geoDraft, setGeoDraft] = useState<GeoDataSourceConfig | null>(null);
   const [selectedRuleToken, setSelectedRuleToken] = useState<string>('');
@@ -222,6 +232,67 @@ export function RoutesPage() {
     () => [...routes].sort((a, b) => a.priority - b.priority),
     [routes],
   );
+
+  const unmigratedLegacyRoutes = useMemo(
+    () => routes.filter((r) => !r.system_managed),
+    [routes],
+  );
+
+  const selectedSourcesBoundGroups = useMemo(() => {
+    if (draft.sources.length === 0) return [];
+    const seen = new Map<string, string>();
+    for (const src of draft.sources) {
+      for (const g of routeGroups) {
+        if (g.is_global_base) continue;
+        const hit = g.bindings.some(
+          (b) =>
+            b.inbound_id === src.inbound_id &&
+            (b.virtual_inbound_id ?? null) === (src.virtual_inbound_id ?? null),
+        );
+        if (hit) seen.set(g.id, g.name);
+      }
+    }
+    return Array.from(seen.entries()).map(([id, name]) => ({ id, name }));
+  }, [draft.sources, routeGroups]);
+
+  const handlePreviewMigration = async () => {
+    setErrorState(null);
+    try {
+      const preview = await migrateLegacyRoutesMutation.mutateAsync(true);
+      setMigrationPreview(preview);
+      setMigrationOpen(true);
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleConfirmMigration = async () => {
+    setErrorState(null);
+    try {
+      const res = await migrateLegacyRoutesMutation.mutateAsync(false);
+      setMigrationOpen(false);
+      setMigrationPreview(null);
+      setNotice(
+        `迁移完成：已迁入 ${res.migrated_count} 条生效规则、${res.shadowed_disabled_count} 条被遮蔽规则（默认停用）、新建 ${res.created_groups.length} 个路由组`,
+      );
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleSaveRouteGroup = (groupId: string | undefined, input: RouteGroupInput) => {
+    setErrorState(null);
+    upsertRouteGroupMutation.mutate(
+      { id: groupId, input },
+      {
+        onSuccess: () => {
+          setEditingGroup(null);
+          setNotice(`虚拟路由组「${input.name}」已保存并同步画布与节点`);
+        },
+        onError: (err) => setErrorState(err),
+      },
+    );
+  };
 
   const filteredRoutes = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -821,6 +892,31 @@ export function RoutesPage() {
             />
           ) : (
             <div className="space-y-4">
+            {/* Inline Migration Banner (Decision 5=A) when legacy unmigrated standalone routes exist */}
+            {unmigratedLegacyRoutes.length > 0 && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-amber-700 dark:text-amber-300">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>
+                    检测到 <strong>{unmigratedLegacyRoutes.length}</strong> 条旧版扁平自定义路由（与画布虚拟路由组分离）。迁移后两边操作将完全统一。
+                  </span>
+                </div>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={migrateLegacyRoutesMutation.isPending}
+                  onClick={() => void handlePreviewMigration()}
+                >
+                  {migrateLegacyRoutesMutation.isPending ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <GitBranch className="h-3 w-3" />
+                  )}
+                  预览并迁移到路由组
+                </Button>
+              </div>
+            )}
+
             {/* Canvas Virtual Route Groups (1:1 Bound Switchboards & Direct Links) */}
             {filteredRouteGroups.length > 0 && (
               <div className="space-y-2">
@@ -926,11 +1022,14 @@ export function RoutesPage() {
                                       ...(rule.domains ?? []),
                                       ...(rule.ips ?? []),
                                       rule.ports ? `port:${rule.ports}` : '',
+                                      rule.network ? rule.network.toUpperCase() : '',
+                                      ...(rule.protocols ?? []),
+                                      ...(rule.sources ?? []).map((sc) => `src:${sc}`),
                                     ].filter(Boolean);
                                     return (
                                       <div
                                         key={rule.id}
-                                        className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                                        className={`flex flex-wrap items-center gap-1.5 text-[11px] ${!rule.enabled ? 'opacity-50' : ''}`}
                                       >
                                         <span className="font-mono text-[10px] text-muted-foreground">
                                           #{rule.priority}
@@ -938,6 +1037,16 @@ export function RoutesPage() {
                                         <span className="font-medium text-foreground">
                                           {rule.name}
                                         </span>
+                                        {!rule.enabled && (
+                                          <Pill variant="warning" className="text-[9.5px]">
+                                            停用
+                                          </Pill>
+                                        )}
+                                        {(rule.user_ids?.length ?? 0) > 0 && (
+                                          <Pill variant="primary" className="text-[9.5px]">
+                                            @{rule.user_names?.length ? rule.user_names.join(',') : `${rule.user_ids!.length}人`}
+                                          </Pill>
+                                        )}
                                         {conds.slice(0, 3).map((c) => (
                                           <Pill key={c} variant="muted" className="font-mono text-[10px]">
                                             {c}
@@ -983,6 +1092,16 @@ export function RoutesPage() {
                             </TableCell>
                             <TableCell className="py-3 px-4 text-right whitespace-nowrap">
                               <div className="inline-flex items-center justify-end gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  onClick={() => setEditingGroup(g)}
+                                  title="编辑路由组规则"
+                                  aria-label={`编辑路由组 ${g.name}`}
+                                  className="text-muted-foreground hover:text-foreground"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </Button>
                                 <Button
                                   variant="outline"
                                   size="xs"
@@ -2510,6 +2629,19 @@ export function RoutesPage() {
               resolveTagLabel={resolveSourceTagLabel}
               tagTone="primary"
             />
+            {draft.sources.length === 0 && draft.node_uuids.length > 0 && (
+              <div className="text-[11px] text-muted-foreground pt-1">
+                未指定具体入站时，将自动把所选节点上<strong>当前未绑组</strong>的启用入站共享绑定到同一路由组。
+              </div>
+            )}
+            {selectedSourcesBoundGroups.length > 1 && (
+              <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 flex items-start gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                <span>
+                  所选入口当前分属多个路由组（{selectedSourcesBoundGroups.map((g) => g.name).join('、')}），保存后将统一共享绑定到同一个路由组。
+                </span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -2603,6 +2735,106 @@ export function RoutesPage() {
             </div>
           </div>
         </div>
+      </Modal>
+
+      {/* Inline RouteGroup Editor Modal (shares exact component with /topology) */}
+      <RouteGroupEditorModal
+        open={editingGroup !== null}
+        onClose={() => setEditingGroup(null)}
+        initialGroup={editingGroup}
+        onSave={handleSaveRouteGroup}
+      />
+
+      {/* Dry-Run Migration Preview Modal (Decision 5=A & Decision 2=A) */}
+      <Modal
+        open={migrationOpen}
+        onClose={() => setMigrationOpen(false)}
+        title="预览并迁移旧版扁平路由到路由组"
+        subtitle="幂等迁移：未绑定入口自动新建/复用共享路由组；已被路由组遮蔽的规则默认以停用状态并入原组，不会突变线上流量"
+        size="lg"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <Button variant="outline" onClick={() => setMigrationOpen(false)}>
+              取消
+            </Button>
+            <Button
+              disabled={
+                migrateLegacyRoutesMutation.isPending ||
+                !migrationPreview ||
+                migrationPreview.total === 0
+              }
+              onClick={() => void handleConfirmMigration()}
+            >
+              {migrateLegacyRoutesMutation.isPending ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <GitBranch className="h-3.5 w-3.5" />
+              )}
+              确认执行迁移
+            </Button>
+          </div>
+        }
+      >
+        {migrationPreview && (
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded-lg border border-border bg-muted/30 p-2.5">
+                <div className="text-[10.5px] text-muted-foreground">待迁移生效规则</div>
+                <div className="text-base font-bold font-mono text-foreground mt-0.5">
+                  {migrationPreview.migrated_count}
+                </div>
+              </div>
+              <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5">
+                <div className="text-[10.5px] text-amber-700 dark:text-amber-300">
+                  已遮蔽（停用并入）
+                </div>
+                <div className="text-base font-bold font-mono text-amber-600 dark:text-amber-400 mt-0.5">
+                  {migrationPreview.shadowed_disabled_count}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border bg-muted/30 p-2.5">
+                <div className="text-[10.5px] text-muted-foreground">将新建路由组</div>
+                <div className="text-base font-bold font-mono text-foreground mt-0.5">
+                  {migrationPreview.created_groups.length}
+                </div>
+              </div>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto divide-y divide-border rounded-lg border border-border">
+              {migrationPreview.items.map((item) => (
+                <div key={item.route_id} className="p-2.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-foreground truncate">{item.route_name}</span>
+                    <Pill
+                      variant={
+                        item.action === 'migrated_active'
+                          ? 'success'
+                          : item.action === 'skipped_orphan'
+                            ? 'muted'
+                            : 'warning'
+                      }
+                      className="text-[10px] shrink-0"
+                    >
+                      {item.action === 'migrated_active'
+                        ? '迁入路由组'
+                        : item.action === 'shadowed_disabled'
+                          ? '已遮蔽 · 停用并入'
+                          : item.action === 'partial_shadowed_disabled'
+                            ? '部分遮蔽'
+                            : '跳过孤立规则'}
+                    </Pill>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">{item.detail}</div>
+                  {item.target_group_names && item.target_group_names.length > 0 && (
+                    <div className="text-[10.5px] font-mono text-foreground/80">
+                      → {item.target_group_names.join('、')}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </Modal>
     </section>
   );

@@ -41,6 +41,7 @@ type RouteGroupRuleInput struct {
 	Network           string   `json:"network,omitempty"`
 	Protocols         []string `json:"protocols,omitempty"`
 	SourceCIDRs       []string `json:"sources,omitempty"`
+	UserIDs           []string `json:"user_ids,omitempty"`
 	TargetOutboundTag string   `json:"target_outbound_tag"`
 	FailoverPolicy    string   `json:"failover_policy,omitempty"`
 	BackupOutboundTag string   `json:"backup_outbound_tag,omitempty"`
@@ -88,6 +89,11 @@ func (s *Service) ListRouteGroups(ctx context.Context) ([]RouteGroup, error) {
 	for i := range out {
 		out[i].Bindings = s.loadRouteGroupBindings(ctx, out[i].ID)
 		out[i].Rules = s.loadRouteGroupRules(ctx, out[i].ID)
+		for j := range out[i].Rules {
+			if len(out[i].Rules[j].UserIDs) > 0 {
+				out[i].Rules[j].UserNames = s.loadRouteUserNames(ctx, out[i].Rules[j].UserIDs)
+			}
+		}
 	}
 	return out, nil
 }
@@ -110,6 +116,11 @@ func (s *Service) GetRouteGroup(ctx context.Context, id string) (*RouteGroup, er
 	g.IsGlobalBase = isGlob == 1
 	g.Bindings = s.loadRouteGroupBindings(ctx, g.ID)
 	g.Rules = s.loadRouteGroupRules(ctx, g.ID)
+	for j := range g.Rules {
+		if len(g.Rules[j].UserIDs) > 0 {
+			g.Rules[j].UserNames = s.loadRouteUserNames(ctx, g.Rules[j].UserIDs)
+		}
+	}
 	return &g, nil
 }
 
@@ -228,6 +239,7 @@ func (s *Service) validateRouteGroupRuleInput(in *RouteGroupRuleInput) error {
 		normSources = append(normSources, r.Raw)
 	}
 	in.SourceCIDRs = normSources
+	in.UserIDs = dedupStrings(in.UserIDs)
 	return nil
 }
 
@@ -565,16 +577,17 @@ func replaceGroupRulesTx(ctx context.Context, tx *sql.Tx, groupID string, rules 
 		ipJSON, _ := json.Marshal(nonNilSlice(r.IPs))
 		protoJSON, _ := json.Marshal(nonNilSlice(r.Protocols))
 		srcJSON, _ := json.Marshal(nonNilSlice(r.SourceCIDRs))
+		userIDsJSON, _ := json.Marshal(nonNilSlice(dedupStrings(r.UserIDs)))
 
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO routes(
 				id, name, priority, enabled, domains_json, ips_json, ports, network,
 				protocols_json, sources_json, target_outbound_tag, failover_policy, backup_outbound_tag,
-				group_id, created_at, updated_at
-			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				user_ids_json, group_id, created_at, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, rid, r.Name, prio, boolToInt(enabled), string(domJSON), string(ipJSON), r.Ports, r.Network,
 			string(protoJSON), string(srcJSON), r.TargetOutboundTag, r.FailoverPolicy, r.BackupOutboundTag,
-			groupID, nowStr, nowStr); err != nil {
+			string(userIDsJSON), groupID, nowStr, nowStr); err != nil {
 			return err
 		}
 	}

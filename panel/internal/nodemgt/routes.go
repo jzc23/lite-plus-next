@@ -67,6 +67,7 @@ type RouteInput struct {
 	Network           string           `json:"network,omitempty"`
 	Protocols         []string         `json:"protocols,omitempty"`
 	SourceCIDRs       []string         `json:"sources,omitempty"`
+	UserIDs           []string         `json:"user_ids,omitempty"`
 	TargetOutboundTag string           `json:"target_outbound_tag"`
 	FailoverPolicy    string           `json:"failover_policy,omitempty"`
 	BackupOutboundTag string           `json:"backup_outbound_tag,omitempty"`
@@ -443,8 +444,13 @@ func (s *Service) GetRoute(ctx context.Context, id string) (*Route, error) {
 		}
 		return nil, err
 	}
-	rt.NodeUUIDs = s.loadRouteNodes(ctx, rt.ID)
-	rt.Sources = s.loadRouteSources(ctx, rt.ID)
+	if rt.GroupID != "" {
+		rt.Sources = s.loadRouteGroupBindings(ctx, rt.GroupID)
+		rt.NodeUUIDs = s.nodeUUIDsForBindings(ctx, rt.Sources)
+	} else {
+		rt.NodeUUIDs = s.loadRouteNodes(ctx, rt.ID)
+		rt.Sources = s.loadRouteSources(ctx, rt.ID)
+	}
 	if len(rt.UserIDs) > 0 {
 		rt.UserNames = s.loadRouteUserNames(ctx, rt.UserIDs)
 	}
@@ -550,20 +556,136 @@ func (s *Service) CreateRoute(ctx context.Context, in RouteInput) (*Route, *DryR
 	if err := s.validateRouteInput(ctx, &in); err != nil {
 		return nil, nil, err
 	}
-	prio := 100
-	if in.Priority != nil {
-		prio = *in.Priority
-	}
+	in.UserIDs = dedupStrings(in.UserIDs)
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
+
+	// Unified write path (D1=A, D3=A, D4=A): all custom routes targeting enabled managed inbounds
+	// are written into a 1:1 bound RouteGroup so /routes, /topology, and AI tools share the same source of truth.
+	var targetSlots []RouteSourceRef
+	useLegacyFallback := false
+	if len(in.Sources) > 0 {
+		targetSlots = dedupSourceRefs(in.Sources)
+	} else {
+		expanded, err := s.expandNodeSources(ctx, in.NodeUUIDs)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(expanded) == 0 {
+			// Backward compatibility: servers without any enabled managed inbounds yet still accept node-scoped rules.
+			useLegacyFallback = true
+		} else {
+			for _, slot := range expanded {
+				if s.resolveBoundGroupForSlot(ctx, slot) == "" {
+					targetSlots = append(targetSlots, slot)
+				}
+			}
+			if len(targetSlots) == 0 {
+				return nil, nil, apierr.BadRequest(apierr.CodeValidationFailed,
+					"所选节点的启用入站均已绑定路由组；请明确选择目标入站，或直接编辑对应的路由组").
+					WithField("route_sources").
+					WithSuggestion("select specific inbound(s) or edit the bound route group directly")
+			}
+		}
+	}
+
+	if useLegacyFallback {
+		prio := 100
+		if in.Priority != nil {
+			prio = *in.Priority
+		}
+		if in.DryRun {
+			return nil, &DryRunResult{
+				DryRun:        true,
+				Action:        "route.create",
+				Summary:       fmt.Sprintf("Create route %q (priority %d) -> %s on %d nodes", in.Name, prio, in.TargetOutboundTag, len(in.NodeUUIDs)),
+				AffectedNodes: in.NodeUUIDs,
+			}, nil
+		}
+		id, err := crypto.NewUUIDv4()
+		if err != nil {
+			return nil, nil, err
+		}
+		domJSON, _ := json.Marshal(nonNilSlice(in.Domains))
+		ipJSON, _ := json.Marshal(nonNilSlice(in.IPs))
+		protoJSON, _ := json.Marshal(nonNilSlice(in.Protocols))
+		srcJSON, _ := json.Marshal(nonNilSlice(in.SourceCIDRs))
+		userIDsJSON, _ := json.Marshal(nonNilSlice(in.UserIDs))
+		nowStr := db.FormatUTC(s.now())
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO routes(
+				id, name, priority, enabled, domains_json, ips_json, ports, network,
+				protocols_json, sources_json, target_outbound_tag, failover_policy, backup_outbound_tag,
+				user_ids_json, created_at, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, id, strings.TrimSpace(in.Name), prio, boolToInt(enabled), string(domJSON), string(ipJSON),
+			in.Ports, in.Network, string(protoJSON), string(srcJSON), in.TargetOutboundTag,
+			in.FailoverPolicy, in.BackupOutboundTag, string(userIDsJSON), nowStr, nowStr); err != nil {
+			return nil, nil, err
+		}
+		for _, nid := range in.NodeUUIDs {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO route_nodes(route_id, node_uuid) VALUES(?, ?)`, id, nid); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, nil, err
+		}
+		for _, nid := range in.NodeUUIDs {
+			_ = s.PushNodeSnapshot(ctx, nid)
+		}
+		rt, err := s.GetRoute(ctx, id)
+		return rt, nil, err
+	}
+
+	// Discover existing bound RouteGroups across targetSlots.
+	boundGroupSet := make(map[string]struct{})
+	var boundGroupIDs []string
+	for _, slot := range targetSlots {
+		if gid := s.resolveBoundGroupForSlot(ctx, slot); gid != "" {
+			if _, seen := boundGroupSet[gid]; !seen {
+				boundGroupSet[gid] = struct{}{}
+				boundGroupIDs = append(boundGroupIDs, gid)
+			}
+		}
+	}
+
+	affectedNodeSet := make(map[string]struct{})
+	for _, nid := range in.NodeUUIDs {
+		affectedNodeSet[nid] = struct{}{}
+	}
+	for _, nid := range s.nodeUUIDsForBindings(ctx, targetSlots) {
+		affectedNodeSet[nid] = struct{}{}
+	}
+	affectedNodes := make([]string, 0, len(affectedNodeSet))
+	for nid := range affectedNodeSet {
+		affectedNodes = append(affectedNodes, nid)
+	}
+
+	targetGroupID := ""
+	if len(boundGroupIDs) > 0 {
+		targetGroupID = boundGroupIDs[0]
+	}
+
 	if in.DryRun {
+		summary := fmt.Sprintf("创建规则 %q -> %s，并绑定 %d 个入口到共享路由组", in.Name, in.TargetOutboundTag, len(targetSlots))
+		var warnings []string
+		if len(boundGroupIDs) > 1 {
+			warnings = append(warnings, fmt.Sprintf("所选入口原本分属 %d 个不同路由组，提交后将统一共享绑定到同一路由组", len(boundGroupIDs)))
+		}
 		return nil, &DryRunResult{
 			DryRun:        true,
 			Action:        "route.create",
-			Summary:       fmt.Sprintf("Create route %q (priority %d) -> %s on %d nodes", in.Name, prio, in.TargetOutboundTag, len(in.NodeUUIDs)),
-			AffectedNodes: in.NodeUUIDs,
+			Summary:       summary,
+			AffectedNodes: affectedNodes,
+			Warnings:      warnings,
 		}, nil
 	}
 
@@ -571,10 +693,11 @@ func (s *Service) CreateRoute(ctx context.Context, in RouteInput) (*Route, *DryR
 	if err != nil {
 		return nil, nil, err
 	}
-	domJSON, _ := json.Marshal(in.Domains)
-	ipJSON, _ := json.Marshal(in.IPs)
-	protoJSON, _ := json.Marshal(in.Protocols)
-	srcJSON, _ := json.Marshal(in.SourceCIDRs)
+	domJSON, _ := json.Marshal(nonNilSlice(in.Domains))
+	ipJSON, _ := json.Marshal(nonNilSlice(in.IPs))
+	protoJSON, _ := json.Marshal(nonNilSlice(in.Protocols))
+	srcJSON, _ := json.Marshal(nonNilSlice(in.SourceCIDRs))
+	userIDsJSON, _ := json.Marshal(nonNilSlice(in.UserIDs))
 	nowStr := db.FormatUTC(s.now())
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -583,37 +706,73 @@ func (s *Service) CreateRoute(ctx context.Context, in RouteInput) (*Route, *DryR
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if targetGroupID == "" {
+		targetGroupID, err = crypto.NewUUIDv4()
+		if err != nil {
+			return nil, nil, err
+		}
+		groupName := strings.TrimSpace(in.Name)
+		if groupName == "" {
+			groupName = "共享路由组"
+		} else {
+			groupName = "路由组 · " + groupName
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO route_groups(id, name, description, inherit_global_base, final_outbound_tag, is_global_base, created_at, updated_at)
+			VALUES(?, ?, '从路由规则页自动创建', 1, 'direct', 0, ?, ?)
+		`, targetGroupID, groupName, nowStr, nowStr); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// Share-bind all selected slots 1:1 to targetGroupID (Decision 1=A).
+	for _, slot := range targetSlots {
+		if err := clearSourceBindingTx(ctx, tx, slot); err != nil {
+			return nil, nil, err
+		}
+		var vidSQL sql.NullInt64
+		if slot.VirtualInboundID != nil {
+			vidSQL = sql.NullInt64{Int64: *slot.VirtualInboundID, Valid: true}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO route_group_bindings(group_id, inbound_id, virtual_inbound_id, created_at)
+			VALUES(?, ?, ?, ?)
+		`, targetGroupID, slot.InboundID, vidSQL, nowStr); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	prio := 10
+	if in.Priority != nil && *in.Priority > 0 {
+		prio = *in.Priority
+	} else {
+		var maxP int
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(priority), 0) FROM routes WHERE group_id = ?`, targetGroupID).Scan(&maxP)
+		prio = maxP + 10
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO routes(
 			id, name, priority, enabled, domains_json, ips_json, ports, network,
 			protocols_json, sources_json, target_outbound_tag, failover_policy, backup_outbound_tag,
-			created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			user_ids_json, group_id, created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, strings.TrimSpace(in.Name), prio, boolToInt(enabled), string(domJSON), string(ipJSON),
 		in.Ports, in.Network, string(protoJSON), string(srcJSON), in.TargetOutboundTag,
-		in.FailoverPolicy, in.BackupOutboundTag, nowStr, nowStr); err != nil {
+		in.FailoverPolicy, in.BackupOutboundTag, string(userIDsJSON), targetGroupID, nowStr, nowStr); err != nil {
 		return nil, nil, err
-	}
-	for _, nid := range in.NodeUUIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO route_nodes(route_id, node_uuid) VALUES(?, ?)`, id, nid); err != nil {
-			return nil, nil, err
-		}
-	}
-	for _, rs := range in.Sources {
-		var vidSQL sql.NullInt64
-		if rs.VirtualInboundID != nil {
-			vidSQL = sql.NullInt64{Int64: *rs.VirtualInboundID, Valid: true}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO route_sources(route_id, inbound_id, virtual_inbound_id) VALUES(?, ?, ?)`,
-			id, rs.InboundID, vidSQL); err != nil {
-			return nil, nil, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
 
-	for _, nid := range in.NodeUUIDs {
+	// Also push nodes that were previously bound to other groups switched by this operation.
+	for _, gid := range boundGroupIDs {
+		for _, nid := range s.nodeUUIDsForBindings(ctx, s.loadRouteGroupBindings(ctx, gid)) {
+			affectedNodeSet[nid] = struct{}{}
+		}
+	}
+	for nid := range affectedNodeSet {
 		_ = s.PushNodeSnapshot(ctx, nid)
 	}
 	rt, err := s.GetRoute(ctx, id)
@@ -652,6 +811,10 @@ func (s *Service) UpdateRoute(ctx context.Context, id string, in RouteInput) (*R
 	if in.SourceCIDRs == nil {
 		in.SourceCIDRs = existing.SourceCIDRs
 	}
+	if in.UserIDs == nil {
+		in.UserIDs = existing.UserIDs
+	}
+	in.UserIDs = dedupStrings(in.UserIDs)
 	if err := s.validateRouteInput(ctx, &in); err != nil {
 		return nil, nil, err
 	}
@@ -672,10 +835,11 @@ func (s *Service) UpdateRoute(ctx context.Context, id string, in RouteInput) (*R
 		}, nil
 	}
 
-	domJSON, _ := json.Marshal(in.Domains)
-	ipJSON, _ := json.Marshal(in.IPs)
-	protoJSON, _ := json.Marshal(in.Protocols)
-	srcJSON, _ := json.Marshal(in.SourceCIDRs)
+	domJSON, _ := json.Marshal(nonNilSlice(in.Domains))
+	ipJSON, _ := json.Marshal(nonNilSlice(in.IPs))
+	protoJSON, _ := json.Marshal(nonNilSlice(in.Protocols))
+	srcJSON, _ := json.Marshal(nonNilSlice(in.SourceCIDRs))
+	userIDsJSON, _ := json.Marshal(nonNilSlice(in.UserIDs))
 	nowStr := db.FormatUTC(s.now())
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -688,35 +852,49 @@ func (s *Service) UpdateRoute(ctx context.Context, id string, in RouteInput) (*R
 		UPDATE routes
 		SET name = ?, priority = ?, enabled = ?, domains_json = ?, ips_json = ?, ports = ?,
 		    network = ?, protocols_json = ?, sources_json = ?, target_outbound_tag = ?,
-		    failover_policy = ?, backup_outbound_tag = ?, updated_at = ?
+		    failover_policy = ?, backup_outbound_tag = ?, user_ids_json = ?, updated_at = ?
 		WHERE id = ?
 	`, strings.TrimSpace(in.Name), prio, boolToInt(enabled), string(domJSON), string(ipJSON),
 		in.Ports, in.Network, string(protoJSON), string(srcJSON), in.TargetOutboundTag,
-		in.FailoverPolicy, in.BackupOutboundTag, nowStr, id); err != nil {
+		in.FailoverPolicy, in.BackupOutboundTag, string(userIDsJSON), nowStr, id); err != nil {
 		return nil, nil, err
 	}
-	_, _ = tx.ExecContext(ctx, `DELETE FROM route_nodes WHERE route_id = ?`, id)
-	_, _ = tx.ExecContext(ctx, `DELETE FROM route_sources WHERE route_id = ?`, id)
-	for _, nid := range in.NodeUUIDs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO route_nodes(route_id, node_uuid) VALUES(?, ?)`, id, nid); err != nil {
-			return nil, nil, err
+	if existing.GroupID != "" {
+		// Group-backed rule: update shared 1:1 bindings on the owning RouteGroup when sources are specified.
+		if len(in.Sources) > 0 {
+			if err := replaceGroupBindingsTx(ctx, tx, existing.GroupID, dedupSourceRefs(in.Sources), nowStr); err != nil {
+				return nil, nil, err
+			}
 		}
-	}
-	for _, rs := range in.Sources {
-		var vidSQL sql.NullInt64
-		if rs.VirtualInboundID != nil {
-			vidSQL = sql.NullInt64{Int64: *rs.VirtualInboundID, Valid: true}
+	} else {
+		_, _ = tx.ExecContext(ctx, `DELETE FROM route_nodes WHERE route_id = ?`, id)
+		_, _ = tx.ExecContext(ctx, `DELETE FROM route_sources WHERE route_id = ?`, id)
+		for _, nid := range in.NodeUUIDs {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO route_nodes(route_id, node_uuid) VALUES(?, ?)`, id, nid); err != nil {
+				return nil, nil, err
+			}
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO route_sources(route_id, inbound_id, virtual_inbound_id) VALUES(?, ?, ?)`,
-			id, rs.InboundID, vidSQL); err != nil {
-			return nil, nil, err
+		for _, rs := range in.Sources {
+			var vidSQL sql.NullInt64
+			if rs.VirtualInboundID != nil {
+				vidSQL = sql.NullInt64{Int64: *rs.VirtualInboundID, Valid: true}
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO route_sources(route_id, inbound_id, virtual_inbound_id) VALUES(?, ?, ?)`,
+				id, rs.InboundID, vidSQL); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}
 
-	for _, nid := range dedupStrings(append(existing.NodeUUIDs, in.NodeUUIDs...)) {
+	affected := append([]string(nil), existing.NodeUUIDs...)
+	affected = append(affected, in.NodeUUIDs...)
+	if existing.GroupID != "" {
+		affected = append(affected, s.nodeUUIDsForBindings(ctx, s.loadRouteGroupBindings(ctx, existing.GroupID))...)
+	}
+	for _, nid := range dedupStrings(affected) {
 		_ = s.PushNodeSnapshot(ctx, nid)
 	}
 	rt, err := s.GetRoute(ctx, id)
@@ -780,20 +958,25 @@ func (s *Service) ReorderRoutes(ctx context.Context, orderedIDs []string) error 
 		return err
 	}
 
-	// Push updated snapshots to every node referenced by the reordered routes.
+	// Push updated snapshots to every node referenced by the reordered routes (both legacy and group-backed).
 	nodeSet := make(map[string]struct{})
 	for _, id := range cleanIDs {
 		rows, rerr := s.db.QueryContext(ctx, `SELECT node_uuid FROM route_nodes WHERE route_id = ?`, id)
-		if rerr != nil {
-			continue
+		if rerr == nil {
+			for rows.Next() {
+				var nid string
+				if rows.Scan(&nid) == nil && nid != "" {
+					nodeSet[nid] = struct{}{}
+				}
+			}
+			_ = rows.Close()
 		}
-		for rows.Next() {
-			var nid string
-			if rows.Scan(&nid) == nil && nid != "" {
+		var gid sql.NullString
+		if err := s.db.QueryRowContext(ctx, `SELECT group_id FROM routes WHERE id = ?`, id).Scan(&gid); err == nil && gid.Valid && gid.String != "" {
+			for _, nid := range s.nodeUUIDsForBindings(ctx, s.loadRouteGroupBindings(ctx, gid.String)) {
 				nodeSet[nid] = struct{}{}
 			}
 		}
-		_ = rows.Close()
 	}
 	for nid := range nodeSet {
 		_ = s.PushNodeSnapshot(ctx, nid)
@@ -964,6 +1147,17 @@ func (s *Service) TestRoute(ctx context.Context, req RouteTestRequest) (RouteTes
 		if !rt.Enabled {
 			continue
 		}
+		if len(rt.UserIDs) > 0 && req.UserID != "" && !containsString(rt.UserIDs, req.UserID) {
+			res.Trace = append(res.Trace, RouteTraceEntry{
+				RouteID:   rt.ID,
+				RouteName: rt.Name,
+				Priority:  rt.Priority,
+				Matched:   false,
+				Reason:    "user mismatch",
+				Outbound:  rt.TargetOutboundTag,
+			})
+			continue
+		}
 		matched, reason := s.evaluateRouteRule(ctx, rt, req.InboundID, req.VirtualInboundID, targetDomain, targetAddrs, port, netProto, sniffProto, srcAddr)
 		res.Trace = append(res.Trace, RouteTraceEntry{
 			RouteID:   rt.ID,
@@ -1106,6 +1300,9 @@ func (s *Service) buildMultiHopTrace(
 			}
 			for _, rt := range eval {
 				if !rt.Enabled {
+					continue
+				}
+				if len(rt.UserIDs) > 0 && req.UserID != "" && !containsString(rt.UserIDs, req.UserID) {
 					continue
 				}
 				if ok, _ := s.evaluateRouteRule(ctx, rt, curInbID, curVID, targetDomain, targetAddrs, port, netProto, sniffProto, srcAddr); ok {

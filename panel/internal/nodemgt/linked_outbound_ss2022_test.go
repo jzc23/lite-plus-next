@@ -414,12 +414,18 @@ func TestCompileNodeSnapshotRouteSourceIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileNodeSnapshot after home grant: %v", err)
 	}
-	if len(snapAfter.Routes) != 1 {
-		t.Fatalf("expected 1 compiled route after home grant, got %+v", snapAfter.Routes)
+	if len(snapAfter.Routes) == 0 || len(snapAfter.Routes) > 2 {
+		t.Fatalf("expected unified RouteGroup routes (rule + optional final) after home grant, got %+v", snapAfter.Routes)
 	}
 	rt := snapAfter.Routes[0]
 	wantAuth := nodemgt.AuthUserKey(homeUser.ID, &vi.ID)
 	if len(rt.AuthUsers) != 1 || rt.AuthUsers[0] != wantAuth || rt.OutboundTag != "ss-2022" {
 		t.Fatalf("unexpected compiled virtual-inbound route: %+v (want auth_user=%s)", rt, wantAuth)
+	}
+	if len(snapAfter.Routes) == 2 {
+		finalRt := snapAfter.Routes[1]
+		if len(finalRt.AuthUsers) != 1 || finalRt.AuthUsers[0] != wantAuth {
+			t.Fatalf("expected trailing RouteGroup final route to stay isolated to %s, got %+v", wantAuth, finalRt)
+		}
 	}
 }

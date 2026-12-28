@@ -552,13 +552,21 @@ export const RouterNode = memo(function RouterNode({ data, selected }: NodeProps
         ) : (
           group.rules.map((r, idx) => {
             const condSummary =
-              [...(r.domains ?? []), ...(r.ips ?? []), r.ports ? `port:${r.ports}` : '']
+              [
+                ...(r.domains ?? []),
+                ...(r.ips ?? []),
+                r.ports ? `port:${r.ports}` : '',
+                r.network ? r.network.toUpperCase() : '',
+                ...(r.protocols ?? []),
+                ...(r.sources ?? []).map((sc) => `src:${sc}`),
+              ]
                 .filter(Boolean)
                 .slice(0, 2)
                 .join(' · ') || '全流量匹配';
             const isDirect = r.target_outbound_tag === 'direct';
             const isBlock = r.target_outbound_tag === 'block';
             const rHit = hitSet.has(r.id);
+            const hasUserLimit = (r.user_ids?.length ?? 0) > 0;
 
             return (
               <div
@@ -577,8 +585,13 @@ export const RouterNode = memo(function RouterNode({ data, selected }: NodeProps
                     <div className="truncate font-mono text-[11px] font-medium max-w-[162px]">
                       {condSummary}
                     </div>
-                    <div className="truncate text-[10px] text-[var(--topo-fg-muted)]">
-                      {r.name || r.target_outbound_tag}
+                    <div className="flex items-center gap-1 text-[10px] text-[var(--topo-fg-muted)] min-w-0">
+                      <span className="truncate">{r.name || r.target_outbound_tag}</span>
+                      {hasUserLimit && (
+                        <span className="rounded bg-violet-500/15 px-1 py-0 text-[9px] font-medium text-violet-600 dark:text-violet-300 shrink-0">
+                          @{r.user_names?.[0] || `${r.user_ids!.length}人`}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>

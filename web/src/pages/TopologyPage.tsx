@@ -1681,6 +1681,11 @@ function TopologyCanvasInner() {
     [effectiveSnapshot?.route_groups],
   );
 
+  const unmigratedLegacyCount = useMemo(
+    () => (effectiveSnapshot?.legacy_routes ?? []).filter((r) => !r.system_managed).length,
+    [effectiveSnapshot?.legacy_routes],
+  );
+
   if (isLoading) {
     return (
       <div className="p-6">
@@ -2038,6 +2043,15 @@ function TopologyCanvasInner() {
                     : '创建全局公共前置规则'}
                 </span>
               </button>
+              {unmigratedLegacyCount > 0 && (
+                <Link
+                  to="/routes"
+                  className="flex w-full items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/15 transition"
+                >
+                  <span className="truncate">有 {unmigratedLegacyCount} 条旧版路由待迁移</span>
+                  <ExternalLink className="h-3 w-3 shrink-0" />
+                </Link>
+              )}
             </section>
           </div>
         </aside>

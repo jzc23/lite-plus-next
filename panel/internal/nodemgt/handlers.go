@@ -80,6 +80,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	mux.Handle("GET /api/v1/routes", readScoped(s.handleListRoutes))
 	mux.Handle("POST /api/v1/routes", operateScoped(s.handleCreateRoute(deps.Audit)))
 	mux.Handle("POST /api/v1/routes/reorder", operateScoped(s.handleReorderRoutes(deps.Audit)))
+	mux.Handle("POST /api/v1/routes/migrate-to-groups", operateScoped(s.handleMigrateLegacyRoutes(deps.Audit)))
 	mux.Handle("POST /api/v1/routes/test", readScoped(s.handleTestRoute))
 	mux.Handle("GET /api/v1/routes/{id}", readScoped(s.handleGetRoute))
 	mux.Handle("PUT /api/v1/routes/{id}", operateScoped(s.handleUpdateRoute(deps.Audit)))
@@ -855,6 +856,32 @@ func (s *Service) handleReorderRoutes(auditSvc *audit.Service) http.HandlerFunc 
 		}
 		recordAudit(r, auditSvc, "nodemgt.route.reorder", "route", "batch", map[string]any{"count": len(in.IDs)})
 		apierr.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+func (s *Service) handleMigrateLegacyRoutes(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			DryRun bool `json:"dry_run"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		res, err := s.MigrateLegacyRoutesToGroups(r.Context(), body.DryRun)
+		if err != nil {
+			apierr.WriteError(w, err)
+			return
+		}
+		if !body.DryRun && res.Total > 0 {
+			recordAudit(r, auditSvc, "nodemgt.route.migrate_to_groups", "route", "batch", map[string]any{
+				"total":                     res.Total,
+				"migrated_count":            res.MigratedCount,
+				"shadowed_disabled_count":   res.ShadowedDisabledCount,
+				"skipped_count":             res.SkippedCount,
+				"created_groups_count":      len(res.CreatedGroups),
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, res)
 	}
 }
 
