@@ -233,9 +233,18 @@ func (s *Service) validateAndNormalizeInbound(ctx context.Context, in *InboundIn
 	// Core defaults & locks
 	in.Core = strings.ToLower(strings.TrimSpace(in.Core))
 	if in.Core == "" {
+		tr := strings.ToLower(strings.TrimSpace(in.Transport))
+		sec := strings.ToLower(strings.TrimSpace(in.Security))
+		if tr == "" || tr == "raw" {
+			tr = "tcp"
+		}
 		if in.Protocol == "mtproto" {
 			in.Core = "mtproto"
 		} else if _, isSB := singBoxOnlyProtocols[in.Protocol]; isSB {
+			in.Core = "sing-box"
+		} else if (in.Protocol == "vless" || in.Protocol == "vmess") && tr == "tcp" && sec == "reality" {
+			// Default Reality+TCP to sing-box so sing-box/mihomo/xray clients can all handshake
+			// without hitting Xray's hard X25519MLKEM768 ClientHello requirement.
 			in.Core = "sing-box"
 		} else {
 			in.Core = "xray"
