@@ -758,6 +758,12 @@ func buildSingBoxOutbound(n SubNode) map[string]any {
 	case "trojan", "hysteria2", "anytls":
 		ob["password"] = n.Password
 		if n.Protocol == "hysteria2" {
+			if obfsPass := strings.TrimSpace(n.ObfsPassword); obfsPass != "" {
+				ob["obfs"] = map[string]any{
+					"type":     defaultStr(strings.TrimSpace(n.ObfsType), "salamander"),
+					"password": obfsPass,
+				}
+			}
 			if ranges, _, intervalSec := resolveNodePortHopping(n); len(ranges) > 0 {
 				ob["server_ports"] = georule.FormatPortHoppingColon(ranges)
 				ob["hop_interval"] = fmt.Sprintf("%ds", intervalSec)
