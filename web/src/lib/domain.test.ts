@@ -12,6 +12,7 @@ import {
   DEFAULT_REALITY_SCAN_TARGETS,
   evaluateInboundCapabilities,
   findPortConflict,
+  getDefaultCore,
   getSs2022KeyByteLength,
   hasUsableReportedIp,
   isFirewallCapabilityUnsupported,
@@ -322,6 +323,31 @@ describe('Cross-core route bridging and built-in geo catalog', () => {
     expect(mtp.supportedCores).toEqual(['mtproto']);
     expect(mtp.showSecurityTab).toBe(false);
     expect(mtp.showTransportTab).toBe(false);
+  });
+
+  it('defaults Reality+TCP inbounds to sing-box while keeping XHTTP/gRPC/TLS defaults on Xray', () => {
+    expect(getDefaultCore('vless', 'tcp', 'reality')).toBe('sing-box');
+    expect(getDefaultCore('vmess', 'tcp', 'reality')).toBe('sing-box');
+    expect(getDefaultCore('vless', 'xhttp', 'reality')).toBe('xray');
+    expect(getDefaultCore('vless', 'grpc', 'reality')).toBe('xray');
+    expect(getDefaultCore('vless', 'tcp', 'tls')).toBe('xray');
+
+    const vlessTcpReality = evaluateInboundCapabilities({
+      protocol: 'vless',
+      core: 'sing-box',
+      transport: 'tcp',
+      security: 'reality',
+    });
+    expect(vlessTcpReality.defaultCore).toBe('sing-box');
+    expect(vlessTcpReality.supportedCores).toEqual(['xray', 'sing-box']);
+
+    const vlessXhttpReality = evaluateInboundCapabilities({
+      protocol: 'vless',
+      core: 'xray',
+      transport: 'xhttp',
+      security: 'reality',
+    });
+    expect(vlessXhttpReality.defaultCore).toBe('xray');
   });
 });
 

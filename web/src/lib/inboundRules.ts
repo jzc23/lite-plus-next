@@ -94,11 +94,22 @@ export function getSupportedCores(protocol: ProxyProtocol): readonly ProxyCore[]
   return ['xray', 'sing-box'];
 }
 
-export function getDefaultCore(protocol: ProxyProtocol): ProxyCore {
+export function getDefaultCore(
+  protocol: ProxyProtocol,
+  transport: InboundTransport = 'tcp',
+  security: InboundSecurity = 'none',
+): ProxyCore {
   if (protocol === 'mtproto') {
     return 'mtproto';
   }
   if (protocol === 'anytls' || protocol === 'hysteria2' || protocol === 'tuic') {
+    return 'sing-box';
+  }
+  if (
+    (protocol === 'vless' || protocol === 'vmess') &&
+    transport === 'tcp' &&
+    security === 'reality'
+  ) {
     return 'sing-box';
   }
   return 'xray';
@@ -161,7 +172,7 @@ export function evaluateInboundCapabilities(input: InboundCapabilityInput): Inbo
   const supportedCores = getSupportedCores(input.protocol);
   const core: ProxyCore = supportedCores.includes(input.core)
     ? input.core
-    : getDefaultCore(input.protocol);
+    : getDefaultCore(input.protocol, input.transport, input.security);
   const supportedTransports = getSupportedTransports(input.protocol, core);
   const transport: InboundTransport = supportedTransports.includes(input.transport)
     ? input.transport
@@ -246,7 +257,7 @@ export function evaluateInboundCapabilities(input: InboundCapabilityInput): Inbo
 
   return {
     supportedCores,
-    defaultCore: getDefaultCore(input.protocol),
+    defaultCore: getDefaultCore(input.protocol, transport, security),
     supportedTransports,
     supportedSecurities,
     showTransportTab,

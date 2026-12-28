@@ -346,6 +346,7 @@ func formatClashProxy(n SubNode) string {
 			if n.RealityShortID != "" {
 				sb.WriteString("      short-id: " + yamlQuote(n.RealityShortID) + "\n")
 			}
+			sb.WriteString("      support-x25519mlkem768: true\n")
 		}
 		writeClashTransport(&sb, n)
 	case "vmess":
@@ -419,6 +420,7 @@ func formatClashProxy(n SubNode) string {
 			if n.RealityShortID != "" {
 				sb.WriteString("      short-id: " + yamlQuote(n.RealityShortID) + "\n")
 			}
+			sb.WriteString("      support-x25519mlkem768: true\n")
 		}
 	case "http", "socks":
 		if n.Username != "" {

@@ -41,10 +41,53 @@ func TestCompileMihomoIncludesVlessXHTTP(t *testing.T) {
 		`host: "xh.example.com"`,
 		`mode: "packet-up"`,
 		"reality-opts:",
+		"      support-x25519mlkem768: true\n",
 	} {
 		if !strings.Contains(out.Body, want) {
 			t.Fatalf("mihomo output missing %q:\n%s", want, out.Body)
 		}
+	}
+}
+
+func TestCompileClashRealityOptsIncludesSupportX25519MLKEM768(t *testing.T) {
+	nodes := []sub.SubNode{
+		{
+			Name:             "VLESS-TCP-Reality",
+			Protocol:         "vless",
+			Server:           "edge.example.com",
+			Port:             443,
+			UUID:             "11111111-1111-4111-8111-111111111111",
+			Transport:        "tcp",
+			Security:         "reality",
+			Flow:             "xtls-rprx-vision",
+			SNI:              "www.apple.com",
+			Fingerprint:      "chrome",
+			RealityPublicKey: "pubkey-vless",
+			RealityShortID:   "abcd1234",
+		},
+		{
+			Name:             "AnyTLS-Reality",
+			Protocol:         "anytls",
+			Server:           "edge.example.com",
+			Port:             8443,
+			Password:         "pw-anytls",
+			Transport:        "tcp",
+			Security:         "reality",
+			SNI:              "www.apple.com",
+			Fingerprint:      "chrome",
+			RealityPublicKey: "pubkey-anytls",
+		},
+	}
+
+	out := sub.CompileTarget(sub.TargetMihomo, nodes, "test")
+	if out.NodeCount != 2 {
+		t.Fatalf("expected NodeCount=2, got %d (warnings=%v)", out.NodeCount, out.Warnings)
+	}
+	if got := strings.Count(out.Body, "      support-x25519mlkem768: true\n"); got != 2 {
+		t.Fatalf("expected 2 support-x25519mlkem768: true entries, got %d:\n%s", got, out.Body)
+	}
+	if got := strings.Count(out.Body, "    reality-opts:\n"); got != 2 {
+		t.Fatalf("expected 2 reality-opts blocks, got %d:\n%s", got, out.Body)
 	}
 }
 
