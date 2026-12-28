@@ -15,6 +15,7 @@ import { DatePicker } from '@/components/ui/date-picker';
 import { Input, Label } from '@/components/ui/input';
 import { AppSelect, type SelectOption } from '@/components/ui/select';
 import { SegmentedTabs, UnderlineTabs } from '@/components/ui/tabs';
+import { ApiClientError } from '../api/client';
 import {
   useCalibrateTrafficMutation,
   useDeleteServerMutation,
@@ -281,6 +282,7 @@ export function ServersPage() {
   const [installPlatform, setInstallPlatform] = useState<'linux' | 'docker'>('linux');
   const [installCopied, setInstallCopied] = useState(false);
   const [installCopyErr, setInstallCopyErr] = useState<string | null>(null);
+  const [confirmForceRotate, setConfirmForceRotate] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<unknown>(null);
 
@@ -454,6 +456,7 @@ export function ServersPage() {
       setEditOpen(false);
       if (!draft.uuid && saved.uuid) {
         setInstallUuid(saved.uuid);
+        setConfirmForceRotate(false);
         setInstallRawToken(saved.agent_token ?? null);
         setInstallGraceUntil(saved.previous_token_expires_at ?? null);
         setNotice(`服务器「${draft.name}」已创建，已携带一次性 Agent Token 打开部署命令`);
@@ -502,17 +505,26 @@ export function ServersPage() {
     }
   };
 
-  const handleRotateToken = async () => {
+  const handleRotateToken = async (force = false) => {
     if (!installUuid) return;
     setErrorState(null);
     try {
-      const res = await rotateMutation.mutateAsync(installUuid);
+      const res = await rotateMutation.mutateAsync(
+        force ? { uuid: installUuid, force: true } : installUuid,
+      );
+      setConfirmForceRotate(false);
       setInstallRawToken(res.agent_token ?? null);
       setInstallGraceUntil(res.previous_token_expires_at ?? null);
       setNotice(
-        '已轮换 Agent Token：旧 Token 自动进入 24 小时宽限期，下方命令已自动填入新一次性明文 Token',
+        force || res.replaced_grace
+          ? '已强制重签 Agent Token：上一轮 Token 已转为新的 24 小时宽限 Token，更早的旧 Token 已立即失效'
+          : '已轮换 Agent Token：旧 Token 自动进入 24 小时宽限期，下方命令已自动填入新一次性明文 Token',
       );
     } catch (err) {
+      if (!force && err instanceof ApiClientError && (err.status === 409 || err.code === 'CONFLICT')) {
+        setConfirmForceRotate(true);
+        return;
+      }
       setErrorState(err);
     }
   };
@@ -761,6 +773,7 @@ export function ServersPage() {
                               setInstallUuid(s.uuid);
                               setInstallRawToken(null);
                               setInstallGraceUntil(s.previous_token_expires_at ?? null);
+                              setConfirmForceRotate(false);
                             }}
                           >
                             <Terminal className="h-3 w-3" />
@@ -967,6 +980,7 @@ export function ServersPage() {
                         setInstallUuid(s.uuid);
                         setInstallRawToken(null);
                         setInstallGraceUntil(s.previous_token_expires_at ?? null);
+                        setConfirmForceRotate(false);
                       }}
                     >
                       <Terminal className="h-3.5 w-3.5 shrink-0" />
@@ -1354,13 +1368,14 @@ export function ServersPage() {
           setInstallUuid(null);
           setInstallRawToken(null);
           setInstallGraceUntil(null);
+          setConfirmForceRotate(false);
         }}
         footer={
           <>
             <Button
               variant="outline"
               disabled={rotateMutation.isPending}
-              onClick={() => void handleRotateToken()}
+              onClick={() => void handleRotateToken(false)}
               className="border-[var(--warning)] text-[var(--warning)] hover:bg-[var(--warning)]/10 hover:text-[var(--warning)]"
             >
               <RefreshCw
@@ -1373,6 +1388,7 @@ export function ServersPage() {
                 setInstallUuid(null);
                 setInstallRawToken(null);
                 setInstallGraceUntil(null);
+                setConfirmForceRotate(false);
               }}
             >
               完成
@@ -1467,6 +1483,35 @@ export function ServersPage() {
               </div>
             )}
           </div>
+          {confirmForceRotate && (
+            <div
+              role="alert"
+              className="p-3 rounded-lg soft-warning-box text-[11px] space-y-2.5"
+            >
+              <p className="leading-relaxed">
+                当前服务器仍处于 24 小时宽限期内。若上一轮新 Token 在探针连回前已丢失，可点击下方「确认强制重签」重新签发——<strong>更早的旧 Token 将立即失效</strong>，仅保留上一轮 Token 作为新宽限 Token。
+              </p>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={rotateMutation.isPending}
+                  onClick={() => setConfirmForceRotate(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={rotateMutation.isPending}
+                  onClick={() => void handleRotateToken(true)}
+                  className="border-[var(--warning)] text-[var(--warning)] hover:bg-[var(--warning)]/10 hover:text-[var(--warning)]"
+                >
+                  {rotateMutation.isPending ? '强制重签中...' : '确认强制重签（作废更早旧 Token）'}
+                </Button>
+              </div>
+            </div>
+          )}
           <div className="p-3 rounded-lg soft-success-box text-[11px]">
             安全保证：新部署探针默认 <strong>ssh_whitelist_enabled = OFF</strong>，不会立即锁死 SSH；Agent 沙箱全程非 root 运行且绝不下发任何 Cloudflare API Token。
           </div>

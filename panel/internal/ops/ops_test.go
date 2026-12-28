@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1348,5 +1350,241 @@ func TestServerLiveMetricsEnrichmentAndMonitorProbeScheduler(t *testing.T) {
 	rrViews, _ := env.svc.GetBindingsByTarget(ctx, "return_route")
 	if len(rrViews) != 1 || len(rrViews[0].Bindings) != 1 || rrViews[0].Bindings[0].CurrentRoute != "CN2 GIA" || rrViews[0].Target.ID != rrTarget.ID {
 		t.Fatalf("expected CN2 GIA in return_route bindings, got %+v", rrViews)
+	}
+}
+
+func TestRotateServerTokenForceReRotationAndAudit(t *testing.T) {
+	env := setupOpsTest(t)
+	ctx := context.Background()
+	*env.now = time.Now().UTC()
+
+	res, err := env.svc.CreateServer(ctx, CreateServerRequest{Name: "Force-Rot-Node", Region: "SG"})
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	uuid := res.Server.UUID
+	tok0 := res.AgentToken
+
+	// Normal rotation T0 -> T1
+	rot1, err := env.svc.RotateServerToken(ctx, uuid)
+	if err != nil {
+		t.Fatalf("first rotate: %v", err)
+	}
+	tok1 := rot1.AgentToken
+	if len(tok1) != AgentTokenLength || tok1 == tok0 {
+		t.Fatalf("unexpected T1: %q", tok1)
+	}
+	if rot1.ReplacedGrace {
+		t.Fatalf("expected first rotation ReplacedGrace=false")
+	}
+
+	// Second rotation without force must return 409 CONFLICT
+	_, err = env.svc.RotateServerToken(ctx, uuid)
+	var apiErr *apierr.Error
+	if !errors.As(err, &apiErr) || apiErr.HTTPStatus != http.StatusConflict || apiErr.Code != apierr.CodeConflict {
+		t.Fatalf("expected 409 CONFLICT on second non-force rotate, got %v", err)
+	}
+
+	// Force re-rotation T1 -> T2 (replaces T0 grace slot with T1)
+	rot2, err := env.svc.RotateServerTokenWithOptions(ctx, uuid, true)
+	if err != nil {
+		t.Fatalf("force rotate T1->T2: %v", err)
+	}
+	tok2 := rot2.AgentToken
+	if len(tok2) != AgentTokenLength || tok2 == tok1 || tok2 == tok0 {
+		t.Fatalf("unexpected T2: %q", tok2)
+	}
+	if !rot2.ReplacedGrace {
+		t.Fatalf("expected force rotation ReplacedGrace=true")
+	}
+
+	// Verify real ws.Hub behavior: T0 fails, T1 succeeds (grace), T2 succeeds and clears grace slot.
+	wsSrv := httptest.NewServer(env.hub)
+	defer wsSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+
+	if c0, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok0}},
+	}); err == nil {
+		_ = c0.Close(websocket.StatusNormalClosure, "bye")
+		t.Fatalf("expected superseded grace token T0 to fail WS auth")
+	}
+
+	c1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok1}},
+	})
+	if err != nil {
+		t.Fatalf("expected new grace token T1 to succeed WS auth: %v", err)
+	}
+	_ = c1.Close(websocket.StatusNormalClosure, "bye")
+
+	c2, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + tok2}},
+	})
+	if err != nil {
+		t.Fatalf("expected primary token T2 to succeed WS auth: %v", err)
+	}
+	_ = c2.Close(websocket.StatusNormalClosure, "bye")
+
+	var prevHashAfter string
+	if err := env.store.DB.QueryRow(`SELECT previous_token_hash FROM servers WHERE uuid = ?`, uuid).Scan(&prevHashAfter); err != nil {
+		t.Fatalf("query previous_token_hash: %v", err)
+	}
+	if prevHashAfter != "" {
+		t.Fatalf("expected previous_token_hash cleared after T2 auth, got %q", prevHashAfter)
+	}
+
+	// Full HTTP middleware stack (including PR #10 CSRF middleware).
+	cfg := config.Config{
+		RPID:           "localhost",
+		RPDisplayName:  "Lite-Plus Next",
+		RPOrigins:      []string{"http://localhost:5173"},
+		SessionTTL:     24 * time.Hour,
+		SessionIdleTTL: 4 * time.Hour,
+		StepUpTTL:      10 * time.Minute,
+	}
+	httpSrv := api.NewServer(cfg, env.auth, env.audit, env.hub, env.svc.RegisterRoutes)
+	ts := httptest.NewServer(httpSrv.Handler())
+	defer ts.Close()
+
+	setupBody, _ := json.Marshal(map[string]string{"username": "admin", "password": "StrongPass2026"})
+	resp, err := ts.Client().Post(ts.URL+"/api/v1/install/setup", "application/json", bytes.NewReader(setupBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("install setup failed: resp=%v err=%v", resp, err)
+	}
+	cookie := resp.Cookies()[0]
+	_ = resp.Body.Close()
+
+	srvHTTP, err := env.svc.CreateServer(ctx, CreateServerRequest{Name: "HTTP-Rot-Node", Region: "US"})
+	if err != nil {
+		t.Fatalf("create http server: %v", err)
+	}
+	tokH0 := srvHTTP.AgentToken
+	rotH1, err := env.svc.RotateServerToken(ctx, srvHTTP.Server.UUID)
+	if err != nil {
+		t.Fatalf("initial rotate http server: %v", err)
+	}
+	tokH1 := rotH1.AgentToken
+
+	postRotate := func(query, contentType, body string) (*http.Response, []byte) {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/servers/"+srvHTTP.Server.UUID+"/rotate-token"+query, bodyReader)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		req.AddCookie(cookie)
+		r, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do request %s: %v", query, err)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		return r, raw
+	}
+
+	// 1. No body + ?force=true -> 200 OK
+	r1, b1 := postRotate("?force=true", "", "")
+	if r1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for ?force=true without body, got %d: %s", r1.StatusCode, string(b1))
+	}
+	var out1 RotateTokenResult
+	if err := json.Unmarshal(b1, &out1); err != nil || !out1.ReplacedGrace {
+		t.Fatalf("expected replaced_grace=true in ?force=true response, got %s err=%v", string(b1), err)
+	}
+	tokH2 := out1.AgentToken
+
+	// 2. JSON body {"force":true} -> 200 OK
+	r2, b2 := postRotate("", "application/json", `{"force":true}`)
+	if r2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for body {\"force\":true}, got %d: %s", r2.StatusCode, string(b2))
+	}
+	var out2 RotateTokenResult
+	if err := json.Unmarshal(b2, &out2); err != nil || !out2.ReplacedGrace {
+		t.Fatalf("expected replaced_grace=true in body force response, got %s err=%v", string(b2), err)
+	}
+	tokH3 := out2.AgentToken
+
+	// 3. Invalid JSON type {"force":"yes"} -> 400
+	if r, b := postRotate("", "application/json", `{"force":"yes"}`); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed force type, got %d: %s", r.StatusCode, string(b))
+	}
+
+	// 4. Unknown field {"force":true,"extra":1} -> 400
+	if r, b := postRotate("", "application/json", `{"force":true,"extra":1}`); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown field, got %d: %s", r.StatusCode, string(b))
+	}
+
+	// 5. Invalid query ?force=maybe -> 400
+	if r, b := postRotate("?force=maybe", "", ""); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid query force, got %d: %s", r.StatusCode, string(b))
+	}
+
+	// 6. Conflicting query & body -> 400
+	if r, b := postRotate("?force=false", "application/json", `{"force":true}`); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for conflicting query and body, got %d: %s", r.StatusCode, string(b))
+	}
+
+	// 7. Trailing JSON data -> 400
+	if r, b := postRotate("", "application/json", `{"force":true} {}`); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing JSON data, got %d: %s", r.StatusCode, string(b))
+	}
+
+	// 8. Oversized body (> 4096 bytes) -> 413 Request Entity Too Large
+	oversized := `{"force":true,"pad":"` + strings.Repeat("a", 4100) + `"}`
+	if r, b := postRotate("", "application/json", oversized); r.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d: %s", r.StatusCode, string(b))
+	}
+
+	// Verify audit logs contain force=true, replaced_grace=true, and NEVER plaintext tokens or HMAC hashes.
+	forbidden := make([]string, 0, 8)
+	for _, tok := range []string{tokH0, tokH1, tokH2, tokH3} {
+		h, err := env.keys.HMACToken(crypto.PurposeAgentTokenHMAC, tok)
+		if err != nil {
+			t.Fatalf("hmac token: %v", err)
+		}
+		forbidden = append(forbidden, tok, h)
+	}
+
+	rows, err := env.store.DB.Query(`
+		SELECT detail_json FROM audit_logs
+		WHERE action = 'servers.rotate_token' AND resource_id = ?
+	`, srvHTTP.Server.UUID)
+	if err != nil {
+		t.Fatalf("query audit_logs: %v", err)
+	}
+	defer rows.Close()
+
+	auditCount := 0
+	for rows.Next() {
+		var detailJSON string
+		if err := rows.Scan(&detailJSON); err != nil {
+			t.Fatalf("scan detail_json: %v", err)
+		}
+		auditCount++
+		var detail map[string]any
+		if err := json.Unmarshal([]byte(detailJSON), &detail); err != nil {
+			t.Fatalf("unmarshal detail_json %q: %v", detailJSON, err)
+		}
+		if detail["force"] != true || detail["replaced_grace"] != true {
+			t.Fatalf("expected force=true and replaced_grace=true in audit detail, got %s", detailJSON)
+		}
+		for _, secret := range forbidden {
+			if strings.Contains(detailJSON, secret) {
+				t.Fatalf("audit detail leaked token/hash: %s", detailJSON)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+	if auditCount != 2 {
+		t.Fatalf("expected 2 successful rotate_token audit logs, got %d", auditCount)
 	}
 }

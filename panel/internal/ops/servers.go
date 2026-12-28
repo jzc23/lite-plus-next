@@ -1,11 +1,13 @@
 package ops
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -175,9 +177,10 @@ type UpdateServerRequest struct {
 
 // RotateTokenResult returns the new one-time 22-char Base62 agent token and 24h grace expiry timestamp.
 type RotateTokenResult struct {
-	ServerUUID          string `json:"server_uuid"`
-	AgentToken          string `json:"agent_token"`
-	PreviousGraceUntil  string `json:"previous_grace_until"`
+	ServerUUID         string `json:"server_uuid"`
+	AgentToken         string `json:"agent_token"`
+	PreviousGraceUntil string `json:"previous_grace_until"`
+	ReplacedGrace      bool   `json:"replaced_grace,omitempty"`
 }
 
 // ReorderServersRequest sets explicit server weights atomically.
@@ -832,9 +835,22 @@ func (s *Service) ReorderServers(ctx context.Context, orderedUUIDs []string) err
 // Disallows a second rotation while an existing previous_token_expires_at grace window is still active.
 // Note: ws.Hub.authenticateAgent automatically clears previous_token_hash on first successful auth with the new token.
 func (s *Service) RotateServerToken(ctx context.Context, uuid string) (*RotateTokenResult, error) {
+	return s.RotateServerTokenWithOptions(ctx, uuid, false)
+}
+
+// RotateServerTokenWithOptions performs zero-downtime 24h token rotation inside a transaction.
+// When force is true and a grace window is active, the previous grace token is replaced by the
+// current primary token (immediately invalidating the earlier grace token) and ReplacedGrace is true.
+func (s *Service) RotateServerTokenWithOptions(ctx context.Context, uuid string, force bool) (*RotateTokenResult, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var curHash, prevHash string
 	var prevExp sql.NullString
-	err := s.db.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT token_hash, previous_token_hash, previous_token_expires_at
 		FROM servers
 		WHERE uuid = ?
@@ -847,11 +863,15 @@ func (s *Service) RotateServerToken(ctx context.Context, uuid string) (*RotateTo
 	}
 
 	now := s.now().UTC()
+	graceActive := false
 	if prevHash != "" && prevExp.Valid && prevExp.String != "" {
 		if expTime, parseErr := db.ParseUTC(prevExp.String); parseErr == nil && expTime.After(now) {
-			return nil, apierr.Conflict(apierr.CodeConflict, "token rotation is already in progress within the 24h grace period").
-				WithSuggestion("wait until the agent reconnects with the new token or until the 24h grace window expires")
+			graceActive = true
 		}
+	}
+	if graceActive && !force {
+		return nil, apierr.Conflict(apierr.CodeConflict, "token rotation is already in progress within the 24h grace period").
+			WithSuggestion("if the newly issued token was lost before the agent reconnected, retry with force=true to reissue (this invalidates the earlier grace token immediately)")
 	}
 
 	newRawToken, err := crypto.RandomBase62(AgentTokenLength)
@@ -865,18 +885,32 @@ func (s *Service) RotateServerToken(ctx context.Context, uuid string) (*RotateTo
 
 	graceUntil := db.FormatUTC(now.Add(TokenRotationGrace))
 	nowStr := db.FormatUTC(now)
-	if _, err := s.db.ExecContext(ctx, `
+	updRes, err := tx.ExecContext(ctx, `
 		UPDATE servers
 		SET token_hash = ?, previous_token_hash = ?, previous_token_expires_at = ?, updated_at = ?
-		WHERE uuid = ?
-	`, newHash, curHash, graceUntil, nowStr, uuid); err != nil {
+		WHERE uuid = ? AND token_hash = ?
+	`, newHash, curHash, graceUntil, nowStr, uuid, curHash)
+	if err != nil {
 		return nil, fmt.Errorf("rotate server token: %w", err)
+	}
+	affected, err := updRes.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("rotate server token rows affected: %w", err)
+	}
+	if affected != 1 {
+		return nil, apierr.Conflict(apierr.CodeConflict, "token rotation conflicted with a concurrent update").
+			WithSuggestion("retry the rotation")
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 
 	return &RotateTokenResult{
 		ServerUUID:         uuid,
 		AgentToken:         newRawToken,
 		PreviousGraceUntil: graceUntil,
+		ReplacedGrace:      graceActive,
 	}, nil
 }
 
@@ -1337,12 +1371,72 @@ func (s *Service) handleReorderServers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleRotateServerToken(w http.ResponseWriter, r *http.Request) {
 	uuid := r.PathValue("uuid")
-	res, err := s.RotateServerToken(r.Context(), uuid)
+
+	query := r.URL.Query()
+	queryHasForce := query.Has("force")
+	queryForce := false
+	if queryHasForce {
+		switch strings.ToLower(strings.TrimSpace(query.Get("force"))) {
+		case "true", "1":
+			queryForce = true
+		case "false", "0", "":
+			queryForce = false
+		default:
+			apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid force query parameter"))
+			return
+		}
+	}
+
+	var bodyForce *bool
+	if r.Body != nil {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				apierr.WriteError(w, apierr.New(http.StatusRequestEntityTooLarge, apierr.CodeInvalidArgument, "request body too large"))
+				return
+			}
+			apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "failed to read request body"))
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			var body struct {
+				Force *bool `json:"force"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&body); err != nil {
+				apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
+				return
+			}
+			if err := dec.Decode(&struct{}{}); err != io.EOF {
+				apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "unexpected trailing data in request body"))
+				return
+			}
+			bodyForce = body.Force
+		}
+	}
+
+	if queryHasForce && bodyForce != nil && queryForce != *bodyForce {
+		apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "conflicting force values in query and body"))
+		return
+	}
+
+	force := queryForce
+	if !queryHasForce && bodyForce != nil {
+		force = *bodyForce
+	}
+
+	res, err := s.RotateServerTokenWithOptions(r.Context(), uuid, force)
 	if err != nil {
 		apierr.WriteError(w, err)
 		return
 	}
-	s.recordAudit(r, "servers.rotate_token", "server", uuid, audit.StatusOK, map[string]any{"grace_until": res.PreviousGraceUntil})
+	s.recordAudit(r, "servers.rotate_token", "server", uuid, audit.StatusOK, map[string]any{
+		"grace_until":    res.PreviousGraceUntil,
+		"force":          force,
+		"replaced_grace": res.ReplacedGrace,
+	})
 	apierr.WriteJSON(w, http.StatusOK, res)
 }
 
