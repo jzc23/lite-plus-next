@@ -614,7 +614,8 @@ func buildLatencyBars1H(pts []pingMetricPoint, cutoff1h time.Time) []string {
 }
 
 // SyncPublicProbeToKV pushes probe:live (throttled to probe_push_interval_min, or 5s debounce on stateFlip),
-// probe:history (30m throttle), and probe:meta (on content hash change) to PUBLIC_KV.
+// probe:history (throttled to max(probe_push_interval_min, 6m) to match 2h/20-point 6m buckets within KV free-tier quota),
+// and probe:meta (on content hash change) to PUBLIC_KV.
 func (s *Service) SyncPublicProbeToKV(ctx context.Context, stateFlip bool) (pushedKeys []string, err error) {
 	if s.kv == nil {
 		return nil, nil
@@ -631,13 +632,17 @@ func (s *Service) SyncPublicProbeToKV(ctx context.Context, stateFlip bool) (push
 
 	now := s.now().UTC()
 	liveInterval := time.Duration(intervalMin) * time.Minute
+	histInterval := liveInterval
+	if histInterval < 6*time.Minute {
+		histInterval = 6 * time.Minute
+	}
 	if stateFlip {
 		liveInterval = 5 * time.Second
 	}
 
 	s.mu.Lock()
 	shouldPushLive := s.lastProbeLive.IsZero() || now.Sub(s.lastProbeLive) >= liveInterval
-	shouldPushHist := s.lastProbeHist.IsZero() || now.Sub(s.lastProbeHist) >= 30*time.Minute
+	shouldPushHist := s.lastProbeHist.IsZero() || now.Sub(s.lastProbeHist) >= histInterval
 	metaHashPayload, _ := json.Marshal(struct {
 		SiteTitle     string                   `json:"site_title"`
 		SubPath       string                   `json:"sub_path"`
