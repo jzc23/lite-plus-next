@@ -791,6 +791,8 @@ export interface FirewallRuleItem {
   protocol: 'tcp' | 'udp';
   port: string;
   source: string;
+  source_kind?: 'any' | 'cidr' | 'geoip' | 'geoip_not' | string;
+  source_ref?: string;
   stack: 'v4' | 'v6';
   priority: number;
   enabled: boolean;

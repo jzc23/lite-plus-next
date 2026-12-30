@@ -87,7 +87,13 @@ import {
 } from '@/components/topology/TopologyModals';
 import { TOPOLOGY_NODE_TYPES } from '@/components/topology/TopologyNodes';
 import { Button } from '@/components/ui/button';
-import { SearchableSelect, type ComboboxOption } from '@/components/ui/combobox';
+import { MultiCombobox, SearchableSelect, type ComboboxOption } from '@/components/ui/combobox';
+import {
+  buildFirewallSourceOptions,
+  formatGeoIpCodeLabel,
+  parseFirewallSourceToken,
+  splitSourceTokens,
+} from '@/lib/firewallSources';
 import { LoadingBar } from '@/components/ui/Feedback';
 import { Input } from '@/components/ui/input';
 import { Pill } from '@/components/ui/Pill';
@@ -368,7 +374,8 @@ function TopologyCanvasInner() {
   const [showIp, setShowIp] = useState(true);
   const showIpRef = useRef(showIp);
   showIpRef.current = showIp;
-  const [customIpInput, setCustomIpInput] = useState('');
+  const [ingressRuleTokens, setIngressRuleTokens] = useState<string[]>([]);
+  const [ingressPendingQuery, setIngressPendingQuery] = useState('');
   const [customIpLabel, setCustomIpLabel] = useState('');
   const [spawnedGeoIngresses, setSpawnedGeoIngresses] = useState<SpawnedGeoIngress[]>([]);
   const [spawnedCidrIngresses, setSpawnedCidrIngresses] = useState<SpawnedCidrIngress[]>([]);
@@ -1584,34 +1591,88 @@ function TopologyCanvasInner() {
     toast.success('已按拓扑层级自动重新排版');
   };
 
-  const handleSpawnCidrIngress = () => {
-    const raw = customIpInput.trim();
-    if (!raw) {
-      toast.error('请输入 IP 或 CIDR 网段（如 1.2.3.4 或 203.0.113.0/24）');
+  const firewallIngressOptions = useMemo<ComboboxOption[]>(
+    () => buildFirewallSourceOptions(effectiveSnapshot?.geo_catalog?.geoips),
+    [effectiveSnapshot?.geo_catalog?.geoips],
+  );
+
+  const handleSpawnIngressRules = () => {
+    const combinedTokens = [
+      ...ingressRuleTokens,
+      ...splitSourceTokens(ingressPendingQuery),
+    ];
+    if (combinedTokens.length === 0) {
+      toast.error('请先从下拉框选择 GeoIP 地区，或输入一个或多个 IP / CIDR 网段');
       return;
     }
-    // Auto-append /32 for bare IPv4 or /128 for bare IPv6
-    let cidr = raw;
-    if (!raw.includes('/')) {
-      if (/^(\d{1,3}\.){3}\d{1,3}$/.test(raw)) {
-        cidr = `${raw}/32`;
-      } else if (raw.includes(':')) {
-        cidr = `${raw}/128`;
-      } else {
-        toast.error('IP / CIDR 格式无效，请输入如 1.2.3.4/32 或 203.0.113.0/24');
-        return;
+
+    const existingIds = new Set(rfNodes.map((n) => n.id));
+    const nextGeo: SpawnedGeoIngress[] = [];
+    const nextCidr: SpawnedCidrIngress[] = [];
+    const invalidTokens: string[] = [];
+    let skippedDup = 0;
+
+    for (const rawToken of combinedTokens) {
+      const parsed = parseFirewallSourceToken(rawToken);
+      if (parsed.kind === 'invalid') {
+        invalidTokens.push(rawToken);
+        continue;
       }
+
+      if (parsed.kind === 'geoip' || parsed.kind === 'geoip_not') {
+        const mode: 'include' | 'exclude' = parsed.kind === 'geoip_not' ? 'exclude' : 'include';
+        const id = `ingress:geo:${mode}:${parsed.code}`;
+        if (existingIds.has(id) || nextGeo.some((g) => g.id === id)) {
+          skippedDup += 1;
+          continue;
+        }
+        existingIds.add(id);
+        const desc = formatGeoIpCodeLabel(parsed.code, effectiveSnapshot?.geo_catalog?.geoips);
+        const label =
+          customIpLabel.trim() && combinedTokens.length === 1
+            ? customIpLabel.trim()
+            : mode === 'exclude'
+              ? `排除 ${desc}`
+              : `仅放行 ${desc}`;
+        nextGeo.push({ id, mode, code: parsed.code, label });
+        continue;
+      }
+
+      const id = `ingress:cidr:${parsed.cidr}`;
+      if (existingIds.has(id) || nextCidr.some((c) => c.id === id)) {
+        skippedDup += 1;
+        continue;
+      }
+      existingIds.add(id);
+      const label = customIpLabel.trim()
+        ? combinedTokens.length > 1
+          ? `${customIpLabel.trim()} · ${parsed.cidr}`
+          : customIpLabel.trim()
+        : `IP 白名单 · ${parsed.cidr}`;
+      nextCidr.push({ id, cidr: parsed.cidr, label });
     }
-    const id = `ingress:cidr:${cidr}`;
-    if (rfNodes.some((n) => n.id === id)) {
-      toast.info(`画布上已存在 IP 规则入口 ${cidr}`);
-      return;
+
+    if (invalidTokens.length > 0) {
+      toast.error(`以下格式无效，已跳过：${invalidTokens.join('、')}`);
     }
-    const label = customIpLabel.trim() || `IP 白名单 · ${cidr}`;
-    setSpawnedCidrIngresses((prev) => [...prev, { id, cidr, label }]);
-    setCustomIpInput('');
-    setCustomIpLabel('');
-    toast.success(`已添加 IP 规则入口「${label}」（拖线至右侧服务器端口即可放行）`);
+    if (nextGeo.length > 0) {
+      setSpawnedGeoIngresses((prev) => [...prev, ...nextGeo]);
+    }
+    if (nextCidr.length > 0) {
+      setSpawnedCidrIngresses((prev) => [...prev, ...nextCidr]);
+    }
+
+    const totalAdded = nextGeo.length + nextCidr.length;
+    if (totalAdded > 0) {
+      setIngressRuleTokens([]);
+      setIngressPendingQuery('');
+      setCustomIpLabel('');
+      toast.success(
+        `已添加 ${totalAdded} 个防火墙放行入口到画布${skippedDup > 0 ? `（跳过 ${skippedDup} 个重复项）` : ''}，拖线至服务器端口即可生效`,
+      );
+    } else if (skippedDup > 0 && invalidTokens.length === 0) {
+      toast.info('所选规则入口均已在画布上');
+    }
   };
 
   const handleSaveRouteGroup = (groupId: string | undefined, input: RouteGroupInput) => {
@@ -1886,37 +1947,51 @@ function TopologyCanvasInner() {
                 </Pill>
               </div>
 
-              {/* 2. Allow By Custom IP / CIDR Rule */}
+              {/* 2. Allow By GeoIP / Multi-IP / Multi-CIDR Rule */}
               <div className="rounded-lg border border-[var(--topo-border)] bg-[var(--topo-surface)] p-2.5 space-y-2">
                 <div className="text-[11px] font-semibold text-cyan-600 dark:text-cyan-400">
-                  按 IP / CIDR 规则放行
+                  按 GeoIP / 多 IP / 多网段放行
                 </div>
-                <Input
-                  value={customIpInput}
-                  onChange={(e) => setCustomIpInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSpawnCidrIngress();
-                  }}
-                  placeholder="IP 或网段，如 203.0.113.0/24"
-                  className="h-7.5 font-mono text-[11px]"
+                <MultiCombobox
+                  values={ingressRuleTokens}
+                  onChange={setIngressRuleTokens}
+                  inputValue={ingressPendingQuery}
+                  onInputValueChange={setIngressPendingQuery}
+                  options={firewallIngressOptions}
+                  creatable
+                  openOnFocus={false}
+                  commitOnBlur
+                  createLabelPrefix="添加 IP / 网段"
+                  mono
+                  placeholder="输入多个 IP/网段，或点右侧 ▼ 选 GeoIP"
+                  footerHint="可同时混选 GeoIP（如 geoip:cn）与多个 IP/网段（逗号或回车分隔）"
+                  ariaLabel="选择 GeoIP 或输入多个 IP/网段"
                 />
                 <Input
                   value={customIpLabel}
                   onChange={(e) => setCustomIpLabel(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleSpawnCidrIngress();
+                    if (e.key === 'Enter') handleSpawnIngressRules();
                   }}
-                  placeholder="备注名称（可选，如公司 IP）"
+                  placeholder="备注名称（可选，如公司 IP 组）"
                   className="h-7.5 text-[11px]"
                 />
                 <Button
                   size="xs"
                   variant="outline"
                   className="w-full"
-                  onClick={handleSpawnCidrIngress}
-                  disabled={!customIpInput.trim()}
+                  onClick={handleSpawnIngressRules}
+                  disabled={
+                    ingressRuleTokens.length === 0 && ingressPendingQuery.trim().length === 0
+                  }
                 >
-                  <Plus className="h-3 w-3 text-cyan-500" /> 添加 IP 规则入口到画布
+                  <Plus className="h-3 w-3 text-cyan-500" />
+                  <span>
+                    添加到画布
+                    {ingressRuleTokens.length + splitSourceTokens(ingressPendingQuery).length > 0
+                      ? `（${ingressRuleTokens.length + splitSourceTokens(ingressPendingQuery).length} 项）`
+                      : ''}
+                  </span>
                 </Button>
               </div>
             </section>

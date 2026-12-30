@@ -27,6 +27,7 @@ import {
   useDeleteProtectionGroupMutation,
   useDeleteSshWhitelistMutation,
   useFirewallNode,
+  useGeoDataConfig,
   useLeaveProtectionGroupMutation,
   useProtectionBans,
   useProtectionConfig,
@@ -49,6 +50,7 @@ import type {
 } from '@/api/types';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { MultiCombobox } from '@/components/ui/combobox';
 import { confirmAction } from '@/components/ui/confirm-dialog';
 import { SegmentedTabs } from '@/components/ui/tabs';
 import {
@@ -69,6 +71,12 @@ import { Pill } from '@/components/ui/Pill';
 import { AppSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/Switch';
 import { formatDateTime, generateUuidV4 } from '@/lib/format';
+import {
+  buildFirewallSourceOptions,
+  formatFirewallRuleSourceDisplay,
+  parseFirewallSourceToken,
+  splitSourceTokens,
+} from '@/lib/firewallSources';
 
 const NUMBER_INPUT_CLASS =
   'flex h-8 w-full rounded-md border border-input bg-card px-2.5 py-1.5 text-xs font-mono text-foreground shadow-sm transition-colors placeholder:text-muted-foreground hover:border-foreground/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:bg-muted/60 disabled:text-muted-foreground disabled:opacity-70';
@@ -81,7 +89,7 @@ interface ManualRuleDraft {
   action: 'allow' | 'deny';
   protocol: 'tcp' | 'udp' | 'both';
   port: string;
-  source: string;
+  sources: string[];
   stack: 'v4' | 'v6' | 'dual';
   priority: number;
   comment: string;
@@ -92,7 +100,7 @@ const EMPTY_RULE: ManualRuleDraft = {
   action: 'allow',
   protocol: 'tcp',
   port: '443',
-  source: '',
+  sources: [],
   stack: 'dual',
   priority: 100,
   comment: '',
@@ -116,13 +124,26 @@ function parserLabel(parser: string): string {
 export function FirewallPage() {
   const navigate = useNavigate();
   const serversQuery = useServers();
+  const geoConfigQuery = useGeoDataConfig();
   const servers = useMemo(() => serversQuery.data ?? [], [serversQuery.data]);
+  const geoIpCatalogLite = useMemo(
+    () =>
+      (geoConfigQuery.data?.catalog ?? [])
+        .filter((g) => g.kind === 'geoip')
+        .map((g) => ({ code: g.code, description: g.label, category: g.category })),
+    [geoConfigQuery.data?.catalog],
+  );
+  const firewallSourceOptions = useMemo(
+    () => buildFirewallSourceOptions(geoIpCatalogLite),
+    [geoIpCatalogLite],
+  );
 
   const [tab, setTab] = useState<FwTab>('rules');
   const [selectedNodeUuid, setSelectedNodeUuid] = useState<string>('');
   const [originFilter, setOriginFilter] = useState<'all' | 'inbound' | 'outbound' | 'manual'>('all');
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [ruleDraft, setRuleDraft] = useState<ManualRuleDraft>(EMPTY_RULE);
+  const [ruleSourcePending, setRuleSourcePending] = useState('');
 
   // Tab 2 SSH Whitelist, Temp Open & CF 2FA Knock Modal state
   const [newCidr, setNewCidr] = useState('');
@@ -304,25 +325,95 @@ export function FirewallPage() {
     if (!targetNode) return;
     setErrorState(null);
     setNotice(null);
+
+    const rawSources = [
+      ...ruleDraft.sources.map((s) => s.trim()).filter(Boolean),
+      ...splitSourceTokens(ruleSourcePending),
+    ];
+    // Deduplicate case-insensitively before validation
+    const dedupedSources: string[] = [];
+    const seenLower = new Set<string>();
+    for (const s of rawSources) {
+      const k = s.toLowerCase();
+      if (!seenLower.has(k)) {
+        seenLower.add(k);
+        dedupedSources.push(s);
+      }
+    }
+    if (ruleDraft.id && dedupedSources.length > 1) {
+      setErrorState(new Error('编辑单条规则时仅支持 1 个来源（新建规则支持一次添加多个 IP / 网段 / GeoIP）'));
+      return;
+    }
+
+    const parsedItems = dedupedSources.map((s) => parseFirewallSourceToken(s));
+    const invalid = parsedItems.filter((p) => p.kind === 'invalid');
+    if (invalid.length > 0) {
+      setErrorState(
+        new Error(
+          `源地址格式无效：${invalid.map((i) => (i.kind === 'invalid' ? i.raw : '')).join('、')}（支持 geoip:cn、!geoip:cn、IPv4/IPv6 或 CIDR）`,
+        ),
+      );
+      return;
+    }
+
     try {
-      await upsertRuleMutation.mutateAsync({
-        id: ruleDraft.id,
-        node_uuid: targetNode,
-        origin: 'web',
-        action: ruleDraft.action,
-        protocol: ruleDraft.protocol,
-        port: (ruleDraft.port ?? '').trim(),
-        source: (ruleDraft.source ?? '').trim(),
-        stack: ruleDraft.stack,
-        priority: ruleDraft.priority,
-        enabled: true,
-        comment: (ruleDraft.comment ?? '').trim(),
-      });
+      if (parsedItems.length === 0) {
+        await upsertRuleMutation.mutateAsync({
+          id: ruleDraft.id,
+          node_uuid: targetNode,
+          origin: 'web',
+          action: ruleDraft.action,
+          protocol: ruleDraft.protocol,
+          port: (ruleDraft.port ?? '').trim(),
+          source: '',
+          source_kind: 'any',
+          source_ref: '',
+          stack: ruleDraft.stack,
+          priority: ruleDraft.priority,
+          enabled: true,
+          comment: (ruleDraft.comment ?? '').trim(),
+        });
+      } else {
+        for (const item of parsedItems) {
+          if (item.kind === 'invalid') continue;
+          const payload =
+            item.kind === 'cidr'
+              ? {
+                  source: item.cidr,
+                  source_kind: 'cidr' as const,
+                  source_ref: '',
+                  stack: item.stack,
+                }
+              : {
+                  source: item.normalized,
+                  source_kind: item.kind,
+                  source_ref: item.code,
+                  stack: ruleDraft.stack,
+                };
+          await upsertRuleMutation.mutateAsync({
+            id: ruleDraft.id,
+            node_uuid: targetNode,
+            origin: 'web',
+            action: ruleDraft.action,
+            protocol: ruleDraft.protocol,
+            port: (ruleDraft.port ?? '').trim(),
+            ...payload,
+            priority: ruleDraft.priority,
+            enabled: true,
+            comment: (ruleDraft.comment ?? '').trim(),
+          });
+        }
+      }
       if (targetNode !== activeNodeUuid) {
         setSelectedNodeUuid(targetNode);
       }
       setRuleModalOpen(false);
-      setNotice('手动防火墙规则已保存并同步下发');
+      setRuleSourcePending('');
+      setNotice(
+        parsedItems.length > 1
+          ? `已批量保存并下发 ${parsedItems.length} 条防火墙规则`
+          : '手动防火墙规则已保存并同步下发',
+      );
     } catch (err) {
       setErrorState(err);
     }
@@ -595,23 +686,34 @@ export function FirewallPage() {
   };
 
   const handleAddWhitelist = async () => {
-    const cidr = newCidr.trim();
-    if (!cidr) return;
+    const tokens = splitSourceTokens(newCidr);
+    if (tokens.length === 0) return;
     setErrorState(null);
+    const parsed = tokens.map((t) => parseFirewallSourceToken(t));
+    const invalid = parsed.filter((p) => p.kind !== 'cidr');
+    if (invalid.length > 0) {
+      setErrorState(
+        new Error('SSH 白名单仅支持合法的 IPv4/IPv6 或 CIDR 网段（多个请用逗号分隔，不支持 GeoIP）'),
+      );
+      return;
+    }
     const isGlobal = newWlScope === 'global';
+    const cidrs = parsed.map((p) => (p.kind === 'cidr' ? p.cidr : ''));
     try {
-      await addSshWlMutation.mutateAsync({
-        scope: isGlobal ? 'global' : 'node',
-        node_uuid: isGlobal ? null : newWlScope,
-        cidr,
-        note: newNote.trim(),
-      });
+      for (const cidr of cidrs) {
+        await addSshWlMutation.mutateAsync({
+          scope: isGlobal ? 'global' : 'node',
+          node_uuid: isGlobal ? null : newWlScope,
+          cidr,
+          note: newNote.trim(),
+        });
+      }
       setNewCidr('');
       setNewNote('');
       setNotice(
         isGlobal
-          ? `已添加全局可信 SSH IP/CIDR：${cidr}`
-          : `已为节点「${serverNameMap.get(newWlScope) || newWlScope}」添加 SSH 白名单：${cidr}`,
+          ? `已添加全局可信 SSH IP/CIDR（${cidrs.length} 条）：${cidrs.join(', ')}`
+          : `已为节点「${serverNameMap.get(newWlScope) || newWlScope}」添加 SSH 白名单（${cidrs.length} 条）：${cidrs.join(', ')}`,
       );
     } catch (err) {
       setErrorState(err);
@@ -718,17 +820,24 @@ export function FirewallPage() {
   };
 
   const openEditRule = (r: FirewallRuleItem) => {
+    const existingSource =
+      r.source_kind === 'geoip' && r.source_ref
+        ? `geoip:${r.source_ref}`
+        : r.source_kind === 'geoip_not' && r.source_ref
+          ? `!geoip:${r.source_ref}`
+          : r.source?.trim() || '';
     setRuleDraft({
       id: r.id,
       node_uuid: r.node_uuid,
       action: r.action,
       protocol: r.protocol,
       port: r.port,
-      source: r.source,
+      sources: existingSource && existingSource !== '0.0.0.0/0' && existingSource !== '::/0' ? [existingSource] : [],
       stack: r.stack,
       priority: r.priority,
       comment: r.comment,
     });
+    setRuleSourcePending('');
     setRuleModalOpen(true);
   };
 
@@ -810,6 +919,7 @@ export function FirewallPage() {
                   className="w-full sm:w-auto justify-center"
                   onClick={() => {
                     setRuleDraft({ ...EMPTY_RULE, node_uuid: activeNodeUuid ?? '' });
+                    setRuleSourcePending('');
                     setRuleModalOpen(true);
                   }}
                 >
@@ -972,7 +1082,15 @@ export function FirewallPage() {
                             {r.protocol.toUpperCase()} :{r.port} · IP{r.stack}
                           </TableCell>
                           <TableCell className="px-4">
-                            <span className="font-mono">{r.source || '0.0.0.0/0 (全部)'}</span>
+                            {(() => {
+                              const srcDisp = formatFirewallRuleSourceDisplay(r, geoIpCatalogLite);
+                              return (
+                                <span className="inline-flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono">{srcDisp.text}</span>
+                                  {srcDisp.badge && <Pill variant="primary">{srcDisp.badge}</Pill>}
+                                </span>
+                              );
+                            })()}
                             {isDenyOthers && (
                               <Pill variant="warning" className="ml-1.5">
                                 [deny-others]
@@ -1121,9 +1239,15 @@ export function FirewallPage() {
                       <div className="p-2.5 rounded-lg bg-muted/40 border border-border/70 space-y-1 text-[11px]">
                         <div className="flex items-start gap-1.5">
                           <span className="text-muted-foreground shrink-0">源 IP:</span>
-                          <span className="font-mono text-foreground break-all">
-                            {r.source || '0.0.0.0/0 (全部)'}
-                          </span>
+                          {(() => {
+                            const srcDisp = formatFirewallRuleSourceDisplay(r, geoIpCatalogLite);
+                            return (
+                              <span className="inline-flex flex-wrap items-center gap-1 font-mono text-foreground break-all">
+                                <span>{srcDisp.text}</span>
+                                {srcDisp.badge && <Pill variant="primary">{srcDisp.badge}</Pill>}
+                              </span>
+                            );
+                          })()}
                         </div>
                         {r.comment && (
                           <div className="text-muted-foreground break-words">{r.comment}</div>
@@ -1331,8 +1455,8 @@ export function FirewallPage() {
                   type="text"
                   value={newCidr}
                   onChange={(e) => setNewCidr(e.target.value)}
-                  placeholder="IP 或 CIDR（如 203.0.113.5/32）"
-                  className="w-full sm:w-56 font-mono"
+                  placeholder="多个 IP/CIDR 用逗号分隔（如 1.2.3.4, 203.0.113.0/24）"
+                  className="w-full sm:w-72 font-mono"
                 />
                 <Input
                   type="text"
@@ -2922,13 +3046,32 @@ export function FirewallPage() {
             </div>
           </div>
           <div className="space-y-1.5">
-            <Label>源 IP / CIDR（留空表示全公网；填写 CIDR 时请选单栈 v4/v6）</Label>
-            <Input
-              type="text"
-              value={ruleDraft.source}
-              onChange={(e) => setRuleDraft({ ...ruleDraft, source: e.target.value })}
-              placeholder="203.0.113.0/24"
-              className="font-mono"
+            <Label>
+              源 GeoIP / IP / CIDR（留空表示全公网；支持下拉选 GeoIP 或一次输入多个 IP/网段）
+            </Label>
+            <MultiCombobox
+              values={ruleDraft.sources}
+              onChange={(next) =>
+                setRuleDraft({
+                  ...ruleDraft,
+                  sources: ruleDraft.id ? next.slice(-1) : next,
+                })
+              }
+              inputValue={ruleSourcePending}
+              onInputValueChange={setRuleSourcePending}
+              options={firewallSourceOptions}
+              creatable
+              openOnFocus={false}
+              commitOnBlur
+              createLabelPrefix="添加 IP / 网段"
+              mono
+              placeholder="输入多个 IP/网段，或点右侧 ▼ 选 GeoIP"
+              footerHint={
+                ruleDraft.id
+                  ? '编辑模式保留单条来源；留空代表全公网放行'
+                  : '新建模式支持同时混选多个 GeoIP 与多个 IP/网段（逗号或回车分隔，自动按条生成）'
+              }
+              ariaLabel="选择源 GeoIP 或输入多个 IP/网段"
             />
           </div>
           <div className="space-y-1.5">
