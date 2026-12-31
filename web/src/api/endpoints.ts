@@ -6,6 +6,8 @@ import type { components } from './generated/schema';
 import type {
   AiToolDefinition,
   AlertEventItem,
+  BatchUpgradeServersRequest,
+  BatchUpgradeServersResponse,
   BillingRecordItem,
   CertItem,
   CfCredentialItem,
@@ -61,6 +63,8 @@ import type {
   TopologyLayout,
   TopologyOperation,
   TracerouteProbeResult,
+  TriggerServerUpgradeRequest,
+  TriggerServerUpgradeResponse,
   VirtualInboundItem,
 } from './types';
 
@@ -586,6 +590,33 @@ export function useDetectServerRegionsMutation() {
         '/api/v1/servers/detect-regions',
         { method: 'POST' },
       ),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+  });
+}
+
+export function useTriggerServerUpgradeMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ uuid, ...body }: TriggerServerUpgradeRequest) =>
+      apiRequest<TriggerServerUpgradeResponse>(
+        `/api/v1/servers/${encodeURIComponent(uuid)}/upgrade`,
+        {
+          method: 'POST',
+          body,
+        },
+      ),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+  });
+}
+
+export function useBatchUpgradeServersMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: BatchUpgradeServersRequest) =>
+      apiRequest<BatchUpgradeServersResponse>('/api/v1/servers/upgrade-batch', {
+        method: 'POST',
+        body,
+      }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
   });
 }
