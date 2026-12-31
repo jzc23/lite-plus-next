@@ -157,7 +157,7 @@ func ValidateSnapshot(p wsproto.ProxyConfigApplyPayload) error {
 		}
 		inboundCore[inb.Tag] = core
 
-		l4Protos := inboundL4Protos(proto, inb.Settings)
+		l4Protos := inboundL4Protos(proto, inb.Transport, inb.Settings)
 		stacks := expandStacks(inb.Stack)
 		for _, l4 := range l4Protos {
 			for _, st := range stacks {
@@ -220,7 +220,7 @@ func effectiveCore(inb wsproto.ProxyInboundSpec) string {
 
 func isSingBoxOnlyInboundProtocol(proto string) bool {
 	switch proto {
-	case "hysteria2", "tuic", "anytls":
+	case "hysteria2", "tuic", "anytls", "naive":
 		return true
 	default:
 		return false
@@ -528,7 +528,7 @@ func validateInboundProtocol(inb wsproto.ProxyInboundSpec, core, proto string) e
 		return apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid port %d for inbound %q", inb.Port, inb.Tag))
 	}
 	switch proto {
-	case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "http", "socks", "mtproto":
+	case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "naive", "http", "socks", "mtproto":
 	default:
 		return apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("unsupported protocol %q", proto))
 	}
@@ -560,10 +560,15 @@ func validateInboundProtocol(inb wsproto.ProxyInboundSpec, core, proto string) e
 	return nil
 }
 
-func inboundL4Protos(proto string, settings map[string]any) []string {
+func inboundL4Protos(proto, transport string, settings map[string]any) []string {
 	switch proto {
 	case "hysteria2", "tuic":
 		return []string{"udp"}
+	case "naive":
+		if strings.EqualFold(strings.TrimSpace(transport), "quic") {
+			return []string{"tcp", "udp"}
+		}
+		return []string{"tcp"}
 	case "shadowsocks":
 		netw := strings.ToLower(strSetting(settings, "ss_network"))
 		switch netw {
@@ -901,6 +906,26 @@ func compileSingBoxInbound(inb wsproto.ProxyInboundSpec, tag, listenAddr string,
 		}
 		if hb := strSetting(inb.Settings, "heartbeat"); hb != "" {
 			m["heartbeat"] = hb
+		}
+		applySingBoxTLS(m, inb, opts, true)
+
+	case "naive":
+		users := make([]map[string]any, 0, len(inb.Credentials))
+		for _, c := range inb.Credentials {
+			users = append(users, map[string]any{"username": c.AuthUser, "password": c.Password})
+		}
+		m["users"] = users
+		if strings.EqualFold(strings.TrimSpace(inb.Transport), "quic") {
+			if cc := strSetting(inb.Settings, "congestion_control"); cc != "" {
+				m["quic_congestion_control"] = cc
+			} else {
+				m["quic_congestion_control"] = "bbr"
+			}
+		} else {
+			m["network"] = "tcp"
+		}
+		if masq := strSetting(inb.Settings, "masquerade"); masq != "" {
+			m["masquerade"] = masq
 		}
 		applySingBoxTLS(m, inb, opts, true)
 

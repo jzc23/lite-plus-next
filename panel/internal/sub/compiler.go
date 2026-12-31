@@ -167,6 +167,9 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 	}
 	switch target {
 	case TargetSurge, TargetSurgeMac:
+		if n.Protocol == "naive" {
+			return "Surge does not support NaiveProxy"
+		}
 		if n.Protocol == "anytls" && n.Security == "reality" {
 			return "Surge does not support AnyTLS+REALITY"
 		}
@@ -181,7 +184,7 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 		}
 	case TargetClash:
 		switch n.Protocol {
-		case "vless", "hysteria2", "tuic", "anytls":
+		case "vless", "hysteria2", "tuic", "anytls", "naive":
 			return "Classic Clash does not support " + n.Protocol
 		}
 		if n.Security == "reality" {
@@ -191,6 +194,9 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 			return "Classic Clash does not support xhttp"
 		}
 	case TargetStash:
+		if n.Protocol == "naive" {
+			return "Stash does not support NaiveProxy"
+		}
 		if n.Protocol == "anytls" && n.Security == "reality" {
 			return "Stash does not support AnyTLS+REALITY"
 		}
@@ -198,6 +204,9 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 			return "Stash does not support xhttp"
 		}
 	case TargetLoon:
+		if n.Protocol == "naive" {
+			return "Loon does not support NaiveProxy"
+		}
 		if n.Protocol == "anytls" && n.Security == "reality" {
 			return "Loon does not support AnyTLS+REALITY"
 		}
@@ -421,6 +430,22 @@ func formatClashProxy(n SubNode) string {
 				sb.WriteString("      short-id: " + yamlQuote(n.RealityShortID) + "\n")
 			}
 			sb.WriteString("      support-x25519mlkem768: true\n")
+		}
+	case "naive":
+		sb.WriteString("    username: " + yamlQuote(n.Username) + "\n")
+		sb.WriteString("    password: " + yamlQuote(n.Password) + "\n")
+		sb.WriteString("    udp-over-tcp: true\n")
+		if n.SNI != "" {
+			sb.WriteString("    sni: " + yamlQuote(n.SNI) + "\n")
+		}
+		if strings.EqualFold(strings.TrimSpace(n.Transport), "quic") {
+			sb.WriteString("    quic: true\n")
+			if n.CongestionCtrl != "" {
+				sb.WriteString("    quic-congestion-control: " + yamlQuote(n.CongestionCtrl) + "\n")
+			}
+		}
+		if n.Insecure {
+			sb.WriteString("    skip-cert-verify: true\n")
 		}
 	case "http", "socks":
 		if n.Username != "" {
@@ -822,6 +847,16 @@ func buildSingBoxOutbound(n SubNode) map[string]any {
 	case "shadowsocks":
 		ob["method"] = defaultStr(n.Method, "2022-blake3-aes-128-gcm")
 		ob["password"] = n.Password
+	case "naive":
+		ob["username"] = n.Username
+		ob["password"] = n.Password
+		ob["udp_over_tcp"] = map[string]any{"enabled": true}
+		if strings.EqualFold(strings.TrimSpace(n.Transport), "quic") {
+			ob["quic"] = true
+			if n.CongestionCtrl != "" {
+				ob["quic_congestion_control"] = n.CongestionCtrl
+			}
+		}
 	case "http", "socks":
 		if n.Username != "" {
 			ob["username"] = n.Username
@@ -1048,6 +1083,18 @@ func FormatNodeShareURI(n SubNode) string {
 			q.Set("keepalive", n.AnyTLSKeepalive)
 		}
 		return fmt.Sprintf("anytls://%s@%s?%s#%s", url.QueryEscape(n.Password), hostPort, q.Encode(), frag)
+
+	case "naive":
+		scheme := "naive+https"
+		if strings.EqualFold(strings.TrimSpace(n.Transport), "quic") {
+			scheme = "naive+quic"
+		}
+		q := url.Values{}
+		q.Set("padding", "1")
+		if n.SNI != "" && !strings.EqualFold(n.SNI, n.Server) {
+			q.Set("sni", n.SNI)
+		}
+		return fmt.Sprintf("%s://%s:%s@%s?%s#%s", scheme, url.QueryEscape(n.Username), url.QueryEscape(n.Password), hostPort, q.Encode(), frag)
 
 	case "http":
 		scheme := "http"

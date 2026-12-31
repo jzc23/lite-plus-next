@@ -390,6 +390,13 @@ func (s *Service) collectUserNodes(ctx context.Context, userID string) ([]SubNod
 			if (protocol == "vless" || protocol == "vmess") && nodeUUID == "" {
 				nodeUUID = plainSecret
 			}
+			if protocol == "naive" {
+				if vid.Valid {
+					staticUser = fmt.Sprintf("%s@v%d", userID, vid.Int64)
+				} else {
+					staticUser = userID
+				}
+			}
 		}
 
 		if protocol == "mtproto" {

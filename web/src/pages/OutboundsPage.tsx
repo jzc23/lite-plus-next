@@ -56,6 +56,7 @@ function formatProtocolCore(o: OutboundItem): { proto: string; core: string } {
     vmess: 'VMess',
     trojan: 'Trojan',
     anytls: 'AnyTLS',
+    naive: 'NaiveProxy',
     hysteria2: 'Hysteria2',
     tuic: 'TUIC',
     socks: 'SOCKS5',

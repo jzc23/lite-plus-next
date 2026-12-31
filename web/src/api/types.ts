@@ -147,7 +147,7 @@ export interface InboundSettings {
   obfs_password?: string;
   port_hopping_ports?: string;
   hop_interval_sec?: number;
-  congestion_control?: 'bbr' | 'cubic' | 'new_reno';
+  congestion_control?: 'bbr' | 'cubic' | 'new_reno' | 'reno';
   zero_rtt_handshake?: boolean;
   heartbeat?: string;
   allow_transparent?: boolean;

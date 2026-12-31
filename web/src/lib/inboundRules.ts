@@ -11,6 +11,7 @@ export type ProxyProtocol =
   | 'hysteria2'
   | 'tuic'
   | 'anytls'
+  | 'naive'
   | 'http'
   | 'socks'
   | 'mtproto';
@@ -46,6 +47,7 @@ export const ALL_PROTOCOLS: readonly ProxyProtocol[] = [
   'vmess',
   'trojan',
   'anytls',
+  'naive',
   'shadowsocks',
   'hysteria2',
   'tuic',
@@ -72,6 +74,9 @@ export const UTLS_FINGERPRINTS = [
 export const TUIC_CONGESTION_CONTROLS = ['bbr', 'cubic', 'new_reno'] as const;
 export type TuicCongestionControl = (typeof TUIC_CONGESTION_CONTROLS)[number];
 
+export const NAIVE_CONGESTION_CONTROLS = ['bbr', 'cubic', 'reno'] as const;
+export type NaiveCongestionControl = (typeof NAIVE_CONGESTION_CONTROLS)[number];
+
 export const HYSTERIA2_OBFS_TYPES = ['', 'salamander'] as const;
 export type Hysteria2ObfsType = (typeof HYSTERIA2_OBFS_TYPES)[number];
 
@@ -88,7 +93,7 @@ export function getSupportedCores(protocol: ProxyProtocol): readonly ProxyCore[]
   if (protocol === 'mtproto') {
     return ['mtproto'];
   }
-  if (protocol === 'anytls' || protocol === 'hysteria2' || protocol === 'tuic') {
+  if (protocol === 'anytls' || protocol === 'hysteria2' || protocol === 'tuic' || protocol === 'naive') {
     return ['sing-box'];
   }
   return ['xray', 'sing-box'];
@@ -102,7 +107,7 @@ export function getDefaultCore(
   if (protocol === 'mtproto') {
     return 'mtproto';
   }
-  if (protocol === 'anytls' || protocol === 'hysteria2' || protocol === 'tuic') {
+  if (protocol === 'anytls' || protocol === 'hysteria2' || protocol === 'tuic' || protocol === 'naive') {
     return 'sing-box';
   }
   if (
@@ -127,6 +132,9 @@ export function getSupportedTransports(
   if (protocol === 'hysteria2' || protocol === 'tuic') {
     return ['quic'];
   }
+  if (protocol === 'naive') {
+    return ['tcp', 'quic'];
+  }
   return ['tcp'];
 }
 
@@ -148,6 +156,7 @@ export function getSupportedSecurities(
       return ['tls', 'reality'];
     case 'hysteria2':
     case 'tuic':
+    case 'naive':
       return ['tls'];
     case 'http':
       return ['none', 'tls'];
@@ -200,7 +209,7 @@ export function evaluateInboundCapabilities(input: InboundCapabilityInput): Inbo
 
   // Dual loopback fallback matrix (Spec B2):
   // - 127.0.0.1:8443 HTTPS: AnyTLS+REALITY, VLESS+REALITY, VMess+REALITY
-  // - 127.0.0.1:8080 HTTP:  Trojan+TLS, Xray VLESS+TLS, Hysteria2
+  // - 127.0.0.1:8080 HTTP:  Trojan+TLS, Xray VLESS+TLS, Hysteria2, NaiveProxy
   // - Forbidden: AnyTLS+TLS, sing-box VLESS+TLS, VMess+TLS, TUIC, SS, HTTP, SOCKS
   let fallbackMode: 'none' | 'https_8443' | 'http_8080' = 'none';
   if (
@@ -211,7 +220,8 @@ export function evaluateInboundCapabilities(input: InboundCapabilityInput): Inbo
   } else if (
     (input.protocol === 'trojan' && security === 'tls') ||
     (input.protocol === 'vless' && security === 'tls' && core === 'xray') ||
-    input.protocol === 'hysteria2'
+    input.protocol === 'hysteria2' ||
+    input.protocol === 'naive'
   ) {
     fallbackMode = 'http_8080';
   }
@@ -241,6 +251,7 @@ export function evaluateInboundCapabilities(input: InboundCapabilityInput): Inbo
     input.protocol === 'vmess' ||
     input.protocol === 'trojan' ||
     input.protocol === 'anytls' ||
+    input.protocol === 'naive' ||
     (input.protocol === 'shadowsocks' && core === 'sing-box') ||
     input.protocol === 'hysteria2' ||
     input.protocol === 'tuic';

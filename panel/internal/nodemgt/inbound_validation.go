@@ -14,9 +14,9 @@ import (
 	"github.com/lite-plus/lite-plus-next/shared/georule"
 )
 
-// Allowed 10 inbound protocols (wireguard explicitly excluded).
+// Allowed 11 inbound protocols (wireguard explicitly excluded).
 var allowedInboundProtocols = []string{
-	"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "http", "socks", "mtproto",
+	"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "naive", "http", "socks", "mtproto",
 }
 
 var allowedInboundProtocolSet = map[string]struct{}{
@@ -27,6 +27,7 @@ var allowedInboundProtocolSet = map[string]struct{}{
 	"hysteria2":   {},
 	"tuic":        {},
 	"anytls":      {},
+	"naive":       {},
 	"http":        {},
 	"socks":       {},
 	"mtproto":     {},
@@ -36,6 +37,7 @@ var singBoxOnlyProtocols = map[string]struct{}{
 	"hysteria2": {},
 	"tuic":      {},
 	"anytls":    {},
+	"naive":     {},
 }
 
 var allowedShareStrategies = []string{"node", "listen", "other", "none"}
@@ -165,6 +167,11 @@ func ExpandInboundL4Protos(protocol, transport, ssNetwork string) []string {
 	switch protocol {
 	case "hysteria2", "tuic":
 		return []string{"udp"}
+	case "naive":
+		if strings.EqualFold(transport, "quic") {
+			return []string{"tcp", "udp"}
+		}
+		return []string{"tcp"}
 	case "shadowsocks":
 		net := strings.ToLower(strings.TrimSpace(ssNetwork))
 		if net == "" {
@@ -562,6 +569,26 @@ func (s *Service) validateAndNormalizeInbound(ctx context.Context, in *InboundIn
 				WithField("settings.congestion_control").WithAllowedValues("bbr", "cubic", "new_reno")
 		}
 
+	case "naive":
+		if in.Transport == "" {
+			in.Transport = "tcp"
+		}
+		if in.Transport != "tcp" && in.Transport != "quic" {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "naive transport must be 'tcp' (HTTP/2) or 'quic' (HTTP/3)").
+				WithField("transport").WithAllowedValues("tcp", "quic")
+		}
+		if in.Security == "" {
+			in.Security = "tls"
+		}
+		if in.Security != "tls" {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "naive security is locked to 'tls'").
+				WithField("security").WithAllowedValues("tls")
+		}
+		if st.CongestionControl != "" && !containsString([]string{"bbr", "cubic", "reno"}, st.CongestionControl) {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid naive quic congestion_control").
+				WithField("settings.congestion_control").WithAllowedValues("bbr", "cubic", "reno")
+		}
+
 	case "http":
 		if in.Transport == "" {
 			in.Transport = "tcp"
@@ -782,7 +809,7 @@ func validateDualLoopbackFallback(protocol, core, security string, st *InboundSe
 	isRealityCapable := security == "reality" && (protocol == "anytls" || protocol == "vless" || protocol == "vmess")
 	isHTTPFallbackCapable := (protocol == "trojan" && security == "tls") ||
 		(protocol == "vless" && core == "xray" && security == "tls")
-	isHysteria2 := protocol == "hysteria2"
+	isMasqueradeCapable := protocol == "hysteria2" || protocol == "naive"
 
 	// Validate reality_dest
 	if rd != "" {
@@ -805,7 +832,7 @@ func validateDualLoopbackFallback(protocol, core, security string, st *InboundSe
 			return apierr.BadRequest(apierr.CodeValidationFailed,
 				fmt.Sprintf("fallback is strictly forbidden on %s (%s) with security=%s", protocol, core, security)).
 				WithField("settings.fallback").
-				WithSuggestion("plaintext 127.0.0.1:8080 fallback is only valid for Trojan+TLS, Xray VLESS+TLS, and Hysteria2 masquerade; AnyTLS+TLS, sing-box VLESS+TLS, VMess+TLS, TUIC, SS, HTTP, and SOCKS do not support fallback")
+				WithSuggestion("plaintext 127.0.0.1:8080 fallback is only valid for Trojan+TLS, Xray VLESS+TLS, and Hysteria2/Naive masquerade; AnyTLS+TLS, sing-box VLESS+TLS, VMess+TLS, TUIC, SS, HTTP, and SOCKS do not support fallback")
 		}
 		if strings.Contains(fb, "127.0.0.1:8443") || strings.Contains(fb, "localhost:8443") {
 			return apierr.BadRequest(apierr.CodeValidationFailed,
@@ -815,16 +842,16 @@ func validateDualLoopbackFallback(protocol, core, security string, st *InboundSe
 		}
 	}
 
-	// Validate Hysteria2 masquerade
+	// Validate Hysteria2 / Naive masquerade
 	if masq != "" {
-		if !isHysteria2 {
+		if !isMasqueradeCapable {
 			return apierr.BadRequest(apierr.CodeValidationFailed,
-				fmt.Sprintf("masquerade is only allowed for hysteria2, not %s", protocol)).
+				fmt.Sprintf("masquerade is only allowed for hysteria2 and naive, not %s", protocol)).
 				WithField("settings.masquerade")
 		}
 		if strings.Contains(masq, "127.0.0.1:8443") || strings.Contains(masq, "localhost:8443") {
 			return apierr.BadRequest(apierr.CodeValidationFailed,
-				"hysteria2 masquerade must target plaintext http://127.0.0.1:8080, not 127.0.0.1:8443").
+				fmt.Sprintf("%s masquerade must target plaintext http://127.0.0.1:8080, not 127.0.0.1:8443", protocol)).
 				WithField("settings.masquerade").
 				WithSuggestion("set masquerade to http://127.0.0.1:8080")
 		}
@@ -1187,6 +1214,7 @@ var allowedExternalInboundProtocols = map[string]struct{}{
 	"hysteria2":   {},
 	"tuic":        {},
 	"anytls":      {},
+	"naive":       {},
 	"http":        {},
 	"socks":       {},
 }
@@ -1216,7 +1244,7 @@ func validateAndNormalizeExternalInbound(in *InboundInput, existing *Inbound, ex
 		return InboundSecrets{}, apierr.BadRequest(apierr.CodeValidationFailed,
 			fmt.Sprintf("external inbound protocol %q is not supported for subscription delivery", in.Protocol)).
 			WithField("protocol").
-			WithAllowedValues("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "http", "socks")
+			WithAllowedValues("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "naive", "http", "socks")
 	}
 
 	if err := validateAndNormalizePortHopping(in.Protocol, &in.Settings); err != nil {
@@ -1247,7 +1275,7 @@ func validateAndNormalizeExternalInbound(in *InboundInput, existing *Inbound, ex
 	in.Security = strings.ToLower(strings.TrimSpace(in.Security))
 	if in.Security == "" {
 		switch in.Protocol {
-		case "trojan", "hysteria2", "tuic", "anytls":
+		case "trojan", "hysteria2", "tuic", "anytls", "naive":
 			in.Security = "tls"
 		default:
 			in.Security = "none"
@@ -1303,6 +1331,15 @@ func validateAndNormalizeExternalInbound(in *InboundInput, existing *Inbound, ex
 		if sec.ExternalPassword == "" {
 			return InboundSecrets{}, apierr.BadRequest(apierr.CodeValidationFailed,
 				fmt.Sprintf("external_password is required for external %s inbound", in.Protocol)).
+				WithField("external_password")
+		}
+	case "naive":
+		if sec.ExternalUsername == "" {
+			return InboundSecrets{}, apierr.BadRequest(apierr.CodeValidationFailed, "external_username is required for external naive inbound").
+				WithField("external_username")
+		}
+		if sec.ExternalPassword == "" {
+			return InboundSecrets{}, apierr.BadRequest(apierr.CodeValidationFailed, "external_password is required for external naive inbound").
 				WithField("external_password")
 		}
 	case "tuic":

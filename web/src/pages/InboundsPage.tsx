@@ -81,6 +81,7 @@ import {
   getSupportedTransports,
   hasUsableReportedIp,
   isFirewallCapabilityUnsupported,
+  NAIVE_CONGESTION_CONTROLS,
   SS_2022_MULTIUSER_CIPHERS,
   TUIC_CONGESTION_CONTROLS,
   UTLS_FINGERPRINTS,
@@ -106,6 +107,7 @@ const PROTO_DISPLAY: Record<ProxyProtocol, string> = {
   vless: 'VLESS',
   vmess: 'VMess',
   trojan: 'Trojan',
+  naive: 'NaiveProxy',
   shadowsocks: 'SS-2022',
   hysteria2: 'Hysteria2',
   tuic: 'TUIC',
@@ -458,6 +460,7 @@ const EXTERNAL_PROTOCOLS: readonly Exclude<ProxyProtocol, 'mtproto'>[] = [
   'vmess',
   'trojan',
   'anytls',
+  'naive',
   'shadowsocks',
   'hysteria2',
   'tuic',
@@ -1525,6 +1528,8 @@ export function InboundsPage() {
       : 0;
     const isTuic = draft.protocol === 'tuic';
     const isAnytls = draft.protocol === 'anytls';
+    const isNaive = draft.protocol === 'naive';
+    const isMasqueradeProto = isHysteria2 || isNaive;
     const isProxyAuthProto = draft.protocol === 'http' || draft.protocol === 'socks';
     const cleanedAccounts: InboundStaticAccount[] =
       isProxyAuthProto && (!draft.id || draft.accounts_dirty)
@@ -1583,9 +1588,9 @@ export function InboundsPage() {
           tls_domain: draft.tls_domain,
           sni: effectiveSni,
           alpn: draft.alpn,
-          fallback: hasHttpFallback && !isHysteria2 ? fallbackTarget : undefined,
+          fallback: hasHttpFallback && !isMasqueradeProto ? fallbackTarget : undefined,
           masquerade:
-            hasHttpFallback && isHysteria2
+            hasHttpFallback && isMasqueradeProto
               ? fallbackTarget.startsWith('http')
                 ? fallbackTarget
                 : `http://${fallbackTarget}`
@@ -1610,7 +1615,13 @@ export function InboundsPage() {
               : undefined,
           port_hopping_ports: isHysteria2 ? hopPorts : undefined,
           hop_interval_sec: isHysteria2 ? hopIntervalSec : undefined,
-          congestion_control: isTuic ? draft.congestion_control : undefined,
+          congestion_control: isTuic
+            ? draft.congestion_control
+            : isNaive && draft.transport === 'quic'
+              ? draft.congestion_control === 'new_reno'
+                ? 'reno'
+                : draft.congestion_control
+              : undefined,
           zero_rtt_handshake: isTuic ? draft.zero_rtt_handshake : undefined,
           heartbeat: isTuic && draft.heartbeat.trim() ? draft.heartbeat.trim() : undefined,
           allow_transparent: cap.showAllowTransparent ? draft.allow_transparent : false,
@@ -3725,6 +3736,38 @@ export function InboundsPage() {
               </div>
             )}
 
+            {/* NaiveProxy Transport / HTTP/3 QUIC Congestion Control */}
+            {draft.protocol === 'naive' && (
+              <div className="p-3.5 rounded-xl border border-border bg-muted/40 space-y-3">
+                <div className="font-medium">NaiveProxy 传输参数（HTTP/2 / HTTP/3 QUIC）</div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  选择 <span className="font-mono">TCP</span> 时仅启用 HTTP/2 over TLS；选择{' '}
+                  <span className="font-mono">QUIC</span> 时同时监听 TCP HTTP/2 与 UDP HTTP/3（便于浏览器正常访问伪装站且客户端走 QUIC）。
+                  建议在「安全层」开启伪装站回落（<span className="font-mono">http://127.0.0.1:8080</span>）并绑定真实域名 TLS 证书。
+                </p>
+                {draft.transport === 'quic' && (
+                  <div className="space-y-1 max-w-xs">
+                    <span className="block text-muted-foreground">QUIC 拥塞控制 (quic_congestion_control)</span>
+                    <AppSelect
+                      value={draft.congestion_control === 'new_reno' ? 'reno' : draft.congestion_control}
+                      ariaLabel="选择 NaiveProxy QUIC 拥塞控制"
+                      className="bg-card font-mono"
+                      onValueChange={(val) =>
+                        setDraft({
+                          ...draft,
+                          congestion_control: val as TuicCongestionControl,
+                        })
+                      }
+                      options={NAIVE_CONGESTION_CONTROLS.map((cc) => ({
+                        value: cc,
+                        label: cc === 'bbr' ? 'bbr (推荐)' : cc,
+                      }))}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* TCP Header box */}
             {draft.transport === 'tcp' &&
               (draft.protocol === 'vless' ||
@@ -4732,7 +4775,7 @@ export function InboundsPage() {
               <Input
                 value={extShareUri}
                 onChange={(e) => setExtShareUri(e.target.value)}
-                placeholder="vless:// / vmess:// / trojan:// / ss:// / hy2:// / tuic:// / anytls:// ..."
+                placeholder="vless:// / vmess:// / trojan:// / ss:// / hy2:// / tuic:// / anytls:// / naive+https:// ..."
                 className="flex-1 bg-card font-mono"
               />
               <Button
@@ -4765,7 +4808,7 @@ export function InboundsPage() {
                 onValueChange={(val) => {
                   const p = val as Exclude<ProxyProtocol, 'mtproto'>;
                   const nextSec: InboundSecurity =
-                    p === 'trojan' || p === 'hysteria2' || p === 'tuic' || p === 'anytls'
+                    p === 'trojan' || p === 'hysteria2' || p === 'tuic' || p === 'anytls' || p === 'naive'
                       ? 'tls'
                       : p === 'vless'
                         ? externalDraft.security
@@ -4841,15 +4884,25 @@ export function InboundsPage() {
               </label>
             )}
 
-            {(externalDraft.protocol === 'http' || externalDraft.protocol === 'socks') && (
+            {(externalDraft.protocol === 'http' ||
+              externalDraft.protocol === 'socks' ||
+              externalDraft.protocol === 'naive') && (
               <label className="space-y-1">
-                <span className="block text-muted-foreground">用户名（选填）</span>
+                <span className="block text-muted-foreground">
+                  {externalDraft.protocol === 'naive' ? '用户名 *' : '用户名（选填）'}
+                </span>
                 <Input
                   value={externalDraft.external_username}
                   onChange={(e) =>
                     setExternalDraft({ ...externalDraft, external_username: e.target.value })
                   }
-                  placeholder={externalDraft.id ? '留空保持原用户名' : '可选'}
+                  placeholder={
+                    externalDraft.id
+                      ? '留空保持原用户名'
+                      : externalDraft.protocol === 'naive'
+                        ? 'NaiveProxy 认证用户名'
+                        : '可选'
+                  }
                   className="font-mono"
                 />
               </label>

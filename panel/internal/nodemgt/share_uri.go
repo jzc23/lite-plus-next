@@ -37,7 +37,7 @@ func parseShareURIWithOptions(raw string, forInbound bool) (*OutboundInput, erro
 	case "ss":
 		// Note: ss:// branch strips the '?' query string and does not parse pinSHA256/pcs.
 		return parseSSURI(s)
-	case "vless", "trojan", "hysteria2", "hy2", "tuic", "anytls", "http", "https", "socks", "socks5":
+	case "vless", "trojan", "hysteria2", "hy2", "tuic", "anytls", "naive+https", "naive+quic", "http", "https", "socks", "socks5":
 		return parseURLBasedURI(scheme, s, forInbound)
 	default:
 		return nil, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("unsupported share uri scheme %q", scheme))
@@ -234,6 +234,8 @@ func parseURLBasedURI(scheme, raw string, forInbound bool) (*OutboundInput, erro
 	switch scheme {
 	case "hy2":
 		proto = "hysteria2"
+	case "naive+https", "naive+quic":
+		proto = "naive"
 	case "https":
 		proto = "http"
 	case "socks5":
@@ -266,7 +268,7 @@ func parseURLBasedURI(scheme, raw string, forInbound bool) (*OutboundInput, erro
 		case "tuic":
 			secrets["uuid"] = user
 			secrets["password"] = pass
-		case "http", "socks":
+		case "http", "socks", "naive":
 			secrets["username"] = user
 			if hasPass {
 				secrets["password"] = pass
@@ -282,6 +284,9 @@ func parseURLBasedURI(scheme, raw string, forInbound bool) (*OutboundInput, erro
 
 	// Transport: prefer standard `type`, fall back to Shadowrocket `obfs` (for non-hysteria2 protocols).
 	tr := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	if tr == "" && scheme == "naive+quic" {
+		tr = "quic"
+	}
 	if tr == "" && proto != "hysteria2" {
 		switch strings.ToLower(strings.TrimSpace(q.Get("obfs"))) {
 		case "websocket", "ws":
@@ -310,7 +315,7 @@ func parseURLBasedURI(scheme, raw string, forInbound bool) (*OutboundInput, erro
 		settings["security"] = "reality"
 	} else if tlsFlag := strings.TrimSpace(q.Get("tls")); tlsFlag == "1" || strings.EqualFold(tlsFlag, "true") {
 		settings["security"] = "tls"
-	} else if scheme == "https" || proto == "trojan" || proto == "hysteria2" || proto == "tuic" || proto == "anytls" {
+	} else if scheme == "https" || proto == "trojan" || proto == "hysteria2" || proto == "tuic" || proto == "anytls" || proto == "naive" {
 		settings["security"] = "tls"
 	}
 

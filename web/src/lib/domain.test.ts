@@ -349,6 +349,22 @@ describe('Cross-core route bridging and built-in geo catalog', () => {
     });
     expect(vlessXhttpReality.defaultCore).toBe('xray');
   });
+
+  it('locks NaiveProxy to sing-box + TLS with TCP/QUIC transports and HTTP 8080 decoy masquerade', () => {
+    const naiveCap = evaluateInboundCapabilities({
+      protocol: 'naive',
+      core: 'xray',
+      transport: 'tcp',
+      security: 'none',
+    });
+    expect(naiveCap.supportedCores).toEqual(['sing-box']);
+    expect(naiveCap.defaultCore).toBe('sing-box');
+    expect(naiveCap.supportedTransports).toEqual(['tcp', 'quic']);
+    expect(naiveCap.supportedSecurities).toEqual(['tls']);
+    expect(naiveCap.fallbackMode).toBe('http_8080');
+    expect(naiveCap.showTransportTab).toBe(true);
+    expect(naiveCap.showSecurityTab).toBe(true);
+  });
 });
 
 describe('zstaticcdn.com 31-province × 3-carrier search', () => {
