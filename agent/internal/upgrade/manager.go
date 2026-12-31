@@ -114,6 +114,7 @@ type Manager struct {
 	panelHTTPClient    *http.Client
 	externalHTTPClient *http.Client
 	releasePubKey      ed25519.PublicKey
+	releasePubKeyErr   error
 	logger             *slog.Logger
 	activeConnsFn      func() int
 	idleSecondsFn      func() int
@@ -231,6 +232,7 @@ func NewManager(cfg Config) *Manager {
 	safeExtClient := cloneClientWithSafeRedirect(extClient, "", "", false)
 
 	var pubKey ed25519.PublicKey
+	var pubKeyErr error
 	pubHex := strings.TrimSpace(cfg.ReleasePublicKeyHex)
 	if pubHex == "" {
 		pubHex = strings.TrimSpace(os.Getenv("LITE_AGENT_RELEASE_PUBKEY"))
@@ -239,7 +241,8 @@ func NewManager(cfg Config) *Manager {
 		if rawKey, err := hex.DecodeString(pubHex); err == nil && len(rawKey) == ed25519.PublicKeySize {
 			pubKey = ed25519.PublicKey(rawKey)
 		} else {
-			logger.Warn("ignoring invalid LITE_AGENT_RELEASE_PUBKEY (expected 64 hex chars)")
+			pubKeyErr = errors.New("invalid LITE_AGENT_RELEASE_PUBKEY (expected 64 hex chars for Ed25519 public key)")
+			logger.Error("invalid LITE_AGENT_RELEASE_PUBKEY configured; Stage will fail closed", "err", pubKeyErr)
 		}
 	}
 
@@ -252,6 +255,7 @@ func NewManager(cfg Config) *Manager {
 		panelHTTPClient:    safePanelClient,
 		externalHTTPClient: safeExtClient,
 		releasePubKey:      pubKey,
+		releasePubKeyErr:   pubKeyErr,
 		logger:             logger,
 		activeConnsFn:      activeFn,
 		idleSecondsFn:      idleFn,
@@ -567,6 +571,10 @@ func (m *Manager) Stage(ctx context.Context, req wsproto.AgentUpgradeStagePayloa
 		}
 	}
 
+	// Fail-closed if an invalid release public key was configured.
+	if m.releasePubKeyErr != nil {
+		return m.ackLockedFalse("INVALID_PUBKEY_CONFIG", "发布包签名公钥配置无效，已拒绝升级: "+m.releasePubKeyErr.Error()), m.releasePubKeyErr
+	}
 	// Mandatory Ed25519 signature check when release public key is configured.
 	if len(m.releasePubKey) == ed25519.PublicKeySize {
 		if err := m.verifyReleaseSignature(wantSHA, targetVer, req.Signature); err != nil {

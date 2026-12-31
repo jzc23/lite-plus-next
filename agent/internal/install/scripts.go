@@ -87,10 +87,14 @@ if [ "$NEXT" -gt "$MAX_ATTEMPTS" ]; then
   if [ -f "$BAK_BIN" ]; then
     mv -f "$BAK_BIN" "$LIVE_BIN"
     chmod 0755 "$LIVE_BIN" || true
-  fi
-  cat >"$TMP_STATE" <<JSON
+    cat >"$TMP_STATE" <<JSON
 {"schema_version":1,"status":"rolled_back","from_version":"${FROM_VER}","to_version":"${TO_VER}","attempts":${NEXT},"max_attempts":${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot; prestart guard automatically restored previous version","updated_at_unix":${NOW}}
 JSON
+  else
+    cat >"$TMP_STATE" <<JSON
+{"schema_version":1,"status":"failed","from_version":"${FROM_VER}","to_version":"${TO_VER}","attempts":${NEXT},"max_attempts":${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot and backup binary is missing; manual recovery required","updated_at_unix":${NOW}}
+JSON
+  fi
   chmod 0600 "$TMP_STATE"
   mv -f "$TMP_STATE" "$STATE_FILE"
   trap - EXIT
@@ -318,6 +322,7 @@ ln -sfn %s %s
 
 # Install Layer-3 tamper-proof crash-loop rollback guard (root:root 0755, read-only inside ProtectSystem=strict)
 mkdir -p /usr/local/libexec/lite-agent
+chmod 0755 /usr/local/libexec/lite-agent
 cat >%s <<'GUARD'
 %sGUARD
 chown root:root %s

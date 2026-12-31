@@ -179,16 +179,16 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 				capabilities_json = CASE WHEN ? != '{}' THEN ? ELSE capabilities_json END,
 				agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
 				upgrade_status = CASE
-					WHEN ? != '' AND NOT (upgrade_status = 'rolled_back' AND ? = 'idle') THEN ?
+					WHEN ? != '' AND NOT (upgrade_status IN ('rolled_back', 'failed') AND ? = 'idle') THEN ?
 					ELSE upgrade_status
 				END,
 				upgrade_staged_version = CASE
-					WHEN ? != '' AND NOT (upgrade_status = 'rolled_back' AND ? = 'idle') THEN ?
+					WHEN ? != '' AND NOT (upgrade_status IN ('rolled_back', 'failed') AND ? = 'idle') THEN ?
 					ELSE upgrade_staged_version
 				END,
 				upgrade_error = CASE
 					WHEN ? != '' THEN ?
-					WHEN ? = 'idle' AND upgrade_status != 'rolled_back' THEN ''
+					WHEN ? = 'idle' AND upgrade_status NOT IN ('rolled_back', 'failed') THEN ''
 					ELSE upgrade_error
 				END,
 				has_upgrade_backup = CASE WHEN ? != '' THEN ? ELSE has_upgrade_backup END,
@@ -425,11 +425,25 @@ func (s *Service) HandleEventNotify(ctx context.Context, nodeUUID string, frame 
 	return nil, nil
 }
 
-func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+func truncateString(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
 		return s
 	}
-	return s[:maxLen] + "..."
+	return string(runes[:maxRunes]) + "..."
+}
+
+func isSensitiveMetaKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, needle := range []string{"token", "secret", "password", "authorization", "private_key", "apikey", "api_key"} {
+		if strings.Contains(k, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeEventMeta(meta map[string]any) map[string]any {
@@ -444,6 +458,11 @@ func sanitizeEventMeta(meta map[string]any) map[string]any {
 		}
 		key := truncateString(strings.TrimSpace(k), 64)
 		if key == "" {
+			continue
+		}
+		if isSensitiveMetaKey(key) {
+			out[key] = "[REDACTED]"
+			count++
 			continue
 		}
 		switch val := v.(type) {

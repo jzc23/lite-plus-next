@@ -202,7 +202,45 @@ func TestAgentUpgradeResultCircuitBreakerSurvivesIdleHeartbeatAndReset(t *testin
 		t.Fatalf("expected deduped rollback alert count=1, got %d", len(capNotif.snapshot()))
 	}
 
-	// 5. Explicit reset action clears rolled_back + circuit breaker and appends history record.
+	// 4b. An older version (3.0.0 < 3.2.0) reporting succeeded MUST NOT clear the 3.2.0 circuit breaker!
+	oldOkFrame, _ := wsproto.NewFrame(wsproto.TypeEventNotify, "", 3, wsproto.EventNotifyPayload{
+		Kind:    wsproto.EventAgentUpgradeResult,
+		Message: "old version ok",
+		Meta: map[string]any{
+			"outcome":      "succeeded",
+			"from_version": "2.9.0",
+			"to_version":   "3.0.0",
+		},
+	})
+	_, _ = env.svc.HandleEventNotify(ctx, created.Server.UUID, oldOkFrame)
+	srv, _ = env.svc.GetServer(ctx, created.Server.UUID)
+	if srv.UpgradeRolledBackVersion != "3.2.0" {
+		t.Fatalf("expected 3.2.0 circuit breaker preserved after older 3.0.0 succeeded, got %q", srv.UpgradeRolledBackVersion)
+	}
+
+	// 4c. Unacknowledged failed state MUST survive subsequent idle heartbeat & use non-rollback wording.
+	failFrame, _ := wsproto.NewFrame(wsproto.TypeEventNotify, "", 4, wsproto.EventNotifyPayload{
+		Kind:    wsproto.EventAgentUpgradeResult,
+		Message: "backup missing",
+		Meta: map[string]any{
+			"outcome":      "failed",
+			"from_version": "3.0.0",
+			"to_version":   "3.2.0",
+		},
+	})
+	_, _ = env.svc.HandleEventNotify(ctx, created.Server.UUID, failFrame)
+	_, _ = env.svc.HandleMetricsSystem(ctx, created.Server.UUID, idleMetrics)
+	srv, _ = env.svc.GetServer(ctx, created.Server.UUID)
+	if srv.UpgradeStatus != "failed" {
+		t.Fatalf("expected failed status preserved after idle heartbeat, got %q", srv.UpgradeStatus)
+	}
+	evsAll := capNotif.snapshot()
+	lastEv := evsAll[len(evsAll)-1]
+	if strings.Contains(lastEv.Body, "已回滚至") {
+		t.Fatalf("failed alert body must not claim rolled back: %q", lastEv.Body)
+	}
+
+	// 5. Explicit reset action clears failed + circuit breaker and appends history record.
 	resetRes, err := env.svc.TriggerServerUpgrade(ctx, created.Server.UUID, TriggerUpgradeRequest{
 		Action: "reset",
 		Reason: "checked logs",
@@ -362,5 +400,30 @@ func TestAgentReleaseProxyDownloadCachesAuthAndTTL(t *testing.T) {
 	env.svc.recordUpgradeBackoff(created.Server.UUID, now)
 	if !env.svc.isInUpgradeBackoff(created.Server.UUID, now.Add(time.Minute)) {
 		t.Fatal("expected node to be in 5m backoff after failure")
+	}
+
+	// Verify UTF-8 rune truncation & sensitive metadata key redaction.
+	zh := "中文升级错误原因测试字符串"
+	if got := truncateString(zh, 4); got != "中文升级..." {
+		t.Fatalf("expected rune-safe Chinese truncation '中文升级...', got %q", got)
+	}
+	redacted := sanitizeEventMeta(map[string]any{"agent_token": "secret123", "detail": "ok"})
+	if redacted["agent_token"] != "[REDACTED]" || redacted["detail"] != "ok" {
+		t.Fatalf("expected sensitive key redacted, got %+v", redacted)
+	}
+
+	// Verify github_proxy cache keys are isolated from direct cache key.
+	if checksumCacheKey("v3.2.0", "") == checksumCacheKey("v3.2.0", "https://proxy.example.com") {
+		t.Fatal("expected proxy checksum cache key isolated from direct key")
+	}
+
+	// Verify reference-counted asset lock cleans up after unlock.
+	unlock := env.svc.lockAsset("v3.2.0/lite-agent-linux-amd64")
+	unlock()
+	env.svc.upgradeMu.Lock()
+	remainingLocks := len(env.svc.assetDownloadLocks)
+	env.svc.upgradeMu.Unlock()
+	if remainingLocks != 0 {
+		t.Fatalf("expected assetDownloadLocks cleaned up after unlock, got %d", remainingLocks)
 	}
 }

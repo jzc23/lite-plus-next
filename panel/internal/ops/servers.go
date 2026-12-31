@@ -1844,8 +1844,8 @@ func (s *Service) enrichServersWithTelemetry(ctx context.Context, servers []Serv
 				srv.IdleSeconds = m.IdleSeconds
 				if m.UpgradeState != "" {
 					srv.HasUpgradeBackup = m.HasUpgradeBackup
-					// Never let a post-rollback idle heartbeat mask an unacknowledged DB rolled_back state.
-					if !(srv.UpgradeStatus == "rolled_back" && m.UpgradeState == "idle") {
+					// Never let a post-failure/post-rollback idle heartbeat mask an unacknowledged DB rolled_back/failed state.
+					if !((srv.UpgradeStatus == "rolled_back" || srv.UpgradeStatus == "failed") && m.UpgradeState == "idle") {
 						srv.UpgradeStatus = m.UpgradeState
 						srv.UpgradeStagedVersion = m.StagedVersion
 						if m.UpgradeError != "" || m.UpgradeState == "idle" {

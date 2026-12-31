@@ -54,8 +54,14 @@ const (
 var (
 	safeVersionTagRe = regexp.MustCompile(`^[vV]?[0-9A-Za-z._-]{1,64}$`)
 	safeAgentAssetRe = regexp.MustCompile(`^lite-agent-linux-(amd64|arm64)$`)
+	safeRepoRe       = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 	sha256HexRe      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
+
+type refMutex struct {
+	mu   sync.Mutex
+	refs int
+}
 
 type cachedChecksums struct {
 	entries   map[string]string
@@ -115,10 +121,10 @@ func (s *Service) PanelVersion() string {
 }
 
 func (s *Service) agentReleaseRepo() string {
-	if env := strings.TrimSpace(os.Getenv("LITE_AGENT_RELEASE_REPO")); env != "" {
+	if env := strings.TrimSpace(os.Getenv("LITE_AGENT_RELEASE_REPO")); env != "" && safeRepoRe.MatchString(env) && !strings.Contains(env, "..") {
 		return env
 	}
-	if s.upgradeReleaseRepo != "" {
+	if s.upgradeReleaseRepo != "" && safeRepoRe.MatchString(s.upgradeReleaseRepo) {
 		return s.upgradeReleaseRepo
 	}
 	return defaultAgentReleaseRepo
@@ -235,7 +241,7 @@ func (s *Service) TriggerServerUpgrade(ctx context.Context, uuid string, req Tri
 			cancel()
 		}
 		nowStr := db.FormatUTC(s.now().UTC())
-		_, _ = s.db.ExecContext(ctx, `
+		if _, dbErr := s.db.ExecContext(ctx, `
 			UPDATE servers
 			SET upgrade_status = 'idle',
 			    upgrade_staged_version = '',
@@ -243,7 +249,16 @@ func (s *Service) TriggerServerUpgrade(ctx context.Context, uuid string, req Tri
 			    upgrade_rolled_back_version = '',
 			    updated_at = ?
 			WHERE uuid = ?
-		`, nowStr, uuid)
+		`, nowStr, uuid); dbErr != nil {
+			return nil, fmt.Errorf("reset server upgrade state: %w", dbErr)
+		}
+		s.mu.Lock()
+		if nt, ok := s.telemetry[uuid]; ok {
+			nt.lastUpgradeStatus = "idle"
+			nt.lastStagedVersion = ""
+			nt.lastUpgradeError = ""
+		}
+		s.mu.Unlock()
 		s.clearUpgradeBackoff(uuid)
 		detail := "已确认异常并重置升级状态（已解除自动升级熔断）"
 		if strings.TrimSpace(req.Reason) != "" {
@@ -527,16 +542,36 @@ func (s *Service) handleAgentUpgradeResultEvent(ctx context.Context, nodeUUID st
 
 	switch outcome {
 	case "succeeded":
+		// Only clear upgrade_rolled_back_version if the newly succeeded version is >= the rolled-back version
+		// (so an older/fallback version reporting succeeded never silently lifts a higher version's circuit breaker).
+		var existingRB string
+		_ = s.db.QueryRowContext(ctx, `SELECT upgrade_rolled_back_version FROM servers WHERE uuid = ?`, nodeUUID).Scan(&existingRB)
+		clearRB := existingRB == "" || (toVer != "" && buildinfo.IsValidSemVer(toVer) && buildinfo.IsValidSemVer(existingRB) && buildinfo.CompareVersions(toVer, existingRB) >= 0)
+		nextRB := existingRB
+		if clearRB {
+			nextRB = ""
+		}
+
 		_, _ = s.db.ExecContext(ctx, `
 			UPDATE servers
 			SET agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
 			    upgrade_status = 'idle',
 			    upgrade_staged_version = '',
 			    upgrade_error = '',
-			    upgrade_rolled_back_version = '',
+			    upgrade_rolled_back_version = ?,
 			    updated_at = ?
 			WHERE uuid = ?
-		`, toVer, toVer, nowStr, nodeUUID)
+		`, toVer, toVer, nextRB, nowStr, nodeUUID)
+		s.mu.Lock()
+		if nt, ok := s.telemetry[nodeUUID]; ok {
+			nt.lastUpgradeStatus = "idle"
+			nt.lastStagedVersion = ""
+			nt.lastUpgradeError = ""
+			if toVer != "" {
+				nt.lastAgentVersion = toVer
+			}
+		}
+		s.mu.Unlock()
 		s.clearUpgradeBackoff(nodeUUID)
 		s.recordUpgradeHistory(ctx, nodeUUID, "result", fromVer, toVer, "succeeded", detail, "agent")
 
@@ -588,10 +623,11 @@ func (s *Service) handleAgentUpgradeResultEvent(ctx context.Context, nodeUUID st
 		s.recordUpgradeHistory(ctx, nodeUUID, "result", fromVer, toVer, status, detail, "agent")
 
 		title := "节点 Agent 升级异常已自动回滚"
+		body := fmt.Sprintf("节点: %s\n目标版本: %s（已回滚至 %s）", srvName, toVer, fromVer)
 		if outcome == "failed" {
 			title = "节点 Agent 升级失败"
+			body = fmt.Sprintf("节点: %s\n目标版本: %s（当前版本: %s）", srvName, toVer, fromVer)
 		}
-		body := fmt.Sprintf("节点: %s\n目标版本: %s（已回滚至 %s）", srvName, toVer, fromVer)
 		if detail != "" {
 			body += "\n原因: " + detail
 		}
@@ -679,10 +715,26 @@ func (s *Service) buildGitHubReleaseURL(tag, asset, ghProxy string) string {
 	return base
 }
 
+func checksumCacheKey(tag, ghProxy string) string {
+	p := strings.TrimRight(strings.TrimSpace(ghProxy), "/")
+	if p == "" {
+		return tag
+	}
+	sum := sha256.Sum256([]byte(p))
+	return tag + "|" + hex.EncodeToString(sum[:6])
+}
+
+func isSharedDiskChecksumProxy(ghProxy string) bool {
+	p := strings.TrimRight(strings.TrimSpace(ghProxy), "/")
+	globalProxy := strings.TrimRight(strings.TrimSpace(os.Getenv("GITHUB_PROXY")), "/")
+	return p == "" || p == globalProxy
+}
+
 func (s *Service) fetchReleaseChecksums(ctx context.Context, tag, ghProxy string) (map[string]string, map[string]string, error) {
 	now := s.now().UTC()
+	memKey := checksumCacheKey(tag, ghProxy)
 	s.upgradeMu.Lock()
-	if cached, ok := s.releaseChecksums[tag]; ok && now.Sub(cached.fetchedAt) < releaseChecksumCacheTTL {
+	if cached, ok := s.releaseChecksums[memKey]; ok && now.Sub(cached.fetchedAt) < releaseChecksumCacheTTL {
 		entries := copyStringMap(cached.entries)
 		sigs := copyStringMap(cached.sigs)
 		s.upgradeMu.Unlock()
@@ -690,16 +742,19 @@ func (s *Service) fetchReleaseChecksums(ctx context.Context, tag, ghProxy string
 	}
 	s.upgradeMu.Unlock()
 
+	// Only read/write the shared disk checksums.txt cache for direct GitHub or global GITHUB_PROXY,
+	// preventing a single node's custom deployment github_proxy from poisoning cluster-wide cache.
+	useSharedDisk := isSharedDiskChecksumProxy(ghProxy)
 	cacheDir, cacheErr := s.releaseCacheDir()
 	localFile := ""
-	if cacheErr == nil {
+	if useSharedDisk && cacheErr == nil {
 		localFile = filepath.Join(cacheDir, tag, "checksums.txt")
 		// Check disk cache with TTL so stale/re-tagged checksums refresh automatically.
 		if info, statErr := os.Stat(localFile); statErr == nil && now.Sub(info.ModTime().UTC()) < releaseChecksumCacheTTL {
 			if raw, rerr := os.ReadFile(localFile); rerr == nil && len(raw) > 0 {
 				parsed, sigs := parseChecksumsAndSigs(string(raw))
 				if len(parsed) > 0 {
-					s.cacheChecksums(tag, parsed, sigs, now)
+					s.cacheChecksums(memKey, parsed, sigs, now)
 					return parsed, sigs, nil
 				}
 			}
@@ -736,7 +791,7 @@ func (s *Service) fetchReleaseChecksums(ctx context.Context, tag, ghProxy string
 	if localFile != "" {
 		_ = writeFileAtomicPanel(localFile, body, 0o640)
 	}
-	s.cacheChecksums(tag, parsed, sigs, now)
+	s.cacheChecksums(memKey, parsed, sigs, now)
 	return parsed, sigs, nil
 }
 
@@ -772,7 +827,6 @@ func (s *Service) cacheChecksums(tag string, parsed, sigs map[string]string, now
 func (s *Service) ClearUpgradeCache() error {
 	s.upgradeMu.Lock()
 	s.releaseChecksums = make(map[string]cachedChecksums)
-	s.upgradeRetryBackoff = make(map[string]upgradeBackoffEntry)
 	s.upgradeMu.Unlock()
 
 	cacheDir, err := s.releaseCacheDir()
@@ -786,10 +840,13 @@ func (s *Service) ClearUpgradeCache() error {
 	if err != nil {
 		return err
 	}
+	var firstErr error
 	for _, e := range entries {
-		_ = os.RemoveAll(filepath.Join(cacheDir, e.Name()))
+		if rerr := os.RemoveAll(filepath.Join(cacheDir, e.Name())); rerr != nil && firstErr == nil {
+			firstErr = rerr
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func parseChecksumsAndSigs(raw string) (map[string]string, map[string]string) {
@@ -819,18 +876,28 @@ func parseChecksumsAndSigs(raw string) (map[string]string, map[string]string) {
 	return sums, sigs
 }
 
-func (s *Service) assetLock(key string) *sync.Mutex {
+// lockAsset acquires a reference-counted per-asset mutex that is automatically evicted
+// from assetDownloadLocks once the last waiter unlocks, avoiding unbounded map growth and lock races.
+func (s *Service) lockAsset(key string) func() {
 	s.upgradeMu.Lock()
-	defer s.upgradeMu.Unlock()
-	m, ok := s.assetDownloadLocks[key]
+	entry, ok := s.assetDownloadLocks[key]
 	if !ok {
-		if len(s.assetDownloadLocks) > 64 {
-			s.assetDownloadLocks = make(map[string]*sync.Mutex)
-		}
-		m = &sync.Mutex{}
-		s.assetDownloadLocks[key] = m
+		entry = &refMutex{}
+		s.assetDownloadLocks[key] = entry
 	}
-	return m
+	entry.refs++
+	s.upgradeMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.upgradeMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(s.assetDownloadLocks, key)
+		}
+		s.upgradeMu.Unlock()
+	}
 }
 
 // authenticateAgentBearer validates an Agent's Bearer token (current or 24h grace) against SQLite.
@@ -912,8 +979,7 @@ func (s *Service) handleAgentReleaseProxyDownload(w http.ResponseWriter, r *http
 	}
 
 	cachePath := filepath.Join(cacheDir, tag, asset)
-	lock := s.assetLock(tag + "/" + asset)
-	lock.Lock()
+	unlockAsset := s.lockAsset(tag + "/" + asset)
 	needFetch := true
 	if ok, _ := verifyDiskFileSHA256(cachePath, wantSHA); ok {
 		needFetch = false
@@ -924,13 +990,13 @@ func (s *Service) handleAgentReleaseProxyDownload(w http.ResponseWriter, r *http
 		dlErr := s.downloadAndCacheReleaseAsset(dlCtx, tag, asset, ghProxy, wantSHA, cachePath)
 		dlCancel()
 		if dlErr != nil {
-			lock.Unlock()
+			unlockAsset()
 			apierr.WriteError(w, apierr.New(http.StatusBadGateway, apierr.CodeInternalError, "failed caching release asset"))
 			return
 		}
 		s.pruneOldCachedReleaseTags(cacheDir, tag)
 	}
-	lock.Unlock()
+	unlockAsset()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Checksum-SHA256", wantSHA)
@@ -1381,16 +1447,17 @@ func (s *Service) handleBatchUpgradeServers(w http.ResponseWriter, r *http.Reque
 			okCount++
 		}
 	}
+	partial := okCount > 0 && okCount < len(results)
 	auditStatus := audit.StatusOK
-	if len(results) > 0 && okCount == 0 {
+	if len(results) > 0 && okCount < len(results) {
+		// audit_logs.status CHECK constraint strictly allows ('ok','denied','error').
 		auditStatus = audit.StatusError
-	} else if okCount < len(results) {
-		auditStatus = "partial"
 	}
 	s.recordAudit(r, "servers.upgrade.batch."+action, "server", "batch", auditStatus, map[string]any{
-		"total": len(results),
-		"ok":    okCount,
-		"fail":  len(results) - okCount,
+		"total":   len(results),
+		"ok":      okCount,
+		"fail":    len(results) - okCount,
+		"partial": partial,
 	})
 	apierr.WriteJSON(w, http.StatusOK, map[string]any{"items": results})
 }

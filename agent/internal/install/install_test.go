@@ -174,4 +174,15 @@ func TestPreStartGuardCrashLoopRollback(t *testing.T) {
 	if err != nil || stInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("expected state.json permissions 0600, got %v err=%v", stInfo.Mode().Perm(), err)
 	}
+
+	// Missing .bak on crash-loop MUST write status="failed" (never fake "rolled_back").
+	_ = os.Remove(bakPath)
+	if err := os.WriteFile(statePath, []byte(`{"status":"verifying","from_version":"3.0.0","to_version":"3.2.0","attempts":2,"max_attempts":2}`), 0o600); err != nil {
+		t.Fatalf("write state without bak: %v", err)
+	}
+	runGuard()
+	gotStateNoBak, _ := os.ReadFile(statePath)
+	if !strings.Contains(string(gotStateNoBak), `"status":"failed"`) {
+		t.Fatalf("expected status=failed when .bak is missing, got %s", string(gotStateNoBak))
+	}
 }

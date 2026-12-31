@@ -198,6 +198,7 @@ compute_sha256() {
 
 write_prestart_guard() {
   mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/upgrade" "${GUARD_DIR}"
+  chmod 0755 "${GUARD_DIR}"
   cat >"${GUARD_PATH}" <<EOF
 #!/bin/sh
 set -eu
@@ -230,10 +231,14 @@ if [ "\$NEXT" -gt "\$MAX_ATTEMPTS" ]; then
   if [ -f "\$BAK_BIN" ]; then
     mv -f "\$BAK_BIN" "\$LIVE_BIN"
     chmod 0755 "\$LIVE_BIN" || true
-  fi
-  cat >"\$TMP_STATE" <<JSON
+    cat >"\$TMP_STATE" <<JSON
 {"schema_version":1,"status":"rolled_back","from_version":"\${FROM_VER}","to_version":"\${TO_VER}","attempts":\${NEXT},"max_attempts":\${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot; prestart guard automatically restored previous version","updated_at_unix":\${NOW}}
 JSON
+  else
+    cat >"\$TMP_STATE" <<JSON
+{"schema_version":1,"status":"failed","from_version":"\${FROM_VER}","to_version":"\${TO_VER}","attempts":\${NEXT},"max_attempts":\${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot and backup binary is missing; manual recovery required","updated_at_unix":\${NOW}}
+JSON
+  fi
   chmod 0600 "\$TMP_STATE"
   mv -f "\$TMP_STATE" "\$STATE_FILE"
   trap - EXIT
@@ -326,14 +331,14 @@ if [ "$ACTION" = "upgrade" ]; then
     if ! grep -q "^AmbientCapabilities=" "$UNIT_FILE"; then
       sed -i "/^ExecStartPre=/i AmbientCapabilities=${CAPS}" "$UNIT_FILE"
     fi
-    if ! systemctl daemon-reload; then
-      log_err "systemd daemon-reload 失败，正在回滚 unit 备份 ${UNIT_BAK}"
+    if ! systemctl daemon-reload || ! systemctl restart "${SERVICE_NAME}.service"; then
+      log_err "systemd daemon-reload 或服务重启失败，正在回滚 unit 备份 ${UNIT_BAK}"
       mv -f "$UNIT_BAK" "$UNIT_FILE"
       systemctl daemon-reload || true
+      systemctl restart "${SERVICE_NAME}.service" || true
       exit 1
     fi
     rm -f "$UNIT_BAK"
-    systemctl restart "${SERVICE_NAME}.service"
     log_ok "Lite-Plus Agent (${SERVICE_NAME}) 已原地升级并启用非 root 面板自升级能力"
     exit 0
   elif systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1; then

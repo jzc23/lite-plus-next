@@ -85,7 +85,7 @@ type Service struct {
 	upgradeReleaseRepo   string
 	upgradeMu            sync.Mutex
 	releaseChecksums     map[string]cachedChecksums
-	assetDownloadLocks   map[string]*sync.Mutex
+	assetDownloadLocks   map[string]*refMutex
 	serverUpgradeLocks   map[string]*sync.Mutex
 	upgradeNotifyDedup   map[string]time.Time
 	upgradeRetryBackoff  map[string]upgradeBackoffEntry
@@ -269,7 +269,7 @@ func NewService(
 		upgradeHTTPClient:   netguard.NewSafeHTTPSClient(120*time.Second, nil),
 		upgradeReleaseRepo:  defaultAgentReleaseRepo,
 		releaseChecksums:    make(map[string]cachedChecksums),
-		assetDownloadLocks:  make(map[string]*sync.Mutex),
+		assetDownloadLocks:  make(map[string]*refMutex),
 		serverUpgradeLocks:  make(map[string]*sync.Mutex),
 		upgradeNotifyDedup:  make(map[string]time.Time),
 		upgradeRetryBackoff: make(map[string]upgradeBackoffEntry),

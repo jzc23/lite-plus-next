@@ -170,6 +170,24 @@ func TestStageAntiDowngradeAndEd25519Signature(t *testing.T) {
 	if err != nil || !ack.OK || ack.State != StateStaged {
 		t.Fatalf("expected signed stage to succeed, got ack=%+v err=%v", ack, err)
 	}
+
+	// 4. Invalid LITE_AGENT_RELEASE_PUBKEY MUST fail closed (never silently skip verification).
+	badKeyMgr := NewManager(Config{
+		Layout:              layout,
+		CurrentVersion:      "3.2.0",
+		HTTPClient:          client,
+		ReleasePublicKeyHex: "not-valid-hex",
+		ExecutablePathFn:    func() (string, error) { return layout.AgentBinaryPath(), nil },
+		VerifyBinaryFn:      func(ctx context.Context, binPath, expectedVersion string) error { return nil },
+	})
+	badAck, badErr := badKeyMgr.Stage(context.Background(), wsproto.AgentUpgradeStagePayload{
+		TargetVersion: "3.3.0",
+		DownloadURL:   "https://example.invalid/bin",
+		SHA256:        wantSHA,
+	})
+	if badErr == nil || badAck.OK || badAck.ErrorCode != "INVALID_PUBKEY_CONFIG" {
+		t.Fatalf("expected fail-closed INVALID_PUBKEY_CONFIG on malformed pubkey, got ack=%+v err=%v", badAck, badErr)
+	}
 }
 
 func TestStageAndApplyImmediateBacksUpAndReplacesAtomically(t *testing.T) {
