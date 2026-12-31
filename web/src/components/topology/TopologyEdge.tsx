@@ -87,7 +87,7 @@ export function TopologyEdge({
   const textTooltip = (() => {
     if (latency?.status === 'loading') return '正在测试延迟...';
     if (latency?.detail) return `${latency.detail} · 点击延迟数字重新测试`;
-    return '点击延迟数字重新测试（选中线条按 Delete 删除）';
+    return '点击延迟数字重新测试（选中线条可点击删除或按 Delete）';
   })();
 
   const startWireInteraction = (
@@ -97,6 +97,7 @@ export function TopologyEdge({
     e.stopPropagation();
     const startX = e.clientX;
     const startY = e.clientY;
+    const dragThreshold = e.pointerType === 'touch' ? 8 : 4;
     const baseDx = d.bendOffset?.dx ?? 0;
     const baseDy = d.bendOffset?.dy ?? 0;
     const zoom = Math.max(getZoom(), 0.2);
@@ -104,21 +105,26 @@ export function TopologyEdge({
     let moved = false;
     let latest = { dx: baseDx, dy: baseDy };
 
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+
     const onMove = (ev: PointerEvent) => {
-      const distX = (ev.clientX - startX) / zoom;
-      const distY = (ev.clientY - startY) / zoom;
-      if (!moved && Math.hypot(distX, distY) < 3) return;
+      const rawX = ev.clientX - startX;
+      const rawY = ev.clientY - startY;
+      if (!moved && Math.hypot(rawX, rawY) < dragThreshold) return;
       moved = true;
       latest = {
-        dx: Math.round(baseDx + distX),
-        dy: Math.round(baseDy + distY),
+        dx: Math.round(baseDx + rawX / zoom),
+        dy: Math.round(baseDy + rawY / zoom),
       };
       setDraggingOffset(latest);
     };
 
     const onUp = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      cleanup();
       if (moved) {
         d.onChangeBend?.(id, latest);
       } else if (clickAction === 'probe') {
@@ -129,9 +135,17 @@ export function TopologyEdge({
       setDraggingOffset(null);
     };
 
+    const onCancel = () => {
+      cleanup();
+      setDraggingOffset(null);
+    };
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
+
+  const showOverlay = showText || (isSelected && !d.dimmed && Boolean(d.onDelete));
 
   return (
     <>
@@ -156,12 +170,12 @@ export function TopologyEdge({
             : 'animate-[dashflow_1.15s_linear_infinite]',
         )}
       />
-      {/* Wide transparent hover, click-to-select (Delete to remove) & drag-to-bend hit area */}
+      {/* Wide transparent hover, tap/click-to-select & drag-to-bend hit area */}
       <path
         d={edgePath}
         fill="none"
         stroke="transparent"
-        strokeWidth={18}
+        strokeWidth={26}
         className="react-flow__edge-interaction cursor-pointer active:cursor-grabbing"
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
@@ -171,23 +185,44 @@ export function TopologyEdge({
           if (hasOffset) d.onChangeBend?.(id, null);
         }}
       />
-      {showText && (
+      {showOverlay && (
         <EdgeLabelRenderer>
-          <span
+          <div
             onMouseEnter={() => setHovered(true)}
             onMouseLeave={() => setHovered(false)}
-            onPointerDown={(e) => startWireInteraction(e, 'probe')}
-            title={textTooltip}
             style={{
               position: 'absolute',
               transform: `translate(-50%, -100%) translate(${labelX}px,${labelY - 6}px)`,
               pointerEvents: 'all',
               zIndex: isActive ? 45 : 30,
             }}
-            className="nodrag nopan px-1 py-0.5 font-mono text-[11px] font-semibold leading-none text-black dark:text-white whitespace-nowrap tabular-nums cursor-pointer select-none transition-transform hover:scale-110"
+            className="nodrag nopan flex items-center gap-1"
           >
-            {latencyText}
-          </span>
+            {showText && (
+              <span
+                onPointerDown={(e) => startWireInteraction(e, 'probe')}
+                title={textTooltip}
+                className="px-1 py-0.5 font-mono text-[11px] font-semibold leading-none text-black dark:text-white whitespace-nowrap tabular-nums cursor-pointer select-none transition-transform hover:scale-110"
+              >
+                {latencyText}
+              </span>
+            )}
+            {isSelected && !d.dimmed && d.onDelete && (
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  d.onDelete?.(id);
+                }}
+                title="删除此连线"
+                aria-label="删除此连线"
+                className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-rose-500 text-white shadow-md transition hover:bg-rose-600 active:scale-95"
+              >
+                <span className="text-[12px] font-bold leading-none">×</span>
+              </button>
+            )}
+          </div>
         </EdgeLabelRenderer>
       )}
     </>

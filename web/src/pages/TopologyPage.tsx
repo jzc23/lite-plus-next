@@ -35,6 +35,7 @@ import {
   Server,
   Shield,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -1701,6 +1702,11 @@ function TopologyCanvasInner() {
     [rfNodes, selectedNodeId],
   );
 
+  const selectedEdge = useMemo(
+    () => computedGraph.edges.find((e) => e.id === selectedEdgeId) ?? null,
+    [computedGraph.edges, selectedEdgeId],
+  );
+
   const miniMapNodeColor = useCallback((node: Node): string => {
     if (node.type === 'lane') return 'transparent';
     if (node.type === 'ingress') {
@@ -2180,41 +2186,92 @@ function TopologyCanvasInner() {
         </ReactFlow>
       </div>
 
-      {/* ================= BOTTOM-CENTER FLOATING PATH SIMULATOR BAR ================= */}
-      <div className="pointer-events-none absolute bottom-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 max-w-[80%]">
-        <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-[var(--topo-border)] bg-[var(--topo-glass)] px-2.5 py-1.5 shadow-[var(--topo-shadow-float)] backdrop-blur-xl">
-          <button
-            type="button"
-            onClick={() => setSimOpen(true)}
-            className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[11px] font-semibold transition',
-              trace
-                ? 'border border-[var(--topo-border)] bg-[var(--topo-surface)] text-[var(--topo-fg)] hover:bg-[var(--topo-surface-hover)]'
-                : 'bg-blue-600 text-white shadow-sm hover:bg-blue-500',
-            )}
-          >
-            <Search className="h-3.5 w-3.5" />
-            模拟路径（选用户 · 入站 · 网址）
-          </button>
-          {trace && (
-            <>
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--topo-fg)] max-w-[340px] truncate">
-                <Route className="h-3.5 w-3.5 text-blue-500 shrink-0" />
-                <span className="truncate" title={trace.summary}>
-                  {trace.summary}
+      {/* ================= BOTTOM-CENTER FLOATING BAR (EDGE ACTIONS OR PATH SIMULATOR) ================= */}
+      <div className="pointer-events-none absolute bottom-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 max-w-[92vw] sm:max-w-[80%]">
+        {selectedEdge ? (
+          (() => {
+            const edgeData = selectedEdge.data as TopologyEdgeData | undefined;
+            const categoryText =
+              edgeData?.category === 'firewall'
+                ? '防火墙放行'
+                : edgeData?.category === 'linkage'
+                  ? '中转联动'
+                  : edgeData?.category === 'chain'
+                    ? '链式代理'
+                    : edgeData?.category === 'failover'
+                      ? '故障备线'
+                      : '路由连线';
+            return (
+              <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 rounded-xl border border-[var(--topo-border)] bg-[var(--topo-glass)] px-2.5 py-1.5 shadow-[var(--topo-shadow-float)] backdrop-blur-xl">
+                <span className="max-w-[140px] sm:max-w-[240px] truncate text-[11px] font-medium text-[var(--topo-fg)]" title={edgeData?.label || categoryText}>
+                  {edgeData?.label || categoryText}
                 </span>
+                {!edgeData?.hideLatency && (
+                  <button
+                    type="button"
+                    onClick={() => void handleProbeEdgeLatency(selectedEdge.id, false)}
+                    className="inline-flex h-8 sm:h-7 items-center gap-1 rounded-lg border border-[var(--topo-border)] bg-[var(--topo-surface)] px-2.5 text-[11px] font-medium text-[var(--topo-fg)] transition hover:bg-[var(--topo-surface-hover)] active:scale-95 shrink-0"
+                    title="重新测试连线延迟"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">测延迟</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleDeleteEdgeById(selectedEdge.id)}
+                  className="inline-flex h-8 sm:h-7 items-center gap-1.5 rounded-lg bg-rose-500 px-3 text-[11px] font-semibold text-white shadow-sm transition hover:bg-rose-600 active:scale-95 shrink-0"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  删除连线
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedEdgeId(null)}
+                  className="inline-flex h-7 w-7 sm:h-6 sm:w-6 items-center justify-center rounded-full bg-[var(--topo-muted)] text-[var(--topo-fg-muted)] hover:bg-[var(--topo-surface-hover)] hover:text-[var(--topo-fg)] shrink-0"
+                  title="取消选中"
+                  aria-label="取消选中连线"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setTrace(null)}
-                className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--topo-muted)] text-[var(--topo-fg-muted)] hover:bg-rose-500/15 hover:text-rose-500"
-                title="清除模拟高亮"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </>
-          )}
-        </div>
+            );
+          })()
+        ) : (
+          <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-[var(--topo-border)] bg-[var(--topo-glass)] px-2.5 py-1.5 shadow-[var(--topo-shadow-float)] backdrop-blur-xl">
+            <button
+              type="button"
+              onClick={() => setSimOpen(true)}
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-[11px] font-semibold transition',
+                trace
+                  ? 'border border-[var(--topo-border)] bg-[var(--topo-surface)] text-[var(--topo-fg)] hover:bg-[var(--topo-surface-hover)]'
+                  : 'bg-blue-600 text-white shadow-sm hover:bg-blue-500',
+              )}
+            >
+              <Search className="h-3.5 w-3.5" />
+              模拟路径（选用户 · 入站 · 网址）
+            </button>
+            {trace && (
+              <>
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--topo-fg)] max-w-[340px] truncate">
+                  <Route className="h-3.5 w-3.5 text-blue-500 shrink-0" />
+                  <span className="truncate" title={trace.summary}>
+                    {trace.summary}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTrace(null)}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--topo-muted)] text-[var(--topo-fg-muted)] hover:bg-rose-500/15 hover:text-rose-500"
+                  title="清除模拟高亮"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {/* ================= BOTTOM-RIGHT FLOATING LEGEND PILL ================= */}
