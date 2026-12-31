@@ -351,10 +351,10 @@ func TestAgentReleaseProxyDownloadCachesAuthAndTTL(t *testing.T) {
 		t.Fatal("non-hex checksum entry must be rejected")
 	}
 
-	// Verify install commands include upgrade migration command.
+	// Verify install commands include upgrade migration command without breaking 4-platform Commands map.
 	cmds, err := env.svc.GenerateInstallCommands(ctx, created.Server.UUID, "")
-	if err != nil || !strings.Contains(cmds.Commands["upgrade"], "--upgrade") {
-		t.Fatalf("expected upgrade migration command in install-commands, got %+v err=%v", cmds, err)
+	if err != nil || len(cmds.Commands) != 4 || !strings.Contains(cmds.UpgradeCommand, "--upgrade") {
+		t.Fatalf("expected 4 platform commands + upgrade_command, got %+v err=%v", cmds, err)
 	}
 
 	// Verify backoff progresses cleanly.

@@ -261,10 +261,12 @@ type DeploymentProfile struct {
 	UpdatedAt   string           `json:"updated_at"`
 }
 
-// InstallCommandsResult holds ready-to-run non-root install commands for all 4 platforms.
+// InstallCommandsResult holds ready-to-run non-root install commands for all 4 platforms
+// plus an optional in-place migration/upgrade command for legacy Linux nodes.
 type InstallCommandsResult struct {
-	ServerUUID string            `json:"server_uuid"`
-	Commands   map[string]string `json:"commands"` // linux, windows, macos, docker
+	ServerUUID     string            `json:"server_uuid"`
+	Commands       map[string]string `json:"commands"` // strictly 4 platforms: linux, windows, macos, docker
+	UpgradeCommand string            `json:"upgrade_command,omitempty"`
 }
 
 // NormalizeBandwidth normalizes strings like "100Mbps" -> "100 Mbps", "1gbps" -> "1 Gbps".
@@ -1391,8 +1393,8 @@ func (s *Service) generateInstallCommandsWithHost(ctx context.Context, uuid stri
 			"macos":   macosCmd,
 			"windows": windowsCmd,
 			"docker":  dockerCmd,
-			"upgrade": upgradeCmd,
 		},
+		UpgradeCommand: upgradeCmd,
 	}, nil
 }
 

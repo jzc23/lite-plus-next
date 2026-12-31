@@ -133,6 +133,7 @@ interface BackendCreateServerResult {
 interface BackendInstallCommandsResult {
   server_uuid: string;
   commands: Record<string, string>;
+  upgrade_command?: string;
 }
 
 interface BackendRotateServerTokenResult {
@@ -577,7 +578,7 @@ export function useServerInstallCommand(uuid: string | null, rawToken?: string |
         docker_cmd: res.commands['docker'] ?? '',
         macos_cmd: res.commands['macos'] ?? '',
         windows_cmd: res.commands['windows'] ?? '',
-        upgrade_cmd: res.commands['upgrade'] ?? '',
+        upgrade_cmd: res.upgrade_command ?? res.commands['upgrade'] ?? '',
       };
     },
     retry: false,
@@ -674,6 +675,7 @@ export function useRotateAgentTokenMutation() {
         docker_cmd: cmds.commands['docker'] ?? '',
         macos_cmd: cmds.commands['macos'] ?? '',
         windows_cmd: cmds.commands['windows'] ?? '',
+        upgrade_cmd: cmds.upgrade_command ?? '',
       };
     },
     onSuccess: (data, input) => {
