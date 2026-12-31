@@ -317,6 +317,37 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	sort.Strings(names)
 
+	known := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		known[name] = struct{}{}
+	}
+	appliedRows, err := s.DB.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("list applied schema_migrations: %w", err)
+	}
+	var unknownVersions []string
+	for appliedRows.Next() {
+		var ver string
+		if scanErr := appliedRows.Scan(&ver); scanErr != nil {
+			_ = appliedRows.Close()
+			return fmt.Errorf("scan schema_migrations: %w", scanErr)
+		}
+		if _, ok := known[ver]; !ok {
+			unknownVersions = append(unknownVersions, ver)
+		}
+	}
+	if err := appliedRows.Err(); err != nil {
+		_ = appliedRows.Close()
+		return fmt.Errorf("iterate schema_migrations: %w", err)
+	}
+	if err := appliedRows.Close(); err != nil {
+		return fmt.Errorf("close schema_migrations rows: %w", err)
+	}
+	if len(unknownVersions) > 0 {
+		sort.Strings(unknownVersions)
+		return fmt.Errorf("database schema is newer than this binary (unknown migrations: %s); refusing downgrade", strings.Join(unknownVersions, ", "))
+	}
+
 	for _, name := range names {
 		var exists int
 		if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, name).Scan(&exists); err != nil {

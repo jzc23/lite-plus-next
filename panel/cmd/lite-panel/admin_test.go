@@ -640,3 +640,126 @@ func TestStrictHex64ValidationForMasterKeyEnv(t *testing.T) {
 		}
 	})
 }
+
+func TestOfflineServerChanAndQQBotNotifications(t *testing.T) {
+	t.Run("delivers single-attempt offline notifications to ServerChan and QQBot without Telegram", func(t *testing.T) {
+		fx := setupAdminTestFixture(t)
+		var scHits, qqTokenHits, qqMsgHits atomic.Int32
+		var gotSCAuth, gotQQAuth, gotQQPath string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v1/send":
+				scHits.Add(1)
+				gotSCAuth = r.Header.Get("Authorization")
+				_, _ = w.Write([]byte(`{"code":0,"message":"success"}`))
+			case "/app/getAppAccessToken":
+				qqTokenHits.Add(1)
+				_, _ = w.Write([]byte(`{"access_token":"cli-qq-tok","expires_in":7200}`))
+			case "/v2/groups/GRP_CLI_01/messages":
+				qqMsgHits.Add(1)
+				gotQQAuth = r.Header.Get("Authorization")
+				gotQQPath = r.URL.Path
+				_, _ = w.Write([]byte(`{"id":"m1"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		store, err := db.OpenExisting(ctx, fx.dbPath, false, 5000)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		scKey := "scx-777-OfflineMaxSecretKey"
+		scEnc, err := fx.keys.Encrypt(crypto.PurposeServerChanKey, []byte(scKey), []byte(serverChanKeyAAD))
+		if err != nil {
+			t.Fatalf("encrypt sc key: %v", err)
+		}
+		qqSec := "OfflineQQSecretValue"
+		qqEnc, err := fx.keys.Encrypt(crypto.PurposeQQBotSecret, []byte(qqSec), []byte(qqBotSecretAAD))
+		if err != nil {
+			t.Fatalf("encrypt qq secret: %v", err)
+		}
+		nowStr := db.FormatUTC(time.Now().UTC())
+		_, err = store.DB.ExecContext(ctx, `
+			INSERT INTO notify_serverchan_config (id, enabled, send_key_enc, api_base_url, tags, updated_at)
+			VALUES (1, 1, ?, ?, 'security', ?)
+		`, scEnc, srv.URL, nowStr)
+		if err != nil {
+			t.Fatalf("seed serverchan: %v", err)
+		}
+		_, err = store.DB.ExecContext(ctx, `
+			INSERT INTO notify_qqbot_config (id, enabled, app_id, client_secret_enc, target_type, target_id, api_base_url, updated_at)
+			VALUES (1, 1, '1020001', ?, 'group', 'GRP_CLI_01', ?, ?)
+		`, qqEnc, srv.URL, nowStr)
+		if err != nil {
+			t.Fatalf("seed qqbot: %v", err)
+		}
+		_ = store.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runAdminCLIWithDeps([]string{
+			"revoke-sessions",
+			"--db", fx.dbPath,
+			"--master-key-file", fx.masterKeyFile,
+			"--yes",
+			"--no-backup",
+		}, strings.NewReader(""), &stdout, &stderr, adminCLIDeps{
+			httpClient: srv.Client(),
+		})
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d stderr=%s", code, stderr.String())
+		}
+		if scHits.Load() != 1 || gotSCAuth != "Bearer "+scKey {
+			t.Fatalf("expected 1 ServerChan Max hit with Bearer auth, got hits=%d auth=%q", scHits.Load(), gotSCAuth)
+		}
+		if qqTokenHits.Load() != 1 || qqMsgHits.Load() != 1 || gotQQAuth != "QQBot cli-qq-tok" || gotQQPath != "/v2/groups/GRP_CLI_01/messages" {
+			t.Fatalf("unexpected QQBot offline calls: tok=%d msg=%d auth=%q path=%q", qqTokenHits.Load(), qqMsgHits.Load(), gotQQAuth, gotQQPath)
+		}
+	})
+
+	t.Run("failure does not rollback DB and redacts secrets in stderr", func(t *testing.T) {
+		fx := setupAdminTestFixture(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			if r.URL.Path == "/app/getAppAccessToken" {
+				_, _ = w.Write([]byte(`{"code":100016,"message":"bad secret QQLeakCheck888"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":40001,"message":"bad key SCTLeakCheck999"}`))
+		}))
+		defer srv.Close()
+
+		ctx := context.Background()
+		store, err := db.OpenExisting(ctx, fx.dbPath, false, 5000)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		scEnc, _ := fx.keys.Encrypt(crypto.PurposeServerChanKey, []byte("SCTLeakCheck999"), []byte(serverChanKeyAAD))
+		qqEnc, _ := fx.keys.Encrypt(crypto.PurposeQQBotSecret, []byte("QQLeakCheck888"), []byte(qqBotSecretAAD))
+		nowStr := db.FormatUTC(time.Now().UTC())
+		_, _ = store.DB.ExecContext(ctx, `INSERT INTO notify_serverchan_config (id, enabled, send_key_enc, api_base_url, updated_at) VALUES (1, 1, ?, ?, ?)`, scEnc, srv.URL, nowStr)
+		_, _ = store.DB.ExecContext(ctx, `INSERT INTO notify_qqbot_config (id, enabled, app_id, client_secret_enc, target_type, target_id, api_base_url, updated_at) VALUES (1, 1, '1020001', ?, 'c2c', 'U1', ?, ?)`, qqEnc, srv.URL, nowStr)
+		_ = store.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runAdminCLIWithDeps([]string{
+			"revoke-sessions",
+			"--db", fx.dbPath,
+			"--master-key-file", fx.masterKeyFile,
+			"--yes",
+			"--no-backup",
+		}, strings.NewReader(""), &stdout, &stderr, adminCLIDeps{
+			httpClient: srv.Client(),
+		})
+		if code != 0 {
+			t.Fatalf("expected commit to succeed despite notification failure, got %d stderr=%s", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "SCTLeakCheck999") || strings.Contains(stderr.String(), "QQLeakCheck888") {
+			t.Fatalf("expected secrets to be redacted from stderr, got: %s", stderr.String())
+		}
+	})
+}

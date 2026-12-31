@@ -581,6 +581,7 @@ export interface NotifyTelegramConfig {
   enabled: boolean;
   bot_token_masked: string;
   has_bot_token: boolean;
+  credential_error?: boolean;
   chat_id: string;
   message_thread_id: string;
   api_base_url: string;
@@ -591,6 +592,33 @@ export interface NotifyTelegramConfig {
   enable_inline_actions?: boolean;
   silence_mode: 'off' | '24h' | '3d' | '7d' | 'forever';
   silence_until: string | null;
+}
+
+export interface NotifyServerChanConfig {
+  enabled: boolean;
+  has_send_key: boolean;
+  send_key_masked: string;
+  credential_error?: boolean;
+  detected_edition?: 'max' | 'sc3' | 'turbo' | '';
+  api_base_url: string;
+  channel: string;
+  openid: string;
+  tags: string;
+  noip: boolean;
+  updated_at?: string;
+}
+
+export interface NotifyQQBotConfig {
+  enabled: boolean;
+  app_id: string;
+  has_client_secret: boolean;
+  client_secret_masked: string;
+  credential_error?: boolean;
+  target_type: 'c2c' | 'group' | 'channel';
+  target_id: string;
+  api_base_url: string;
+  token_url: string;
+  updated_at?: string;
 }
 
 export interface NotifyNodeSilence {

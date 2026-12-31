@@ -27,6 +27,8 @@ import type {
   MonitorNodeReading,
   MonitorTargetItem,
   NotifyNodeSilence,
+  NotifyQQBotConfig,
+  NotifyServerChanConfig,
   NotifyTelegramConfig,
   OnlineIpEntry,
   OutboundItem,
@@ -1817,7 +1819,10 @@ export function useSaveNotifyConfigMutation() {
     mutationFn: (
       payload: Partial<NotifyTelegramConfig> & { bot_token?: string },
     ) => apiRequest<NotifyTelegramConfig>('/api/v1/notify/telegram', { method: 'PUT', body: payload }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['notify', 'telegram'] }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'telegram'], data);
+      void qc.invalidateQueries({ queryKey: ['notify', 'telegram'] });
+    },
   });
 }
 
@@ -1843,11 +1848,108 @@ export function useTelegramPreview(
   return useQuery({
     queryKey: ['notify', 'telegram', 'preview', eventType],
     queryFn: () =>
-      apiRequest<{ event_type: string; text: string }>('/api/v1/notify/telegram/preview', {
+      apiRequest<{
+        event_type: string;
+        text: string;
+        serverchan_title?: string;
+        serverchan_desp?: string;
+      }>('/api/v1/notify/telegram/preview', {
         method: 'POST',
         body: { event_type: eventType },
       }),
     retry: false,
+  });
+}
+
+// ============================================================================
+// ServerChan Notify
+// ============================================================================
+export function useServerChanConfig() {
+  return useQuery({
+    queryKey: ['notify', 'serverchan'],
+    queryFn: () => apiRequest<NotifyServerChanConfig>('/api/v1/notify/serverchan'),
+    retry: false,
+  });
+}
+
+export function useSaveServerChanConfigMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (
+      payload: Partial<NotifyServerChanConfig> & { send_key?: string },
+    ) =>
+      apiRequest<NotifyServerChanConfig>('/api/v1/notify/serverchan', {
+        method: 'PUT',
+        body: payload,
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'serverchan'], data);
+      void qc.invalidateQueries({ queryKey: ['notify', 'serverchan'] });
+    },
+  });
+}
+
+export function useTestServerChanNotifyMutation() {
+  return useMutation({
+    mutationFn: (payload?: {
+      send_key?: string;
+      api_base_url?: string;
+      channel?: string;
+      openid?: string;
+      tags?: string;
+      noip?: boolean;
+      message?: string;
+    }) =>
+      apiRequest<{ ok: boolean; message?: string }>('/api/v1/notify/serverchan/test', {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
+  });
+}
+
+// ============================================================================
+// QQBot Notify
+// ============================================================================
+export function useQQBotConfig() {
+  return useQuery({
+    queryKey: ['notify', 'qqbot'],
+    queryFn: () => apiRequest<NotifyQQBotConfig>('/api/v1/notify/qqbot'),
+    retry: false,
+  });
+}
+
+export function useSaveQQBotConfigMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (
+      payload: Partial<NotifyQQBotConfig> & { client_secret?: string },
+    ) =>
+      apiRequest<NotifyQQBotConfig>('/api/v1/notify/qqbot', {
+        method: 'PUT',
+        body: payload,
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'qqbot'], data);
+      void qc.invalidateQueries({ queryKey: ['notify', 'qqbot'] });
+    },
+  });
+}
+
+export function useTestQQBotNotifyMutation() {
+  return useMutation({
+    mutationFn: (payload?: {
+      app_id?: string;
+      client_secret?: string;
+      target_type?: 'c2c' | 'group' | 'channel';
+      target_id?: string;
+      api_base_url?: string;
+      token_url?: string;
+      message?: string;
+    }) =>
+      apiRequest<{ ok: boolean; message?: string }>('/api/v1/notify/qqbot/test', {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
   });
 }
 
