@@ -155,23 +155,28 @@ func NewAgentRuntime(cfg wsclient.Config, dataDir string) (*AgentRuntime, error)
 		ledger, _ = probe.NewTrafficLedger("", probe.ResetSchedule{})
 	}
 
-	upgradeHTTPClient := &http.Client{
+	upgradePanelHTTPClient := &http.Client{
 		Timeout: 120 * time.Second,
 		Transport: &http.Transport{
 			TLSClientConfig: tlsCfg.Clone(),
 		},
 	}
+	// External fallback downloads (e.g. GitHub Releases) MUST NEVER inherit --insecure-tls.
+	upgradeExternalHTTPClient := &http.Client{
+		Timeout: 120 * time.Second,
+	}
 	upgradeMgr := upgrade.NewManager(upgrade.Config{
-		Layout:           layout,
-		CurrentVersion:   currentAgentVersion(),
-		AgentToken:       cfg.BearerToken,
-		PanelEndpointURL: panelBaseURL,
-		HTTPClient:       upgradeHTTPClient,
-		Logger:           cfg.Logger,
-		ActiveConnsFn:    proxyMgr.ActiveBusinessConns,
-		IdleSecondsFn:    proxyMgr.IdleSeconds,
-		OnResult: func(ev upgrade.ResultEvent) {
-			_ = client.SendEvent(wsproto.EventAgentUpgradeResult, ev.Detail, map[string]any{
+		Layout:             layout,
+		CurrentVersion:     currentAgentVersion(),
+		AgentToken:         cfg.BearerToken,
+		PanelEndpointURL:   panelBaseURL,
+		PanelHTTPClient:    upgradePanelHTTPClient,
+		ExternalHTTPClient: upgradeExternalHTTPClient,
+		Logger:             cfg.Logger,
+		ActiveConnsFn:      proxyMgr.ActiveBusinessConns,
+		IdleSecondsFn:      proxyMgr.IdleSeconds,
+		OnResult: func(ev upgrade.ResultEvent) error {
+			return client.SendEvent(wsproto.EventAgentUpgradeResult, ev.Detail, map[string]any{
 				"outcome":      ev.Outcome,
 				"from_version": ev.FromVersion,
 				"to_version":   ev.ToVersion,
@@ -197,9 +202,9 @@ func NewAgentRuntime(cfg wsclient.Config, dataDir string) (*AgentRuntime, error)
 				SelfUpgrade:     upgradeMgr.CanSelfUpgrade(),
 			}
 		},
-		UpgradeStatusFn: func() (int, int, string, string, string) {
+		UpgradeStatusFn: func() (int, int, string, string, string, bool) {
 			st := upgradeMgr.Status()
-			return st.ActiveProxyConns, st.IdleSeconds, st.State, st.StagedVersion, st.LastError
+			return st.ActiveProxyConns, st.IdleSeconds, st.State, st.StagedVersion, st.LastError, st.HasBackup
 		},
 		OnPublicIPChanged: func(ip4, ip6 string) {
 			_ = client.Enqueue(wsproto.TypeEventNotify, wsproto.EventNotifyPayload{
@@ -569,8 +574,25 @@ func (a *AgentRuntime) registerHandlers() {
 
 	a.Client.RegisterHandler(wsproto.TypeAgentUpgradeCancel, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
 		var p wsproto.AgentUpgradeCancelPayload
-		_ = f.DecodePayload(&p)
+		if len(f.Payload) > 0 {
+			if err := f.DecodePayload(&p); err != nil {
+				return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade.cancel payload")
+			}
+		}
 		ack := a.Upgrade.Cancel(p.Reason)
+		a.wakeMetricsLoop()
+		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, ack)
+		return &rep, err
+	})
+
+	a.Client.RegisterHandler(wsproto.TypeAgentUpgradeRollback, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
+		var p wsproto.AgentUpgradeRollbackPayload
+		if len(f.Payload) > 0 {
+			if err := f.DecodePayload(&p); err != nil {
+				return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade.rollback payload")
+			}
+		}
+		ack, _ := a.Upgrade.Rollback(ctx, p)
 		a.wakeMetricsLoop()
 		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, ack)
 		return &rep, err

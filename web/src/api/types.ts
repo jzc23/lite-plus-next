@@ -96,9 +96,11 @@ export interface ServerItem {
   upgrade_window_start?: string;
   upgrade_window_end?: string;
   upgrade_timezone?: string;
-  upgrade_status?: ServerUpgradeStatus | string;
+  upgrade_status?: ServerUpgradeStatus;
   upgrade_staged_version?: string;
   upgrade_error?: string;
+  upgrade_rolled_back_version?: string;
+  has_upgrade_backup?: boolean;
   active_proxy_conns?: number;
   idle_seconds?: number;
   avg_latency_ms?: number;
@@ -110,9 +112,11 @@ export interface ServerItem {
 
 export interface TriggerServerUpgradeRequest {
   uuid: string;
-  action: 'stage' | 'apply' | 'cancel';
+  action: 'stage' | 'apply' | 'cancel' | 'rollback' | 'reset';
   force?: boolean;
+  allow_downgrade?: boolean;
   target_version?: string;
+  reason?: string;
 }
 
 export interface TriggerServerUpgradeResponse {
@@ -121,9 +125,11 @@ export interface TriggerServerUpgradeResponse {
   target_version: string;
   ack: {
     ok: boolean;
+    error_code?: string;
     state: string;
-    current_version: string;
+    current_version?: string;
     staged_version?: string;
+    has_backup?: boolean;
     active_proxy_conns?: number;
     idle_seconds?: number;
     detail?: string;
@@ -134,6 +140,7 @@ export interface BatchUpgradeServersRequest {
   uuids?: string[];
   action: 'stage' | 'apply' | 'cancel';
   force?: boolean;
+  allow_downgrade?: boolean;
   target_version?: string;
 }
 
@@ -147,6 +154,18 @@ export interface BatchUpgradeServersResponse {
   }>;
 }
 
+export interface AgentUpgradeHistoryItem {
+  id: number;
+  server_uuid: string;
+  action: string;
+  from_version: string;
+  to_version: string;
+  status: string;
+  detail: string;
+  actor: string;
+  created_at: string;
+}
+
 export interface ServerInstallCommandResponse {
   server_uuid: string;
   agent_token?: string;
@@ -157,6 +176,7 @@ export interface ServerInstallCommandResponse {
   docker_cmd: string;
   macos_cmd?: string;
   windows_cmd?: string;
+  upgrade_cmd?: string;
 }
 
 export interface VirtualInboundItem {

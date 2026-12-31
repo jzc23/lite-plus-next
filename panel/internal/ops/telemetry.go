@@ -76,6 +76,7 @@ type nodeTelemetry struct {
 	lastUpgradeStatus  string
 	lastStagedVersion  string
 	lastUpgradeError   string
+	lastHasBackup      bool
 	lastOnline         bool
 }
 
@@ -131,6 +132,7 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 			(payload.UpgradeState != "" && payload.UpgradeState != prevNT.lastUpgradeStatus) ||
 			(payload.StagedVersion != prevNT.lastStagedVersion) ||
 			(payload.UpgradeError != prevNT.lastUpgradeError) ||
+			(payload.UpgradeState != "" && payload.HasUpgradeBackup != prevNT.lastHasBackup) ||
 			!prevNT.lastOnline {
 			metaChanged = true
 		}
@@ -176,9 +178,20 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 				region = CASE WHEN ? != '' THEN ? ELSE region END,
 				capabilities_json = CASE WHEN ? != '{}' THEN ? ELSE capabilities_json END,
 				agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
-				upgrade_status = CASE WHEN ? != '' THEN ? ELSE upgrade_status END,
-				upgrade_staged_version = CASE WHEN ? != '' THEN ? ELSE upgrade_staged_version END,
-				upgrade_error = CASE WHEN ? != '' THEN ? WHEN ? = 'idle' THEN '' ELSE upgrade_error END,
+				upgrade_status = CASE
+					WHEN ? != '' AND NOT (upgrade_status = 'rolled_back' AND ? = 'idle') THEN ?
+					ELSE upgrade_status
+				END,
+				upgrade_staged_version = CASE
+					WHEN ? != '' AND NOT (upgrade_status = 'rolled_back' AND ? = 'idle') THEN ?
+					ELSE upgrade_staged_version
+				END,
+				upgrade_error = CASE
+					WHEN ? != '' THEN ?
+					WHEN ? = 'idle' AND upgrade_status != 'rolled_back' THEN ''
+					ELSE upgrade_error
+				END,
+				has_upgrade_backup = CASE WHEN ? != '' THEN ? ELSE has_upgrade_backup END,
 				online = 1,
 				last_seen_at = ?,
 				updated_at = ?
@@ -186,9 +199,10 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 		`, payload.PublicIPv4, payload.PublicIPv4, payload.PublicIPv6, payload.PublicIPv6,
 			detectedRegion, detectedRegion, capsBytes, capsBytes,
 			payload.AgentVersion, payload.AgentVersion,
-			payload.UpgradeState, payload.UpgradeState,
-			payload.UpgradeState, payload.StagedVersion,
+			payload.UpgradeState, payload.UpgradeState, payload.UpgradeState,
+			payload.UpgradeState, payload.UpgradeState, payload.StagedVersion,
 			payload.UpgradeError, payload.UpgradeError, payload.UpgradeState,
+			payload.UpgradeState, boolToInt(payload.HasUpgradeBackup),
 			nowStr, nowStr, nodeUUID)
 	}
 	if ipChanged {
@@ -278,6 +292,7 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 			nt.lastUpgradeStatus = payload.UpgradeState
 			nt.lastStagedVersion = payload.StagedVersion
 			nt.lastUpgradeError = payload.UpgradeError
+			nt.lastHasBackup = payload.HasUpgradeBackup
 		}
 	}
 	sample := MetricSample{Timestamp: now, Metrics: payload}
@@ -402,12 +417,54 @@ func (s *Service) HandleEventNotify(ctx context.Context, nodeUUID string, frame 
 	}
 
 	s.recordAudit(nil, "agent.event."+ev.Kind, "server", nodeUUID, audit.StatusOK, map[string]any{
-		"message": ev.Message,
+		"message": truncateString(ev.Message, 512),
 		"ipv4":    ev.PublicIP4,
 		"ipv6":    ev.PublicIP6,
-		"meta":    ev.Meta,
+		"meta":    sanitizeEventMeta(ev.Meta),
 	})
 	return nil, nil
+}
+
+func truncateString(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}
+
+func sanitizeEventMeta(meta map[string]any) map[string]any {
+	if len(meta) == 0 {
+		return nil
+	}
+	out := make(map[string]any, min(len(meta), 16))
+	count := 0
+	for k, v := range meta {
+		if count >= 16 {
+			break
+		}
+		key := truncateString(strings.TrimSpace(k), 64)
+		if key == "" {
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			out[key] = truncateString(val, 512)
+		case float64, bool, int, int64:
+			out[key] = val
+		default:
+			out[key] = truncateString(strings.TrimSpace(string(mustJSONBytes(val))), 256)
+		}
+		count++
+	}
+	return out
+}
+
+func mustJSONBytes(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // HandleNodeStateChange hooks into ws.Hub.OnNodeState for offline/online grace alerts, auto-renewal on connect, and CF probe sync.

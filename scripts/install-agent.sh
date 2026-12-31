@@ -110,7 +110,8 @@ done
 
 INSTALL_DIR="${INSTALL_DIR%/}"
 BIN_PATH="${INSTALL_DIR}/bin/lite-agent"
-GUARD_PATH="${INSTALL_DIR}/bin/prestart-guard.sh"
+GUARD_DIR="/usr/local/libexec/lite-agent"
+GUARD_PATH="${GUARD_DIR}/prestart-guard.sh"
 
 if [ "$(id -u)" -ne 0 ]; then
   log_err "请使用 root 权限或 sudo 运行此脚本"
@@ -150,7 +151,8 @@ do_uninstall() {
   systemctl disable "${SERVICE_NAME}.service" lite-plus-firewall.service 2>/dev/null || true
   rm -f "/etc/systemd/system/${SERVICE_NAME}.service" /etc/systemd/system/lite-plus-firewall.service
   systemctl daemon-reload
-  rm -f "$BIN_PATH" "$GUARD_PATH" "$SYMLINK_PATH"
+  rm -f "$BIN_PATH" "${BIN_PATH}.bak" "${BIN_PATH}.new" "${INSTALL_DIR}/upgrade/state.json" "$GUARD_PATH" "$SYMLINK_PATH"
+  rmdir "$GUARD_DIR" 2>/dev/null || true
 
   if [ "$PURGE" = "1" ]; then
     rm -rf "$INSTALL_DIR" /etc/sysctl.d/zzz-lite-plus-tuning.conf /etc/systemd/journald.conf.d/99-lite-plus-limit.conf
@@ -195,55 +197,65 @@ compute_sha256() {
 }
 
 write_prestart_guard() {
-  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/upgrade"
+  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/upgrade" "${GUARD_DIR}"
   cat >"${GUARD_PATH}" <<EOF
 #!/bin/sh
 set -eu
+umask 077
 DATA_DIR="${INSTALL_DIR}"
-STATE_FILE="\${DATA_DIR}/upgrade/state.json"
+UPG_DIR="\${DATA_DIR}/upgrade"
+STATE_FILE="\${UPG_DIR}/state.json"
 LIVE_BIN="\${DATA_DIR}/bin/lite-agent"
 BAK_BIN="\${DATA_DIR}/bin/lite-agent.bak"
 
 [ -f "\$STATE_FILE" ] || exit 0
 
-STATUS=\$(sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1)
+STATUS=\$(sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1 | tr -cd 'a-z_')
 [ "\$STATUS" = "verifying" ] || exit 0
 
-ATTEMPTS=\$(sed -n 's/.*"attempts"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' "\$STATE_FILE" | head -n 1)
-MAX_ATTEMPTS=\$(sed -n 's/.*"max_attempts"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' "\$STATE_FILE" | head -n 1)
-FROM_VER=\$(sed -n 's/.*"from_version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1)
-TO_VER=\$(sed -n 's/.*"to_version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1)
-SHA=\$(sed -n 's/.*"staged_sha256"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1)
+ATTEMPTS=\$(sed -n 's/.*"attempts"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' "\$STATE_FILE" | head -n 1 | tr -cd '0-9')
+MAX_ATTEMPTS=\$(sed -n 's/.*"max_attempts"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' "\$STATE_FILE" | head -n 1 | tr -cd '0-9')
+FROM_VER=\$(sed -n 's/.*"from_version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1 | tr -cd '0-9A-Za-z._+-')
+TO_VER=\$(sed -n 's/.*"to_version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1 | tr -cd '0-9A-Za-z._+-')
+SHA=\$(sed -n 's/.*"staged_sha256"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' "\$STATE_FILE" | head -n 1 | tr -cd '0-9a-fA-F')
 
 ATTEMPTS=\${ATTEMPTS:-0}
 MAX_ATTEMPTS=\${MAX_ATTEMPTS:-2}
 NEXT=\$((ATTEMPTS + 1))
 NOW=\$(date +%s 2>/dev/null || echo 0)
+TMP_STATE=\$(mktemp "\${UPG_DIR}/.state.XXXXXX")
+trap 'rm -f "\$TMP_STATE"' EXIT
 
 if [ "\$NEXT" -gt "\$MAX_ATTEMPTS" ]; then
   if [ -f "\$BAK_BIN" ]; then
     mv -f "\$BAK_BIN" "\$LIVE_BIN"
     chmod 0755 "\$LIVE_BIN" || true
   fi
-  cat >"\${STATE_FILE}.tmp" <<JSON
-{"status":"rolled_back","from_version":"\${FROM_VER}","to_version":"\${TO_VER}","attempts":\${NEXT},"max_attempts":\${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot; prestart guard automatically restored previous version","updated_at_unix":\${NOW}}
+  cat >"\$TMP_STATE" <<JSON
+{"schema_version":1,"status":"rolled_back","from_version":"\${FROM_VER}","to_version":"\${TO_VER}","attempts":\${NEXT},"max_attempts":\${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot; prestart guard automatically restored previous version","updated_at_unix":\${NOW}}
 JSON
-  mv -f "\${STATE_FILE}.tmp" "\$STATE_FILE"
+  chmod 0600 "\$TMP_STATE"
+  mv -f "\$TMP_STATE" "\$STATE_FILE"
+  trap - EXIT
   exit 0
 fi
 
-cat >"\${STATE_FILE}.tmp" <<JSON
-{"status":"verifying","from_version":"\${FROM_VER}","to_version":"\${TO_VER}","staged_sha256":"\${SHA}","attempts":\${NEXT},"max_attempts":\${MAX_ATTEMPTS},"updated_at_unix":\${NOW}}
+cat >"\$TMP_STATE" <<JSON
+{"schema_version":1,"status":"verifying","from_version":"\${FROM_VER}","to_version":"\${TO_VER}","staged_sha256":"\${SHA}","attempts":\${NEXT},"max_attempts":\${MAX_ATTEMPTS},"updated_at_unix":\${NOW}}
 JSON
-mv -f "\${STATE_FILE}.tmp" "\$STATE_FILE"
+chmod 0600 "\$TMP_STATE"
+mv -f "\$TMP_STATE" "\$STATE_FILE"
+trap - EXIT
 exit 0
 EOF
-  chown "${RUN_USER}:${RUN_USER}" "${GUARD_PATH}"
+  # Installed as root:root 0755 so the non-root Agent can execute it but cannot tamper with it.
+  chown root:root "${GUARD_PATH}"
   chmod 0755 "${GUARD_PATH}"
 }
 
 install_binary() {
-  TMP_DIR="$(mktemp -d)"
+  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/upgrade"
+  TMP_DIR="$(mktemp -d "${INSTALL_DIR}/bin/.install-XXXXXX")"
   trap 'rm -rf "$TMP_DIR"' EXIT
 
   if [ "$USE_OFFICIAL_CHECKSUM" = "0" ] && [ -z "$EXPECTED_SHA256" ] && [ "$ALLOW_UNVERIFIED" != "1" ]; then
@@ -282,12 +294,12 @@ install_binary() {
     log_warn "已显式指定 --allow-unverified，跳过自定义 URL 的 SHA256 校验"
   fi
 
-  mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/upgrade"
   if id -u "$RUN_USER" >/dev/null 2>&1; then
     chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}/bin" "${INSTALL_DIR}/upgrade"
     chown "${RUN_USER}:${RUN_USER}" "${TMP_DIR}/${AGENT_ASSET}"
   fi
   chmod 0755 "${TMP_DIR}/${AGENT_ASSET}"
+  # Same-filesystem atomic rename inside ${INSTALL_DIR}/bin
   mv -f "${TMP_DIR}/${AGENT_ASSET}" "$BIN_PATH"
   ln -sfn "$BIN_PATH" "$SYMLINK_PATH"
 }
@@ -297,14 +309,30 @@ if [ "$ACTION" = "upgrade" ]; then
   write_prestart_guard
   UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
   if [ -f "$UNIT_FILE" ]; then
-    # Migrate legacy /usr/local/bin/lite-agent unit to non-root self-upgradeable bin path + ExecStartPre guard
+    UNIT_BAK="${UNIT_FILE}.bak.$(date +%s)"
+    cp -p "$UNIT_FILE" "$UNIT_BAK"
+    # Migrate legacy /usr/local/bin/lite-agent unit to non-root self-upgradeable bin path + tamper-proof ExecStartPre guard
     if grep -q "ExecStart=/usr/local/bin/lite-agent" "$UNIT_FILE"; then
       sed -i "s|ExecStart=/usr/local/bin/lite-agent|ExecStart=${BIN_PATH}|g" "$UNIT_FILE"
     fi
-    if ! grep -q "ExecStartPre=" "$UNIT_FILE"; then
+    if grep -q "ExecStartPre=/bin/sh ${INSTALL_DIR}/bin/prestart-guard.sh" "$UNIT_FILE"; then
+      sed -i "s|ExecStartPre=/bin/sh ${INSTALL_DIR}/bin/prestart-guard.sh|ExecStartPre=/bin/sh ${GUARD_PATH}|g" "$UNIT_FILE"
+    elif ! grep -q "ExecStartPre=" "$UNIT_FILE"; then
       sed -i "/^ExecStart=/i ExecStartPre=/bin/sh ${GUARD_PATH}" "$UNIT_FILE"
     fi
-    systemctl daemon-reload
+    if ! grep -q "^ReadWritePaths=" "$UNIT_FILE"; then
+      sed -i "/^ExecStartPre=/i ReadWritePaths=${INSTALL_DIR}" "$UNIT_FILE"
+    fi
+    if ! grep -q "^AmbientCapabilities=" "$UNIT_FILE"; then
+      sed -i "/^ExecStartPre=/i AmbientCapabilities=${CAPS}" "$UNIT_FILE"
+    fi
+    if ! systemctl daemon-reload; then
+      log_err "systemd daemon-reload 失败，正在回滚 unit 备份 ${UNIT_BAK}"
+      mv -f "$UNIT_BAK" "$UNIT_FILE"
+      systemctl daemon-reload || true
+      exit 1
+    fi
+    rm -f "$UNIT_BAK"
     systemctl restart "${SERVICE_NAME}.service"
     log_ok "Lite-Plus Agent (${SERVICE_NAME}) 已原地升级并启用非 root 面板自升级能力"
     exit 0

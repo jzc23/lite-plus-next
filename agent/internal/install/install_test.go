@@ -32,7 +32,7 @@ func TestSystemdSandboxAndNonRootFirewallUnit(t *testing.T) {
 		"Environment=GOGC=50",
 		"Environment=AGENT_DATA_DIR=/opt/lite-plus-agent",
 		"Environment=XRAY_LOCATION_ASSET=/opt/lite-plus-agent/geodata",
-		"ExecStartPre=/bin/sh /opt/lite-plus-agent/bin/prestart-guard.sh",
+		"ExecStartPre=/bin/sh /usr/local/libexec/lite-agent/prestart-guard.sh",
 		"ExecStart=/opt/lite-plus-agent/bin/lite-agent --data-dir=/opt/lite-plus-agent",
 	}
 	for _, needle := range required {
@@ -167,7 +167,11 @@ func TestPreStartGuardCrashLoopRollback(t *testing.T) {
 		t.Fatalf("expected rollback to good-v3.0.0 on attempt 3, got %q", string(gotLive))
 	}
 	gotState, _ := os.ReadFile(statePath)
-	if !strings.Contains(string(gotState), `"status":"rolled_back"`) || !strings.Contains(string(gotState), `"to_version":"3.2.0"`) {
-		t.Fatalf("expected rolled_back state file, got %s", string(gotState))
+	if !strings.Contains(string(gotState), `"status":"rolled_back"`) || !strings.Contains(string(gotState), `"schema_version":1`) || !strings.Contains(string(gotState), `"to_version":"3.2.0"`) {
+		t.Fatalf("expected rolled_back state file with schema_version=1, got %s", string(gotState))
+	}
+	stInfo, err := os.Stat(statePath)
+	if err != nil || stInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected state.json permissions 0600, got %v err=%v", stInfo.Mode().Perm(), err)
 	}
 }

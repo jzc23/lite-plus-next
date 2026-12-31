@@ -18,7 +18,7 @@ var (
 
 // EffectiveVersion returns the panel's semantic build version.
 func EffectiveVersion() string {
-	if Version != "" && Version != "3.0.0" {
+	if Version != "" && Version != buildinfo.DefaultVersion {
 		return Version
 	}
 	if buildinfo.Version != "" {

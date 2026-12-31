@@ -4,6 +4,7 @@ import { apiRequest, apiRequestText } from './client';
 import { formatStatsBucketLabel } from '../lib/statsFormat';
 import type { components } from './generated/schema';
 import type {
+  AgentUpgradeHistoryItem,
   AiToolDefinition,
   AlertEventItem,
   BatchUpgradeServersRequest,
@@ -576,6 +577,7 @@ export function useServerInstallCommand(uuid: string | null, rawToken?: string |
         docker_cmd: res.commands['docker'] ?? '',
         macos_cmd: res.commands['macos'] ?? '',
         windows_cmd: res.commands['windows'] ?? '',
+        upgrade_cmd: res.commands['upgrade'] ?? '',
       };
     },
     retry: false,
@@ -605,7 +607,10 @@ export function useTriggerServerUpgradeMutation() {
           body,
         },
       ),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: ['servers'] });
+      void qc.invalidateQueries({ queryKey: ['servers', vars.uuid, 'upgrade-history'] });
+    },
   });
 }
 
@@ -617,7 +622,29 @@ export function useBatchUpgradeServersMutation() {
         method: 'POST',
         body,
       }),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+  });
+}
+
+export function useServerUpgradeHistory(uuid: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ['servers', uuid ?? '', 'upgrade-history'],
+    enabled: Boolean(uuid) && enabled,
+    queryFn: async () => {
+      const res = await apiRequest<ListWrap<AgentUpgradeHistoryItem>>(
+        `/api/v1/servers/${encodeURIComponent(uuid ?? '')}/upgrade-history?limit=20`,
+      );
+      return unwrapList(res);
+    },
+  });
+}
+
+export function useClearUpgradeCacheMutation() {
+  return useMutation({
+    mutationFn: () =>
+      apiRequest<{ ok: boolean }>('/api/v1/servers/upgrade-cache/clear', {
+        method: 'POST',
+      }),
   });
 }
 

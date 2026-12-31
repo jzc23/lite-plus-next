@@ -31,10 +31,11 @@ const (
 	TypeProtectionGroupSnapshot = "protection.group_snapshot"
 
 	// Agent Runtime Config & Self-Upgrade RPCs
-	TypeAgentConfigApply   = "agent.config.apply"
-	TypeAgentUpgradeStage  = "agent.upgrade.stage"
-	TypeAgentUpgradeApply  = "agent.upgrade.apply"
-	TypeAgentUpgradeCancel = "agent.upgrade.cancel"
+	TypeAgentConfigApply     = "agent.config.apply"
+	TypeAgentUpgradeStage    = "agent.upgrade.stage"
+	TypeAgentUpgradeApply    = "agent.upgrade.apply"
+	TypeAgentUpgradeCancel   = "agent.upgrade.cancel"
+	TypeAgentUpgradeRollback = "agent.upgrade.rollback"
 )
 
 // Locked adaptive metrics interval modes.
@@ -97,11 +98,12 @@ type SystemMetricsPayload struct {
 	AgentVersion     string        `json:"agent_version,omitempty"`
 	XrayVersion      string        `json:"xray_version,omitempty"`
 	SingVersion      string        `json:"sing_box_version,omitempty"`
-	ActiveProxyConns int           `json:"active_proxy_conns,omitempty"`
-	IdleSeconds      int           `json:"idle_seconds,omitempty"`
+	ActiveProxyConns *int          `json:"active_proxy_conns,omitempty"`
+	IdleSeconds      *int          `json:"idle_seconds,omitempty"`
 	UpgradeState     string        `json:"upgrade_state,omitempty"`
 	StagedVersion    string        `json:"staged_version,omitempty"`
 	UpgradeError     string        `json:"upgrade_error,omitempty"`
+	HasUpgradeBackup bool          `json:"has_upgrade_backup,omitempty"`
 	Capabilities     *AgentCaps    `json:"capabilities,omitempty"`
 }
 
@@ -484,10 +486,13 @@ type AgentConfigApplyPayload struct {
 // AgentUpgradeStagePayload instructs an Agent to download and pre-verify a new binary
 // without interrupting running proxy traffic (Phase 1 of zero-disruption two-phase upgrade).
 type AgentUpgradeStagePayload struct {
-	TargetVersion string `json:"target_version"`
-	DownloadURL   string `json:"download_url"`
-	FallbackURL   string `json:"fallback_url,omitempty"`
-	SHA256        string `json:"sha256"`
+	TargetVersion  string `json:"target_version"`
+	DownloadURL    string `json:"download_url"`
+	FallbackURL    string `json:"fallback_url,omitempty"`
+	SHA256         string `json:"sha256"`
+	ExpectedSize   int64  `json:"expected_size,omitempty"`
+	Signature      string `json:"signature,omitempty"`       // Optional hex Ed25519 signature over "<sha256> <target_version>"
+	AllowDowngrade bool   `json:"allow_downgrade,omitempty"` // Explicit opt-in required to stage an older version
 }
 
 // AgentUpgradeApplyPayload instructs an Agent to switch to a staged binary immediately,
@@ -507,12 +512,19 @@ type AgentUpgradeCancelPayload struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// AgentUpgradeAckResponse is returned by agent.upgrade.stage / apply / cancel RPCs.
+// AgentUpgradeRollbackPayload triggers a manual rollback to the preserved lite-agent.bak binary.
+type AgentUpgradeRollbackPayload struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// AgentUpgradeAckResponse is returned by agent.upgrade.stage / apply / cancel / rollback RPCs.
 type AgentUpgradeAckResponse struct {
 	OK               bool   `json:"ok"`
+	ErrorCode        string `json:"error_code,omitempty"`
 	State            string `json:"state"` // idle | staging | staged | waiting_idle | applying | verifying | rolled_back | failed
 	CurrentVersion   string `json:"current_version,omitempty"`
 	StagedVersion    string `json:"staged_version,omitempty"`
+	HasBackup        bool   `json:"has_backup,omitempty"`
 	ActiveProxyConns int    `json:"active_proxy_conns,omitempty"`
 	IdleSeconds      int    `json:"idle_seconds,omitempty"`
 	Detail           string `json:"detail,omitempty"`

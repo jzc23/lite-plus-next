@@ -54,7 +54,7 @@ type Config struct {
 	XrayVersionFn     func() string
 	SingVersionFn     func() string
 	CapsFn            func(context.Context) *wsproto.AgentCaps
-	UpgradeStatusFn   func() (activeConns, idleSec int, state, stagedVer, errMsg string)
+	UpgradeStatusFn   func() (activeConns, idleSec int, state, stagedVer, errMsg string, hasBackup bool)
 	OnPublicIPChanged func(ipv4, ipv6 string)
 	// Ledger optionally persists reboot-safe cumulative monthly host traffic (net_static.json).
 	Ledger *TrafficLedger
@@ -180,7 +180,13 @@ func (c *Collector) Collect(ctx context.Context) wsproto.SystemMetricsPayload {
 		snap.Capabilities = cfg.CapsFn(ctx)
 	}
 	if cfg.UpgradeStatusFn != nil {
-		snap.ActiveProxyConns, snap.IdleSeconds, snap.UpgradeState, snap.StagedVersion, snap.UpgradeError = cfg.UpgradeStatusFn()
+		ac, is, st, sv, em, hb := cfg.UpgradeStatusFn()
+		snap.ActiveProxyConns = &ac
+		snap.IdleSeconds = &is
+		snap.UpgradeState = st
+		snap.StagedVersion = sv
+		snap.UpgradeError = em
+		snap.HasUpgradeBackup = hb
 	}
 	if cfg.EnableGPU {
 		snap.GPUs = CollectGPUs(ctx)

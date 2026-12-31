@@ -6,10 +6,11 @@ import (
 )
 
 const (
-	DefaultServiceName = "lite-agent"
+	DefaultServiceName = "lite-plus-agent"
 	DefaultDataDir     = "/opt/lite-plus-agent"
 	DefaultBinaryPath  = "/opt/lite-plus-agent/bin/lite-agent"
 	DefaultSymlinkPath = "/usr/local/bin/lite-agent"
+	DefaultGuardPath   = "/usr/local/libexec/lite-agent/prestart-guard.sh"
 	DefaultUser        = "lite-agent"
 	DefaultGroup       = "lite-agent"
 )
@@ -49,7 +50,7 @@ func (p Params) withDefaults() Params {
 }
 
 // RenderPreStartGuardScript renders the Layer-3 non-root POSIX shell crash-loop rollback guard
-// executed by systemd ExecStartPre before launching lite-agent.
+// installed as root:root 0755 (read-only inside ProtectSystem=strict) and executed by systemd ExecStartPre.
 func RenderPreStartGuardScript(dataDir string) string {
 	dir := strings.TrimRight(strings.TrimSpace(dataDir), "/")
 	if dir == "" {
@@ -57,43 +58,51 @@ func RenderPreStartGuardScript(dataDir string) string {
 	}
 	return fmt.Sprintf(`#!/bin/sh
 set -eu
+umask 077
 DATA_DIR="%s"
-STATE_FILE="${DATA_DIR}/upgrade/state.json"
+UPG_DIR="${DATA_DIR}/upgrade"
+STATE_FILE="${UPG_DIR}/state.json"
 LIVE_BIN="${DATA_DIR}/bin/lite-agent"
 BAK_BIN="${DATA_DIR}/bin/lite-agent.bak"
 
 [ -f "$STATE_FILE" ] || exit 0
 
-STATUS=$(sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
+STATUS=$(sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1 | tr -cd 'a-z_')
 [ "$STATUS" = "verifying" ] || exit 0
 
-ATTEMPTS=$(sed -n 's/.*"attempts"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
-MAX_ATTEMPTS=$(sed -n 's/.*"max_attempts"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1)
-FROM_VER=$(sed -n 's/.*"from_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
-TO_VER=$(sed -n 's/.*"to_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
-SHA=$(sed -n 's/.*"staged_sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1)
+ATTEMPTS=$(sed -n 's/.*"attempts"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1 | tr -cd '0-9')
+MAX_ATTEMPTS=$(sed -n 's/.*"max_attempts"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$STATE_FILE" | head -n 1 | tr -cd '0-9')
+FROM_VER=$(sed -n 's/.*"from_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1 | tr -cd '0-9A-Za-z._+-')
+TO_VER=$(sed -n 's/.*"to_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1 | tr -cd '0-9A-Za-z._+-')
+SHA=$(sed -n 's/.*"staged_sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$STATE_FILE" | head -n 1 | tr -cd '0-9a-fA-F')
 
 ATTEMPTS=${ATTEMPTS:-0}
 MAX_ATTEMPTS=${MAX_ATTEMPTS:-2}
 NEXT=$((ATTEMPTS + 1))
 NOW=$(date +%%s 2>/dev/null || echo 0)
+TMP_STATE=$(mktemp "${UPG_DIR}/.state.XXXXXX")
+trap 'rm -f "$TMP_STATE"' EXIT
 
 if [ "$NEXT" -gt "$MAX_ATTEMPTS" ]; then
   if [ -f "$BAK_BIN" ]; then
     mv -f "$BAK_BIN" "$LIVE_BIN"
     chmod 0755 "$LIVE_BIN" || true
   fi
-  cat >"${STATE_FILE}.tmp" <<JSON
-{"status":"rolled_back","from_version":"${FROM_VER}","to_version":"${TO_VER}","attempts":${NEXT},"max_attempts":${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot; prestart guard automatically restored previous version","updated_at_unix":${NOW}}
+  cat >"$TMP_STATE" <<JSON
+{"schema_version":1,"status":"rolled_back","from_version":"${FROM_VER}","to_version":"${TO_VER}","attempts":${NEXT},"max_attempts":${MAX_ATTEMPTS},"error":"new binary crashed repeatedly on boot; prestart guard automatically restored previous version","updated_at_unix":${NOW}}
 JSON
-  mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
+  chmod 0600 "$TMP_STATE"
+  mv -f "$TMP_STATE" "$STATE_FILE"
+  trap - EXIT
   exit 0
 fi
 
-cat >"${STATE_FILE}.tmp" <<JSON
-{"status":"verifying","from_version":"${FROM_VER}","to_version":"${TO_VER}","staged_sha256":"${SHA}","attempts":${NEXT},"max_attempts":${MAX_ATTEMPTS},"updated_at_unix":${NOW}}
+cat >"$TMP_STATE" <<JSON
+{"schema_version":1,"status":"verifying","from_version":"${FROM_VER}","to_version":"${TO_VER}","staged_sha256":"${SHA}","attempts":${NEXT},"max_attempts":${MAX_ATTEMPTS},"updated_at_unix":${NOW}}
 JSON
-mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
+chmod 0600 "$TMP_STATE"
+mv -f "$TMP_STATE" "$STATE_FILE"
+trap - EXIT
 exit 0
 `, dir)
 }
@@ -173,8 +182,7 @@ func RenderSystemdUnit(raw Params) string {
 		b.WriteString("Environment=CF_ACCESS_CLIENT_ID=" + p.CFAccessClientID + "\n")
 		b.WriteString("Environment=CF_ACCESS_CLIENT_SECRET=" + p.CFAccessSecret + "\n")
 	}
-	guardPath := p.DataDir + "/bin/prestart-guard.sh"
-	b.WriteString("ExecStartPre=/bin/sh " + guardPath + "\n")
+	b.WriteString("ExecStartPre=/bin/sh " + DefaultGuardPath + "\n")
 	execCmd := p.BinaryPath + " --data-dir=" + p.DataDir
 	if p.InsecureTLS {
 		execCmd += " --insecure-tls"
@@ -271,15 +279,17 @@ fi
 }
 
 // RenderLinuxInstallScript renders the full Linux systemd installer with non-root user creation,
-// self-upgradeable non-root binary under <DataDir>/bin, ExecStartPre rollback guard,
-// sandbox units, and Appendix A.3 system tuning.
+// SHA256-verified self-upgradeable non-root binary under <DataDir>/bin, root-owned tamper-proof
+// ExecStartPre rollback guard, sandbox units, and Appendix A.3 system tuning.
 func RenderLinuxInstallScript(raw Params) string {
 	p := raw.withDefaults()
 	dlURL := p.DownloadURL
+	checksumURL := dlURL[:strings.LastIndex(dlURL, "/")+1] + "checksums.txt"
 	if p.GitHubProxy != "" {
 		dlURL = strings.TrimRight(p.GitHubProxy, "/") + "/" + strings.TrimLeft(dlURL, "/")
+		checksumURL = strings.TrimRight(p.GitHubProxy, "/") + "/" + strings.TrimLeft(checksumURL, "/")
 	}
-	guardPath := p.DataDir + "/bin/prestart-guard.sh"
+	assetName := dlURL[strings.LastIndex(dlURL, "/")+1:]
 	return fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 
@@ -289,17 +299,28 @@ mkdir -p %s/bin %s/upgrade %s/certs %s/geodata %s/decoy
 chown -R %s:%s %s
 chmod 0750 %s
 
-# Install non-root self-upgradeable agent binary under %s/bin (plus convenience symlink)
-curl -fsSL %q -o %s.tmp
-chown %s:%s %s.tmp
-chmod 0755 %s.tmp
-mv -f %s.tmp %s
+# Download & verify SHA256 before atomic install inside %s/bin (same filesystem)
+TMP_BIN=$(mktemp "%s/bin/.install.XXXXXX")
+TMP_SUM=$(mktemp)
+trap 'rm -f "$TMP_BIN" "$TMP_SUM"' EXIT
+curl -fsSL %q -o "$TMP_SUM"
+curl -fsSL %q -o "$TMP_BIN"
+EXPECTED_SHA=$(awk -v f=%q '$2 == f || $2 == ("*" f) {print $1; exit}' "$TMP_SUM")
+ACTUAL_SHA=$(sha256sum "$TMP_BIN" | awk '{print $1}')
+if [ -z "$EXPECTED_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+  echo "SHA256 verification failed for %s" >&2
+  exit 1
+fi
+chown %s:%s "$TMP_BIN"
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" %s
 ln -sfn %s %s
 
-# Install Layer-3 non-root crash-loop rollback guard
+# Install Layer-3 tamper-proof crash-loop rollback guard (root:root 0755, read-only inside ProtectSystem=strict)
+mkdir -p /usr/local/libexec/lite-agent
 cat >%s <<'GUARD'
 %sGUARD
-chown %s:%s %s
+chown root:root %s
 chmod 0755 %s
 
 cat >/etc/systemd/system/%s.service <<'UNIT'
@@ -315,14 +336,13 @@ systemctl enable --now lite-plus-firewall.service %s.service
 		p.DataDir, p.DataDir, p.DataDir, p.DataDir, p.DataDir,
 		DefaultUser, DefaultGroup, p.DataDir, p.DataDir,
 		p.DataDir,
-		dlURL, p.BinaryPath,
-		DefaultUser, DefaultGroup, p.BinaryPath,
+		p.DataDir,
+		checksumURL, dlURL, assetName, assetName,
+		DefaultUser, DefaultGroup,
 		p.BinaryPath,
-		p.BinaryPath, p.BinaryPath,
 		p.BinaryPath, DefaultSymlinkPath,
-		guardPath, RenderPreStartGuardScript(p.DataDir),
-		DefaultUser, DefaultGroup, guardPath,
-		guardPath,
+		DefaultGuardPath, RenderPreStartGuardScript(p.DataDir),
+		DefaultGuardPath, DefaultGuardPath,
 		p.ServiceName, RenderSystemdUnit(p),
 		RenderFirewallBootUnit(p),
 		RenderLinuxTuningScript(),
