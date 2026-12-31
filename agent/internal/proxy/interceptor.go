@@ -942,6 +942,10 @@ func (s *InterceptedSession) AddUpload(n int64) {
 		return
 	}
 	s.upPending.Add(n)
+	if s.closed.Load() {
+		s.Flush()
+		return
+	}
 	s.maybeFlush()
 }
 
@@ -951,6 +955,10 @@ func (s *InterceptedSession) AddDownload(n int64) {
 		return
 	}
 	s.downPending.Add(n)
+	if s.closed.Load() {
+		s.Flush()
+		return
+	}
 	s.maybeFlush()
 }
 

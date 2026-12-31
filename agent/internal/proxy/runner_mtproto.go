@@ -16,7 +16,6 @@ import (
 	"github.com/mhsanaei/mtg-multi/essentials"
 	"github.com/mhsanaei/mtg-multi/events"
 	"github.com/mhsanaei/mtg-multi/ipblocklist"
-	"github.com/mhsanaei/mtg-multi/logger"
 	"github.com/mhsanaei/mtg-multi/mtglib"
 	"github.com/mhsanaei/mtg-multi/network"
 
@@ -38,9 +37,9 @@ type MTProtoRunner struct {
 	interceptor *Interceptor
 	log         *slog.Logger
 
-	mu        sync.Mutex
-	instances []*activeMTProtoInstance
-	lastSpecs []wsproto.ProxyInboundSpec
+	mu          sync.Mutex
+	instances   []*activeMTProtoInstance
+	lastSpecs   []wsproto.ProxyInboundSpec
 	lastBridges map[string]*CrossCoreBridge
 }
 
@@ -261,13 +260,16 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 	}
 
 	opts := mtglib.ProxyOpts{
-		Secrets:                       secretsMap,
-		Network:                       guardedNet,
-		AntiReplayCache:               antireplay.NewStableBloomFilter(antireplay.DefaultStableBloomFilterMaxSize, antireplay.DefaultStableBloomFilterErrorRate),
+		Secrets:         secretsMap,
+		Network:         guardedNet,
+		AntiReplayCache: antireplay.NewStableBloomFilter(antireplay.DefaultStableBloomFilterMaxSize, antireplay.DefaultStableBloomFilterErrorRate),
+		// Opposite polarity for the same mtglib.IPBlocklist interface:
+		// - IPBlocklist rejects when Contains(ip) == true  -> NewNoop() (false) allows all.
+		// - IPAllowlist rejects when Contains(ip) == false -> MUST return true to allow all.
 		IPBlocklist:                   ipblocklist.NewNoop(),
-		IPAllowlist:                   ipblocklist.NewNoop(),
+		IPAllowlist:                   allowAllMTProtoIPs{},
 		EventStream:                   events.NewNoopStream(),
-		Logger:                        logger.NewNoopLogger(),
+		Logger:                        newSlogMTProtoLogger(r.log.With("inbound", inb.Tag)),
 		DomainFrontingRequireSNIMatch: true,
 	}
 
@@ -317,8 +319,11 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 
 	for _, ln := range listeners {
 		l := ln
+		tag := inb.Tag
 		go func() {
-			_ = px.Serve(l)
+			if err := px.Serve(l); err != nil && !errors.Is(err, net.ErrClosed) {
+				r.log.Warn("mtproto listener exited with error", "inbound", tag, "addr", l.Addr().String(), "err", err)
+			}
 		}()
 	}
 
@@ -326,6 +331,113 @@ func (r *MTProtoRunner) startOneInbound(inb wsproto.ProxyInboundSpec, bridges ma
 		proxy:     px,
 		listeners: listeners,
 	}, nil
+}
+
+type allowAllMTProtoIPs struct{}
+
+func (allowAllMTProtoIPs) Contains(net.IP) bool { return true }
+func (allowAllMTProtoIPs) Run(time.Duration)    {}
+func (allowAllMTProtoIPs) Shutdown()            {}
+
+type slogMTProtoLogger struct {
+	log   *slog.Logger
+	scope string
+	attrs []any
+}
+
+func newSlogMTProtoLogger(log *slog.Logger) mtglib.Logger {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &slogMTProtoLogger{log: log}
+}
+
+func (l *slogMTProtoLogger) Named(name string) mtglib.Logger {
+	scope := name
+	if l.scope != "" {
+		scope = l.scope + "." + name
+	}
+	return &slogMTProtoLogger{log: l.log, scope: scope, attrs: append([]any(nil), l.attrs...)}
+}
+
+func (l *slogMTProtoLogger) withAttr(name string, value any) mtglib.Logger {
+	attrs := make([]any, len(l.attrs), len(l.attrs)+2)
+	copy(attrs, l.attrs)
+	attrs = append(attrs, name, value)
+	return &slogMTProtoLogger{log: l.log, scope: l.scope, attrs: attrs}
+}
+
+func (l *slogMTProtoLogger) BindInt(name string, value int) mtglib.Logger {
+	return l.withAttr(name, value)
+}
+
+func (l *slogMTProtoLogger) BindStr(name, value string) mtglib.Logger {
+	return l.withAttr(name, value)
+}
+
+func (l *slogMTProtoLogger) BindJSON(name, value string) mtglib.Logger {
+	return l.withAttr(name, value)
+}
+
+func (l *slogMTProtoLogger) args(err error) []any {
+	out := make([]any, 0, len(l.attrs)+4)
+	if l.scope != "" {
+		out = append(out, "component", l.scope)
+	}
+	out = append(out, l.attrs...)
+	if err != nil {
+		out = append(out, "err", err)
+	}
+	return out
+}
+
+func (l *slogMTProtoLogger) Printf(format string, args ...any) {
+	if !l.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	l.log.Debug(fmt.Sprintf(format, args...), l.args(nil)...)
+}
+
+func (l *slogMTProtoLogger) Info(msg string) {
+	if !l.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	l.log.Debug(msg, l.args(nil)...)
+}
+
+func (l *slogMTProtoLogger) InfoError(msg string, err error) {
+	if !l.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	l.log.Debug(msg, l.args(err)...)
+}
+
+func (l *slogMTProtoLogger) Warning(msg string) {
+	if !l.log.Enabled(context.Background(), slog.LevelWarn) {
+		return
+	}
+	l.log.Warn(msg, l.args(nil)...)
+}
+
+func (l *slogMTProtoLogger) WarningError(msg string, err error) {
+	if !l.log.Enabled(context.Background(), slog.LevelWarn) {
+		return
+	}
+	l.log.Warn(msg, l.args(err)...)
+}
+
+func (l *slogMTProtoLogger) Debug(msg string) {
+	if !l.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	l.log.Debug(msg, l.args(nil)...)
+}
+
+func (l *slogMTProtoLogger) DebugError(msg string, err error) {
+	if !l.log.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	l.log.Debug(msg, l.args(err)...)
 }
 
 type rejectMTProtoDialer struct{}
