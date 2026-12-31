@@ -19,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -76,6 +77,9 @@ func (d *interceptingXrayDispatcher) Dispatch(ctx context.Context, dest xnet.Des
 	if !ok {
 		return d.DefaultDispatcher.Dispatch(ctx, dest)
 	}
+	if !dest.IsValid() {
+		return d.DefaultDispatcher.Dispatch(ctx, dest)
+	}
 
 	// Disable kernel splice so all bytes flow cleanly through our single-layer accounting wrapper.
 	disableXraySplice(ctx)
@@ -86,25 +90,64 @@ func (d *interceptingXrayDispatcher) Dispatch(ctx context.Context, dest xnet.Des
 		return nil, err
 	}
 
-	link, err := d.DefaultDispatcher.Dispatch(ctx, dest)
-	if err != nil {
-		_ = sess.Close()
-		return nil, err
+	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		outbounds = []*session.Outbound{{}}
+		ctx = session.ContextWithOutbounds(ctx, outbounds)
+	}
+	ob := outbounds[len(outbounds)-1]
+	ob.OriginalTarget = dest
+	ob.Target = dest
+	if session.ContentFromContext(ctx) == nil {
+		ctx = session.ContextWithContent(ctx, new(session.Content))
 	}
 
-	lc.attach(link.Reader, link.Writer)
-	context.AfterFunc(ctx, func() {
-		_ = sess.Close()
-	})
+	// Allocate the uplink/downlink pipes here and dispatch the outbound end via DispatchLink so that:
+	// - inbound.Reader stays the concrete *pipe.Reader expected by xray-core's mux XUDP Session.Close
+	//   (which unconditionally asserts s.input.(*pipe.Reader) and panics on wrapped readers).
+	// - Both upload (inbound.Writer) and download (outbound.Writer) remain metered and rate-limited.
+	opt := pipe.OptionsFromContext(ctx)
+	uplinkReader, uplinkWriter := pipe.New(opt...)
+	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	// On the inbound link returned by Dispatch:
-	// - Inbound writes client upload bytes into link.Writer
-	// - Inbound reads target download bytes from link.Reader
-	wrapped := &transport.Link{
-		Reader: &meteredXrayReader{Reader: link.Reader, sess: sess, upload: false},
-		Writer: &meteredXrayWriter{Writer: link.Writer, sess: sess, upload: true},
+	lc.attach(downlinkReader, uplinkWriter)
+	var stopAfter func() bool
+	finishSubSession := func() {
+		if stopAfter != nil {
+			stopAfter()
+		}
+		lc.detachConn()
+		_ = sess.Close()
 	}
-	return wrapped, nil
+	if !session.TimeoutOnlyFromContext(ctx) {
+		// Non-XUDP sessions keep a cancellation safety net in case the caller drops the link
+		// without closing inbound.Writer. Call stopAfter() on normal close so closed mux
+		// sub-sessions are not retained on the shared outer mux context.
+		// XUDP sessions set TimeoutOnly=true so they can migrate across mux connections via
+		// GlobalID; their pipe lifetime is owned by mux.XUDPManager (which calls x.Interrupt()
+		// on expiry), so ctx1 cancellation must not tear down a migrated session.
+		stopAfter = context.AfterFunc(ctx, func() {
+			lc.detachConn()
+			_ = sess.Close()
+		})
+	}
+
+	inbound := &transport.Link{
+		Reader: downlinkReader,
+		Writer: &meteredXrayWriter{Writer: uplinkWriter, sess: sess, upload: true, onClose: finishSubSession},
+	}
+	outbound := &transport.Link{
+		Reader: uplinkReader,
+		Writer: &meteredXrayWriter{Writer: downlinkWriter, sess: sess, upload: false},
+	}
+	go func() {
+		if err := d.DefaultDispatcher.DispatchLink(ctx, dest, outbound); err != nil {
+			common.Close(outbound.Writer)
+			common.Interrupt(outbound.Reader)
+			finishSubSession()
+		}
+	}()
+	return inbound, nil
 }
 
 func (d *interceptingXrayDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
@@ -195,6 +238,12 @@ func (c *xrayLinkCloser) attach(r buf.Reader, w buf.Writer) {
 	c.mu.Unlock()
 }
 
+func (c *xrayLinkCloser) detachConn() {
+	c.mu.Lock()
+	c.conn = nil
+	c.mu.Unlock()
+}
+
 func (c *xrayLinkCloser) Close() error {
 	c.mu.Lock()
 	r, w, conn := c.reader, c.writer, c.conn
@@ -259,8 +308,9 @@ func (r *meteredXrayReader) account(mb buf.MultiBuffer) {
 
 type meteredXrayWriter struct {
 	buf.Writer
-	sess   *InterceptedSession
-	upload bool
+	sess    *InterceptedSession
+	upload  bool
+	onClose func()
 }
 
 func (w *meteredXrayWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -285,10 +335,16 @@ func (w *meteredXrayWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 func (w *meteredXrayWriter) Close() error {
 	err := common.Close(w.Writer)
 	w.sess.Flush()
+	if w.onClose != nil {
+		w.onClose()
+	}
 	return err
 }
 
 func (w *meteredXrayWriter) Interrupt() {
 	common.Interrupt(w.Writer)
 	w.sess.Flush()
+	if w.onClose != nil {
+		w.onClose()
+	}
 }

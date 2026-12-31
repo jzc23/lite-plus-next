@@ -55,7 +55,7 @@ export function LoginPage() {
   useEffect(() => {
     try {
       if (window.self !== window.top && window.top) {
-        window.top.location.assign('/login');
+        window.top.location.assign(`${import.meta.env.BASE_URL}login`);
       }
     } catch {
       // ignore cross-origin iframe

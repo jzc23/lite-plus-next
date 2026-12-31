@@ -40,6 +40,8 @@ const (
 	PurposeUserCreds      Purpose = "user-creds"
 	PurposeCFToken        Purpose = "cf-token"
 	PurposeTGToken        Purpose = "tg-token"
+	PurposeServerChanKey  Purpose = "serverchan-key"
+	PurposeQQBotSecret    Purpose = "qqbot-secret"
 	PurposeCertPrivKey    Purpose = "cert-privkey"
 	PurposeBackup         Purpose = "backup"
 	PurposeAPITokenHMAC   Purpose = "api-token-hmac"
@@ -53,6 +55,8 @@ var validPurposes = map[Purpose]struct{}{
 	PurposeUserCreds:      {},
 	PurposeCFToken:        {},
 	PurposeTGToken:        {},
+	PurposeServerChanKey:  {},
+	PurposeQQBotSecret:    {},
 	PurposeCertPrivKey:    {},
 	PurposeBackup:         {},
 	PurposeAPITokenHMAC:   {},
@@ -180,6 +184,7 @@ func (k *KeyRing) Encrypt(purpose Purpose, plaintext, aad []byte) (string, error
 	if err != nil {
 		return "", err
 	}
+	defer clear(subkey)
 	block, err := aes.NewCipher(subkey)
 	if err != nil {
 		return "", fmt.Errorf("new aes cipher: %w", err)
@@ -212,6 +217,7 @@ func (k *KeyRing) Decrypt(purpose Purpose, encoded string, aad []byte) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
+	defer clear(subkey)
 	block, err := aes.NewCipher(subkey)
 	if err != nil {
 		return nil, fmt.Errorf("new aes cipher: %w", err)
@@ -235,6 +241,7 @@ func (k *KeyRing) HMACToken(purpose Purpose, rawToken string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(subkey)
 	mac := hmac.New(sha256.New, subkey)
 	_, _ = mac.Write([]byte(rawToken))
 	return hex.EncodeToString(mac.Sum(nil)), nil

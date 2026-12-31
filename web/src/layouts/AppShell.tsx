@@ -465,7 +465,7 @@ export function AppShell({ me, children }: AppShellProps) {
                 className="flex-1 h-8 text-[var(--error)]"
                 onClick={() =>
                   logoutMutation.mutate(undefined, {
-                    onSettled: () => window.location.assign('/'),
+                    onSettled: () => window.location.assign(import.meta.env.BASE_URL),
                   })
                 }
                 disabled={logoutMutation.isPending}
@@ -617,7 +617,7 @@ export function AppShell({ me, children }: AppShellProps) {
                   disabled={logoutMutation.isPending}
                   onSelect={() =>
                     logoutMutation.mutate(undefined, {
-                      onSettled: () => window.location.assign('/'),
+                      onSettled: () => window.location.assign(import.meta.env.BASE_URL),
                     })
                   }
                 >

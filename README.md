@@ -2,8 +2,11 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/xiaoyonghaoe/lite-plus-next)](https://github.com/xiaoyonghaoe/lite-plus-next/releases)
+[![Website](https://img.shields.io/badge/官网-%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-2563eb)](https://lite-plus-next.66660511.xyz)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+
+> 🌐 **官方产品站**：[https://lite-plus-next.66660511.xyz](https://lite-plus-next.66660511.xyz) ｜ 🚀 **免密在线交互 Demo**：[https://lite-plus-next.66660511.xyz/demo/](https://lite-plus-next.66660511.xyz/demo/)
 
 **Lite-Plus Next（v2.0）** 是一款面向多节点运维与自建线路管理的一体化面板系统：采用 **纯 Go（`CGO_ENABLED=0`）单二进制架构 + React 19 TypeScript 管理端 + Cloudflare Worker 边缘层**，内置双代理内核（`sing-box` + `xray-core`）、非 root 最小权限探针、自动化伪装站与证书签发、边缘探针墙、只读订阅分发与隔离式 SSH 2FA 应急敲门。
 

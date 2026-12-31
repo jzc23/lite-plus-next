@@ -242,9 +242,10 @@ function RootGate() {
 }
 
 export function App() {
+  const routerBasename = import.meta.env.BASE_URL.replace(/\/+$/, '') || '/';
   return (
     <TooltipProvider delayDuration={200}>
-      <BrowserRouter>
+      <BrowserRouter basename={routerBasename}>
         <RootGate />
         <ConfirmDialogHost />
         <Toaster

@@ -55,6 +55,13 @@ export interface MultiComboboxProps {
   ariaLabel?: string;
   footerHint?: string;
   resolveTagLabel?: (value: string) => string;
+  /** Whether focusing or clicking the input auto-opens the dropdown menu (default: true). */
+  openOnFocus?: boolean;
+  /** When creatable and dropdown is closed, commit pending typed tokens on blur (default: false). */
+  commitOnBlur?: boolean;
+  /** Optional controlled search/input text so parent submit buttons can read/clear pending text without blur races. */
+  inputValue?: string;
+  onInputValueChange?: (next: string) => void;
 }
 
 const TAG_TONE_CLASS: Record<'primary' | 'warning' | 'neutral', string> = {
@@ -82,9 +89,20 @@ export function MultiCombobox({
   ariaLabel,
   footerHint,
   resolveTagLabel,
+  openOnFocus = true,
+  commitOnBlur = false,
+  inputValue,
+  onInputValueChange,
 }: MultiComboboxProps) {
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState('');
+  const [internalQuery, setInternalQuery] = useState('');
+  const query = inputValue !== undefined ? inputValue : internalQuery;
+  const setQuery = (next: string) => {
+    if (inputValue === undefined) {
+      setInternalQuery(next);
+    }
+    onInputValueChange?.(next);
+  };
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [anchorWidth, setAnchorWidth] = useState<number | undefined>(undefined);
 
@@ -92,8 +110,11 @@ export function MultiCombobox({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  const selectedSet = useMemo(() => new Set(values), [values]);
-  const optionMap = useMemo(() => new Map(options.map((o) => [o.value, o])), [options]);
+  const selectedLowerSet = useMemo(() => new Set(values.map((v) => v.toLowerCase())), [values]);
+  const optionMap = useMemo(
+    () => new Map(options.map((o) => [o.value.toLowerCase(), o])),
+    [options],
+  );
 
   const filteredOptions = useMemo(
     () => options.filter((o) => matchesOption(o, query)),
@@ -151,13 +172,16 @@ export function MultiCombobox({
 
   const addValues = (rawTokens: readonly string[]) => {
     const next = [...values];
-    const seen = new Set(values);
+    const seen = new Set(values.map((v) => v.toLowerCase()));
     let changed = false;
     for (const raw of rawTokens) {
       const clean = raw.trim();
-      if (clean && !seen.has(clean)) {
-        seen.add(clean);
-        next.push(clean);
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      const canonical = optionMap.get(lower)?.value ?? clean;
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        next.push(canonical);
         changed = true;
       }
     }
@@ -165,15 +189,17 @@ export function MultiCombobox({
   };
 
   const toggleValue = (val: string) => {
-    if (selectedSet.has(val)) {
-      onChange(values.filter((v) => v !== val));
+    const lower = val.toLowerCase();
+    if (selectedLowerSet.has(lower)) {
+      onChange(values.filter((v) => v.toLowerCase() !== lower));
     } else {
       onChange([...values, val]);
     }
   };
 
   const removeValue = (val: string) => {
-    onChange(values.filter((v) => v !== val));
+    const lower = val.toLowerCase();
+    onChange(values.filter((v) => v.toLowerCase() !== lower));
   };
 
   const handleSelectEntry = (entry: ListEntry) => {
@@ -259,7 +285,7 @@ export function MultiCombobox({
 
   const getTagLabel = (val: string): string => {
     if (resolveTagLabel) return resolveTagLabel(val);
-    return optionMap.get(val)?.label ?? val;
+    return optionMap.get(val.toLowerCase())?.label ?? val;
   };
 
   return (
@@ -270,7 +296,7 @@ export function MultiCombobox({
           onClick={() => {
             if (disabled) return;
             inputRef.current?.focus();
-            setOpen(true);
+            if (openOnFocus) setOpen(true);
           }}
           className={cn(
             'flex min-h-[34px] w-full flex-wrap items-center gap-1 rounded-md border border-input bg-card px-2 py-1 text-xs text-foreground shadow-sm transition-colors',
@@ -322,11 +348,27 @@ export function MultiCombobox({
             autoComplete="off"
             placeholder={values.length === 0 ? placeholder : creatable ? '继续搜索或输入...' : '继续搜索...'}
             onFocus={() => {
-              if (!disabled) setOpen(true);
+              if (!disabled && openOnFocus) setOpen(true);
+            }}
+            onBlur={() => {
+              if (commitOnBlur && creatable && !open && trimmedQuery) {
+                addValues(splitTokens(trimmedQuery));
+                setQuery('');
+              }
             }}
             onChange={(e) => {
-              setQuery(e.target.value);
-              if (!open) setOpen(true);
+              const nextQuery = e.target.value;
+              setQuery(nextQuery);
+              if (!open) {
+                if (openOnFocus) {
+                  setOpen(true);
+                } else if (
+                  nextQuery.trim().length > 0 &&
+                  options.some((o) => matchesOption(o, nextQuery))
+                ) {
+                  setOpen(true);
+                }
+              }
             }}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
@@ -370,11 +412,18 @@ export function MultiCombobox({
               onClick={(e) => {
                 e.stopPropagation();
                 if (disabled) return;
-                setOpen((prev) => {
-                  const next = !prev;
-                  if (next) inputRef.current?.focus();
-                  return next;
-                });
+                if (!open) {
+                  // If the user typed IP(s)/CIDR(s) that match no preset option, commit them into tags
+                  // first so opening the dropdown immediately reveals the full GeoIP list for mixed selection.
+                  if (creatable && trimmedQuery && filteredOptions.length === 0) {
+                    addValues(splitTokens(trimmedQuery));
+                    setQuery('');
+                  }
+                  setOpen(true);
+                  inputRef.current?.focus();
+                } else {
+                  setOpen(false);
+                }
               }}
               className="rounded p-0.5 text-muted-foreground hover:text-foreground transition-colors disabled:pointer-events-none"
             >
@@ -451,7 +500,7 @@ export function MultiCombobox({
                 }
 
                 const opt = entry.option;
-                const isSelected = selectedSet.has(opt.value);
+                const isSelected = selectedLowerSet.has(opt.value.toLowerCase());
                 return (
                   <button
                     key={opt.value}
