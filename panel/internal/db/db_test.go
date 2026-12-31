@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -152,5 +153,31 @@ func TestOpenMigrateCascadeAndPartialUniqueIndexes(t *testing.T) {
 		VALUES('fw-out-1', 'node-1', 'outbound', NULL, 'out-1', 'ext-1', 'allow', 'tcp', '443', '1.2.3.4/32', 'v4', 101, 1, 'test', ?, ?)
 	`, now, now); err != nil {
 		t.Fatalf("insert outbound firewall rule: %v", err)
+	}
+}
+
+func TestMigrateRejectsUnknownFutureVersion(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "future.db")
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if _, err := store.DB.ExecContext(ctx, `
+		INSERT INTO schema_migrations(version, applied_at) VALUES('9999_future_schema.sql', ?)
+	`, FormatUTC(NowUTC())); err != nil {
+		_ = store.Close()
+		t.Fatalf("seed future migration: %v", err)
+	}
+	_ = store.Close()
+
+	reopened, err := Open(ctx, dbPath)
+	if err == nil {
+		_ = reopened.Close()
+		t.Fatalf("expected Open to reject database with unknown future migration")
+	}
+	if !strings.Contains(err.Error(), "9999_future_schema.sql") {
+		t.Fatalf("expected error to name future migration, got %v", err)
 	}
 }

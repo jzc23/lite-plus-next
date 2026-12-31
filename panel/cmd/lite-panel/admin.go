@@ -26,14 +26,25 @@ import (
 )
 
 const (
-	maxPasswordStdinBytes  = 4096
-	defaultBusyTimeoutMs   = 10000
-	defaultTelegramTimeout = 5 * time.Second
-	defaultTelegramAPIBase = "https://api.telegram.org"
-	tgTokenAAD             = "notify_telegram_config:1"
+	maxPasswordStdinBytes      = 4096
+	defaultBusyTimeoutMs       = 10000
+	defaultTelegramTimeout     = 5 * time.Second
+	defaultTelegramAPIBase     = "https://api.telegram.org"
+	defaultQQBotAPIBase        = "https://api.bot.qq.com"
+	defaultQQBotLegacyTokenURL = "https://bots.qq.com/app/getAppAccessToken"
+	tgTokenAAD                 = "notify_telegram_config:1"
+	serverChanKeyAAD           = "notify_serverchan_config:1"
+	qqBotSecretAAD             = "notify_qqbot_config:1"
 )
 
-var botTokenPathPattern = regexp.MustCompile(`/bot[^/\s"']+`)
+var (
+	botTokenPathPattern = regexp.MustCompile(`/bot[^/\s"']+`)
+	offlineAuthPattern  = regexp.MustCompile(`(?i)\b(Bearer|QQBot)\s+[^\s"']+`)
+	offlineSC3Pattern   = regexp.MustCompile(`/send/[^/\s"']+\.send`)
+	offlineSCTPattern   = regexp.MustCompile(`/SCT[^/\s"']+\.send`)
+	offlineSCMaxKeyRe   = regexp.MustCompile(`^scx-(\d+)-`)
+	offlineSC3KeyRe     = regexp.MustCompile(`^sctp(\d+)t`)
+)
 
 type adminCLIDeps struct {
 	httpClient *http.Client
@@ -60,6 +71,26 @@ type offlineTelegramConfig struct {
 	chatID          string
 	messageThreadID string
 	apiBaseURL      string
+	serverChan      *offlineServerChanConfig
+	qqBot           *offlineQQBotConfig
+}
+
+type offlineServerChanConfig struct {
+	sendKeyEnc string
+	apiBaseURL string
+	channel    string
+	openID     string
+	tags       string
+	noIP       bool
+}
+
+type offlineQQBotConfig struct {
+	appID           string
+	clientSecretEnc string
+	targetType      string
+	targetID        string
+	apiBaseURL      string
+	tokenURL        string
 }
 
 func runAdminCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -591,18 +622,58 @@ func loadOfflineTelegramConfig(ctx context.Context, conn *sql.DB) (*offlineTeleg
 		WHERE id = 1
 	`).Scan(&enabled, &evLogin, &cfg.botTokenEnc, &cfg.chatID, &cfg.messageThreadID, &cfg.apiBaseURL)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+		// Default event_login is enabled even when Telegram has never been configured.
+		cfg.eventLogin = true
+	} else if err != nil {
 		return nil, err
+	} else {
+		cfg.enabled = enabled == 1
+		cfg.eventLogin = evLogin == 1
 	}
-	cfg.enabled = enabled == 1
-	cfg.eventLogin = evLogin == 1
-	if !cfg.enabled || !cfg.eventLogin || cfg.botTokenEnc == "" || strings.TrimSpace(cfg.chatID) == "" {
+
+	if !cfg.eventLogin {
 		return nil, nil
 	}
-	if strings.TrimSpace(cfg.apiBaseURL) == "" {
+	if !cfg.enabled || cfg.botTokenEnc == "" || strings.TrimSpace(cfg.chatID) == "" {
+		cfg.enabled = false
+	} else if strings.TrimSpace(cfg.apiBaseURL) == "" {
 		cfg.apiBaseURL = defaultTelegramAPIBase
+	}
+
+	// Best-effort load ServerChan & QQBot configs (tolerate older DBs before migration 0011).
+	var sc offlineServerChanConfig
+	var scEnabled, scNoIP int
+	if scErr := conn.QueryRowContext(ctx, `
+		SELECT enabled, send_key_enc, api_base_url, channel, openid, tags, noip
+		FROM notify_serverchan_config
+		WHERE id = 1
+	`).Scan(&scEnabled, &sc.sendKeyEnc, &sc.apiBaseURL, &sc.channel, &sc.openID, &sc.tags, &scNoIP); scErr == nil {
+		sc.noIP = scNoIP == 1
+		if scEnabled == 1 && sc.sendKeyEnc != "" {
+			cfg.serverChan = &sc
+		}
+	}
+
+	var qq offlineQQBotConfig
+	var qqEnabled int
+	if qqErr := conn.QueryRowContext(ctx, `
+		SELECT enabled, app_id, client_secret_enc, target_type, target_id, api_base_url, token_url
+		FROM notify_qqbot_config
+		WHERE id = 1
+	`).Scan(&qqEnabled, &qq.appID, &qq.clientSecretEnc, &qq.targetType, &qq.targetID, &qq.apiBaseURL, &qq.tokenURL); qqErr == nil {
+		if qqEnabled == 1 && strings.TrimSpace(qq.appID) != "" && qq.clientSecretEnc != "" && strings.TrimSpace(qq.targetID) != "" {
+			if strings.TrimSpace(qq.apiBaseURL) == "" {
+				qq.apiBaseURL = defaultQQBotAPIBase
+			}
+			if strings.TrimSpace(qq.targetType) == "" {
+				qq.targetType = "c2c"
+			}
+			cfg.qqBot = &qq
+		}
+	}
+
+	if !cfg.enabled && cfg.serverChan == nil && cfg.qqBot == nil {
+		return nil, nil
 	}
 	return &cfg, nil
 }
@@ -611,28 +682,42 @@ func maybeSendOfflineTelegram(ctx context.Context, opts *adminOptions, cfg *offl
 	if opts.noNotify || cfg == nil {
 		return
 	}
-	if err := sendOfflineTelegramOnce(ctx, opts.masterKeyFile, cfg, title, body, deps); err != nil {
-		fmt.Fprintf(stderr, "warning: offline telegram notification failed (recovery change remains committed): %v\n", err)
-	}
-}
-
-func sendOfflineTelegramOnce(ctx context.Context, masterKeyFile string, cfg *offlineTelegramConfig, title, body string, deps adminCLIDeps) error {
 	envHex := strings.TrimSpace(os.Getenv("LITE_MASTER_KEY_HEX"))
 	if envHex != "" && !isStrictHex64(envHex) {
-		return errors.New("LITE_MASTER_KEY_HEX must be strictly 64 hexadecimal characters")
+		fmt.Fprintf(stderr, "warning: offline notification failed (recovery change remains committed): LITE_MASTER_KEY_HEX must be strictly 64 hexadecimal characters\n")
+		return
 	}
-
-	rawKey, err := crypto.LoadExistingMasterKey(masterKeyFile, envHex)
+	rawKey, err := crypto.LoadExistingMasterKey(opts.masterKeyFile, envHex)
 	if err != nil {
-		return fmt.Errorf("load master key: %w", err)
+		fmt.Fprintf(stderr, "warning: offline notification failed (recovery change remains committed): load master key: %v\n", err)
+		return
 	}
 	defer clear(rawKey)
 
 	kr, err := crypto.NewKeyRing(rawKey)
 	if err != nil {
-		return fmt.Errorf("init keyring: %w", err)
+		fmt.Fprintf(stderr, "warning: offline notification failed (recovery change remains committed): init keyring: %v\n", err)
+		return
 	}
 
+	if cfg.enabled {
+		if err := sendOfflineTelegramOnceWithKeyRing(ctx, kr, cfg, title, body, deps); err != nil {
+			fmt.Fprintf(stderr, "warning: offline telegram notification failed (recovery change remains committed): %v\n", err)
+		}
+	}
+	if cfg.serverChan != nil {
+		if err := sendOfflineServerChanOnce(ctx, kr, cfg.serverChan, title, body, deps); err != nil {
+			fmt.Fprintf(stderr, "warning: offline serverchan notification failed (recovery change remains committed): %v\n", err)
+		}
+	}
+	if cfg.qqBot != nil {
+		if err := sendOfflineQQBotOnce(ctx, kr, cfg.qqBot, title, body, deps); err != nil {
+			fmt.Fprintf(stderr, "warning: offline qqbot notification failed (recovery change remains committed): %v\n", err)
+		}
+	}
+}
+
+func sendOfflineTelegramOnceWithKeyRing(ctx context.Context, kr *crypto.KeyRing, cfg *offlineTelegramConfig, title, body string, deps adminCLIDeps) error {
 	tokenBytes, err := kr.Decrypt(crypto.PurposeTGToken, cfg.botTokenEnc, []byte(tgTokenAAD))
 	if err != nil {
 		return fmt.Errorf("decrypt telegram bot token: %w", err)
@@ -705,6 +790,269 @@ func sendOfflineTelegramOnce(ctx context.Context, masterKeyFile string, cfg *off
 		return fmt.Errorf("telegram api rejected message: %s", sanitizeTelegramText(tgResp.Description, botToken))
 	}
 	return nil
+}
+
+func sendOfflineServerChanOnce(ctx context.Context, kr *crypto.KeyRing, cfg *offlineServerChanConfig, title, body string, deps adminCLIDeps) error {
+	keyBytes, err := kr.Decrypt(crypto.PurposeServerChanKey, cfg.sendKeyEnc, []byte(serverChanKeyAAD))
+	if err != nil {
+		return fmt.Errorf("decrypt serverchan send_key: %w", err)
+	}
+	defer clear(keyBytes)
+
+	sendKey := strings.TrimSpace(string(keyBytes))
+	if sendKey == "" {
+		return errors.New("decrypted serverchan send_key is empty")
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(cfg.apiBaseURL), "/")
+	escapedKey := url.PathEscape(sendKey)
+	var endpoint string
+	useBearer := false
+	isTurbo := false
+
+	switch {
+	case offlineSCMaxKeyRe.MatchString(sendKey):
+		uid := offlineSCMaxKeyRe.FindStringSubmatch(sendKey)[1]
+		if base == "" {
+			base = fmt.Sprintf("https://%s.max.ft07.com", uid)
+		}
+		endpoint = base + "/v1/send"
+		useBearer = true
+	case offlineSC3KeyRe.MatchString(sendKey):
+		uid := offlineSC3KeyRe.FindStringSubmatch(sendKey)[1]
+		if base == "" {
+			base = fmt.Sprintf("https://%s.push.ft07.com", uid)
+		}
+		endpoint = base + "/send/" + escapedKey + ".send"
+	default:
+		isTurbo = true
+		if base == "" {
+			base = "https://sctapi.ftqq.com"
+		}
+		endpoint = base + "/" + escapedKey + ".send"
+	}
+
+	scTitle := title
+	if isTurbo {
+		runes := []rune(scTitle)
+		if len(runes) > 32 {
+			scTitle = string(runes[:31]) + "…"
+		}
+	}
+	payload := map[string]any{
+		"title": scTitle,
+		"desp":  body,
+	}
+	if isTurbo {
+		if ch := strings.TrimSpace(cfg.channel); ch != "" {
+			payload["channel"] = ch
+		}
+		if oid := strings.TrimSpace(cfg.openID); oid != "" {
+			payload["openid"] = oid
+		}
+		if cfg.noIP {
+			payload["noip"] = 1
+		}
+	} else if tags := strings.TrimSpace(cfg.tags); tags != "" {
+		payload["tags"] = tags
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return errors.New("marshal serverchan notification payload")
+	}
+
+	timeout := defaultTelegramTimeout
+	if deps.httpClient != nil && deps.httpClient.Timeout > 0 && deps.httpClient.Timeout < timeout {
+		timeout = deps.httpClient.Timeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return fmt.Errorf("build serverchan request: %s", sanitizeOfflineSecret(err.Error(), sendKey))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if useBearer {
+		req.Header.Set("Authorization", "Bearer "+sendKey)
+	}
+
+	baseClient := deps.httpClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: defaultTelegramTimeout}
+	}
+	client := *baseClient
+	client.CheckRedirect = refuseTelegramRedirect
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("serverchan request failed: %s", sanitizeOfflineSecret(err.Error(), sendKey))
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("serverchan api returned status %d: %s", resp.StatusCode, sanitizeOfflineSecret(strings.TrimSpace(string(respBody)), sendKey))
+	}
+	var scResp struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if jsonErr := json.Unmarshal(respBody, &scResp); jsonErr == nil && scResp.Code != 0 {
+		return fmt.Errorf("serverchan api rejected message (code=%d): %s", scResp.Code, sanitizeOfflineSecret(scResp.Message, sendKey))
+	}
+	return nil
+}
+
+func sendOfflineQQBotOnce(ctx context.Context, kr *crypto.KeyRing, cfg *offlineQQBotConfig, title, body string, deps adminCLIDeps) error {
+	secBytes, err := kr.Decrypt(crypto.PurposeQQBotSecret, cfg.clientSecretEnc, []byte(qqBotSecretAAD))
+	if err != nil {
+		return fmt.Errorf("decrypt qqbot client_secret: %w", err)
+	}
+	defer clear(secBytes)
+
+	clientSecret := strings.TrimSpace(string(secBytes))
+	if clientSecret == "" {
+		return errors.New("decrypted qqbot client_secret is empty")
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(cfg.apiBaseURL), "/")
+	if base == "" {
+		base = defaultQQBotAPIBase
+	}
+	tokenURL := strings.TrimSpace(cfg.tokenURL)
+	if tokenURL == "" {
+		if u, parseErr := url.Parse(base); parseErr == nil {
+			host := strings.ToLower(u.Hostname())
+			if host == "sgroup.qq.com" || strings.HasSuffix(host, ".sgroup.qq.com") {
+				tokenURL = defaultQQBotLegacyTokenURL
+			}
+		}
+		if tokenURL == "" {
+			tokenURL = base + "/app/getAppAccessToken"
+		}
+	}
+
+	timeout := defaultTelegramTimeout
+	if deps.httpClient != nil && deps.httpClient.Timeout > 0 && deps.httpClient.Timeout < timeout {
+		timeout = deps.httpClient.Timeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	baseClient := deps.httpClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: defaultTelegramTimeout}
+	}
+	client := *baseClient
+	client.CheckRedirect = refuseTelegramRedirect
+
+	tokReqBody, err := json.Marshal(map[string]string{
+		"appId":        strings.TrimSpace(cfg.appID),
+		"clientSecret": clientSecret,
+	})
+	if err != nil {
+		return errors.New("marshal qqbot token request")
+	}
+	defer clear(tokReqBody)
+
+	tokReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, tokenURL, bytes.NewReader(tokReqBody))
+	if err != nil {
+		return fmt.Errorf("build qqbot token request: %s", sanitizeOfflineSecret(err.Error(), clientSecret))
+	}
+	tokReq.Header.Set("Content-Type", "application/json")
+	tokResp, err := client.Do(tokReq)
+	if err != nil {
+		return fmt.Errorf("qqbot token request failed: %s", sanitizeOfflineSecret(err.Error(), clientSecret))
+	}
+	tokRespBody, _ := io.ReadAll(io.LimitReader(tokResp.Body, 2048))
+	_ = tokResp.Body.Close()
+	defer clear(tokRespBody)
+
+	if tokResp.StatusCode < 200 || tokResp.StatusCode >= 300 {
+		return fmt.Errorf("qqbot token api returned status %d: %s", tokResp.StatusCode, sanitizeOfflineSecret(strings.TrimSpace(string(tokRespBody)), clientSecret))
+	}
+	var tokParsed struct {
+		AccessToken string `json:"access_token"`
+		Code        int    `json:"code"`
+		ErrCode     int    `json:"err_code"`
+		Message     string `json:"message"`
+	}
+	if err := json.Unmarshal(tokRespBody, &tokParsed); err != nil {
+		return errors.New("decode qqbot token response")
+	}
+	if tokParsed.ErrCode != 0 || tokParsed.Code != 0 || strings.TrimSpace(tokParsed.AccessToken) == "" {
+		return fmt.Errorf("qqbot token rejected: %s", sanitizeOfflineSecret(tokParsed.Message, clientSecret))
+	}
+
+	escapedTarget := url.PathEscape(strings.TrimSpace(cfg.targetID))
+	var endpoint string
+	var msgPayload map[string]any
+	text := title + "\n" + body
+	switch cfg.targetType {
+	case "group":
+		endpoint = base + "/v2/groups/" + escapedTarget + "/messages"
+		msgPayload = map[string]any{"content": text, "msg_type": 0}
+	case "channel":
+		endpoint = base + "/channels/" + escapedTarget + "/messages"
+		msgPayload = map[string]any{"content": text}
+	default:
+		endpoint = base + "/v2/users/" + escapedTarget + "/messages"
+		msgPayload = map[string]any{"content": text, "msg_type": 0}
+	}
+
+	msgBytes, err := json.Marshal(msgPayload)
+	if err != nil {
+		return errors.New("marshal qqbot notification payload")
+	}
+	msgReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(msgBytes))
+	if err != nil {
+		return fmt.Errorf("build qqbot message request: %s", sanitizeOfflineSecret(err.Error(), clientSecret, tokParsed.AccessToken))
+	}
+	msgReq.Header.Set("Content-Type", "application/json")
+	msgReq.Header.Set("Authorization", "QQBot "+tokParsed.AccessToken)
+
+	msgResp, err := client.Do(msgReq)
+	if err != nil {
+		return fmt.Errorf("qqbot message request failed: %s", sanitizeOfflineSecret(err.Error(), clientSecret, tokParsed.AccessToken))
+	}
+	defer msgResp.Body.Close()
+	msgRespBody, _ := io.ReadAll(io.LimitReader(msgResp.Body, 1024))
+	if msgResp.StatusCode < 200 || msgResp.StatusCode >= 300 {
+		return fmt.Errorf("qqbot api returned status %d: %s", msgResp.StatusCode, sanitizeOfflineSecret(strings.TrimSpace(string(msgRespBody)), clientSecret, tokParsed.AccessToken))
+	}
+	var qqResp struct {
+		Code    int    `json:"code"`
+		ErrCode int    `json:"err_code"`
+		Message string `json:"message"`
+	}
+	if jsonErr := json.Unmarshal(msgRespBody, &qqResp); jsonErr == nil && (qqResp.ErrCode != 0 || qqResp.Code != 0) {
+		return fmt.Errorf("qqbot api rejected message: %s", sanitizeOfflineSecret(qqResp.Message, clientSecret, tokParsed.AccessToken))
+	}
+	return nil
+}
+
+func sanitizeOfflineSecret(s string, secrets ...string) string {
+	for _, sec := range secrets {
+		if trimmed := strings.TrimSpace(sec); trimmed != "" {
+			s = strings.ReplaceAll(s, trimmed, "[REDACTED]")
+			if q := url.QueryEscape(trimmed); q != trimmed {
+				s = strings.ReplaceAll(s, q, "[REDACTED]")
+			}
+			if p := url.PathEscape(trimmed); p != trimmed {
+				s = strings.ReplaceAll(s, p, "[REDACTED]")
+			}
+		}
+	}
+	s = botTokenPathPattern.ReplaceAllString(s, "/bot[REDACTED]")
+	s = offlineAuthPattern.ReplaceAllString(s, "$1 [REDACTED]")
+	s = offlineSC3Pattern.ReplaceAllString(s, "/send/[REDACTED].send")
+	s = offlineSCTPattern.ReplaceAllString(s, "/[REDACTED].send")
+	runes := []rune(s)
+	if len(runes) > 256 {
+		return string(runes[:255]) + "…"
+	}
+	return s
 }
 
 func refuseTelegramRedirect(_ *http.Request, _ []*http.Request) error {

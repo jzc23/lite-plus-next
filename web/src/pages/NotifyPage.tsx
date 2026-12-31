@@ -8,9 +8,12 @@ import {
   CheckCircle2,
   Eye,
   GitCompareArrows,
+  MessageCircle,
   MessageSquare,
   Plus,
+  Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ServerOff,
@@ -37,25 +40,37 @@ import {
   useDeleteNotifyNodeSilenceMutation,
   useNotifyConfig,
   useNotifyNodeSilences,
+  useQQBotConfig,
   useSaveNotifyConfigMutation,
+  useSaveQQBotConfigMutation,
+  useSaveServerChanConfigMutation,
+  useServerChanConfig,
   useServers,
   useTelegramPreview,
+  useTestQQBotNotifyMutation,
+  useTestServerChanNotifyMutation,
   useTestTelegramNotifyMutation,
   useUpsertNotifyNodeSilenceMutation,
 } from '../api/endpoints';
-import type { NotifyTelegramConfig } from '../api/types';
+import type {
+  NotifyQQBotConfig,
+  NotifyServerChanConfig,
+  NotifyTelegramConfig,
+} from '../api/types';
 import { EmptyState, FeedbackBanner, LoadingBar, PageTabs } from '../components/ui/Feedback';
 import { Pill } from '../components/ui/Pill';
 import { Switch } from '../components/ui/Switch';
 import { formatDateTime } from '../lib/format';
 
 type NotifyTab = 'config' | 'history';
+type ChannelTab = 'telegram' | 'serverchan' | 'qqbot';
 type EventKey = 'login' | 'node_online_offline' | 'renewal_expiry' | 'return_route';
 
-const DEFAULT_CFG: NotifyTelegramConfig = {
+const DEFAULT_TG_CFG: NotifyTelegramConfig = {
   enabled: false,
   bot_token_masked: '',
   has_bot_token: false,
+  credential_error: false,
   chat_id: '',
   message_thread_id: '',
   api_base_url: 'https://api.telegram.org',
@@ -66,6 +81,31 @@ const DEFAULT_CFG: NotifyTelegramConfig = {
   enable_inline_actions: true,
   silence_mode: 'off',
   silence_until: null,
+};
+
+const DEFAULT_SC_CFG: NotifyServerChanConfig = {
+  enabled: false,
+  has_send_key: false,
+  send_key_masked: '',
+  credential_error: false,
+  detected_edition: '',
+  api_base_url: '',
+  channel: '',
+  openid: '',
+  tags: '',
+  noip: false,
+};
+
+const DEFAULT_QQ_CFG: NotifyQQBotConfig = {
+  enabled: false,
+  app_id: '',
+  has_client_secret: false,
+  client_secret_masked: '',
+  credential_error: false,
+  target_type: 'c2c',
+  target_id: '',
+  api_base_url: 'https://api.bot.qq.com',
+  token_url: '',
 };
 
 const EVENT_META: ReadonlyArray<{
@@ -141,6 +181,51 @@ const ALERT_KIND_LABELS: Record<string, string> = {
   load: '负载告警',
 };
 
+const QQ_TARGET_META: Record<
+  NotifyQQBotConfig['target_type'],
+  { label: string; idLabel: string; placeholder: string; endpointHint: string }
+> = {
+  c2c: {
+    label: '单聊 (C2C)',
+    idLabel: '用户 OpenID *',
+    placeholder: '32 位 user_openid',
+    endpointHint: 'POST /v2/users/{user_openid}/messages',
+  },
+  group: {
+    label: 'QQ 群聊 (Group)',
+    idLabel: '群 OpenID *',
+    placeholder: '32 位 group_openid',
+    endpointHint: 'POST /v2/groups/{group_openid}/messages',
+  },
+  channel: {
+    label: '频道子频道 (Channel)',
+    idLabel: '子频道 Channel ID *',
+    placeholder: '数字 channel_id',
+    endpointHint: 'POST /channels/{channel_id}/messages',
+  },
+};
+
+function detectServerChanEditionClient(key: string): 'max' | 'sc3' | 'turbo' | '' {
+  const trimmed = key.trim();
+  if (!trimmed) return '';
+  if (/^scx-\d+-/.test(trimmed)) return 'max';
+  if (/^sctp\d+t/.test(trimmed)) return 'sc3';
+  return 'turbo';
+}
+
+function serverChanEditionLabel(edition: string | undefined): string {
+  switch (edition) {
+    case 'max':
+      return 'Server酱 Max';
+    case 'sc3':
+      return 'Server酱³ (SC3)';
+    case 'turbo':
+      return 'Server酱 Turbo';
+    default:
+      return '';
+  }
+}
+
 function severityPillVariant(
   severity: string,
 ): 'error' | 'warning' | 'success' | 'primary' | 'muted' {
@@ -175,18 +260,42 @@ function severityLabel(severity: string): string {
 
 export function NotifyPage() {
   const cfgQuery = useNotifyConfig();
+  const scQuery = useServerChanConfig();
+  const qqQuery = useQQBotConfig();
   const serversQuery = useServers();
   const alertEventsQuery = useAlertEvents(100);
   const nodeSilencesQuery = useNotifyNodeSilences();
-  const saveMutation = useSaveNotifyConfigMutation();
-  const testMutation = useTestTelegramNotifyMutation();
+
+  const saveTgMutation = useSaveNotifyConfigMutation();
+  const testTgMutation = useTestTelegramNotifyMutation();
+  const saveScMutation = useSaveServerChanConfigMutation();
+  const testScMutation = useTestServerChanNotifyMutation();
+  const saveQqMutation = useSaveQQBotConfigMutation();
+  const testQqMutation = useTestQQBotNotifyMutation();
   const upsertSilenceMutation = useUpsertNotifyNodeSilenceMutation();
   const deleteSilenceMutation = useDeleteNotifyNodeSilenceMutation();
 
   const [tab, setTab] = useState<NotifyTab>('config');
-  const [draft, setDraft] = useState<NotifyTelegramConfig | null>(null);
+  const [channelTab, setChannelTab] = useState<ChannelTab>('telegram');
+
+  // Telegram local draft state
+  const [tgDraft, setTgDraft] = useState<NotifyTelegramConfig | null>(null);
   const [newBotToken, setNewBotToken] = useState('');
-  const [showAdvancedApi, setShowAdvancedApi] = useState(false);
+  const [showTgAdvanced, setShowTgAdvanced] = useState(false);
+
+  // ServerChan local draft state
+  const [scDraft, setScDraft] = useState<NotifyServerChanConfig | null>(null);
+  const [newSendKey, setNewSendKey] = useState('');
+  const [showScAdvanced, setShowScAdvanced] = useState(false);
+
+  // QQBot local draft state
+  const [qqDraft, setQqDraft] = useState<NotifyQQBotConfig | null>(null);
+  const [newQqSecret, setNewQqSecret] = useState('');
+  const [showQqAdvanced, setShowQqAdvanced] = useState(false);
+
+  // Inline confirmation state for revoking/clearing stored credentials (no native confirm)
+  const [confirmClearChannel, setConfirmClearChannel] = useState<ChannelTab | null>(null);
+
   const [previewKey, setPreviewKey] = useState<EventKey>('node_online_offline');
   const previewQuery = useTelegramPreview(previewKey);
 
@@ -206,13 +315,22 @@ export function NotifyPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<unknown>(null);
 
-  const cfg = draft ?? cfgQuery.data ?? DEFAULT_CFG;
+  const isConfigInitialLoading =
+    (cfgQuery.isLoading && !cfgQuery.data) ||
+    (scQuery.isLoading && !scQuery.data) ||
+    (qqQuery.isLoading && !qqQuery.data);
+
+  const persistedTgCfg = cfgQuery.data ?? DEFAULT_TG_CFG;
+  const tgCfg = tgDraft ?? persistedTgCfg;
+  const scCfg = scDraft ?? scQuery.data ?? DEFAULT_SC_CFG;
+  const qqCfg = qqDraft ?? qqQuery.data ?? DEFAULT_QQ_CFG;
+
   const activePreview = EVENT_META.find((e) => e.key === previewKey) ?? EVENT_META[1]!;
   const servers = useMemo(() => serversQuery.data ?? [], [serversQuery.data]);
   const serverNameMap = useMemo(() => new Map(servers.map((s) => [s.uuid, s.name])), [servers]);
   const alertEvents = useMemo(() => alertEventsQuery.data ?? [], [alertEventsQuery.data]);
   const nodeSilences = useMemo(() => nodeSilencesQuery.data ?? [], [nodeSilencesQuery.data]);
-  const inlineActionsEnabled = cfg.enable_inline_actions !== false;
+  const inlineActionsEnabled = tgCfg.enable_inline_actions !== false;
   const effectiveSilenceNodeUUID = silenceNodeUUID || servers[0]?.uuid || '';
 
   const filteredEvents = useMemo(() => {
@@ -229,100 +347,420 @@ export function NotifyPage() {
     });
   }, [alertEvents, historyKind, historySeverity, historySearch, serverNameMap]);
 
-  const enabledEventsCount = EVENT_META.filter((ev) => cfg[ev.field]).length;
-  const hasCredentials = Boolean(
-    (newBotToken.trim() || cfg.has_bot_token) && (cfg.chat_id ?? '').trim(),
-  );
-  const hasUnsavedChanges = Boolean(draft !== null || newBotToken.trim() !== '');
-  const isCustomApi =
-    Boolean((cfg.api_base_url ?? '').trim()) &&
-    (cfg.api_base_url ?? '').trim().replace(/\/+$/, '') !== 'https://api.telegram.org';
-  const currentSilenceLabel =
-    SILENCE_TIERS.find((t) => t.mode === cfg.silence_mode)?.label ?? '关闭';
+  const enabledEventsCount = EVENT_META.filter((ev) => persistedTgCfg[ev.field]).length;
+  const enabledChannelsCount =
+    (persistedTgCfg.enabled ? 1 : 0) +
+    ((scQuery.data?.enabled ?? scCfg.enabled) ? 1 : 0) +
+    ((qqQuery.data?.enabled ?? qqCfg.enabled) ? 1 : 0);
 
-  const updateCfg = (patch: Partial<NotifyTelegramConfig>) => {
-    setDraft({ ...cfg, ...patch });
+  const tgHasCredentials = Boolean(
+    (newBotToken.trim() || (tgCfg.has_bot_token && !tgCfg.credential_error)) &&
+      (tgCfg.chat_id ?? '').trim(),
+  );
+  const tgHasUnsaved = Boolean(tgDraft !== null || newBotToken.trim() !== '');
+  const tgIsCustomApi =
+    Boolean((tgCfg.api_base_url ?? '').trim()) &&
+    (tgCfg.api_base_url ?? '').trim().replace(/\/+$/, '') !== 'https://api.telegram.org';
+
+  const scHasCredentials = Boolean(
+    newSendKey.trim() || (scCfg.has_send_key && !scCfg.credential_error),
+  );
+  const scHasUnsaved = Boolean(scDraft !== null || newSendKey.trim() !== '');
+  const scDetectedEdition =
+    detectServerChanEditionClient(newSendKey) || scCfg.detected_edition || '';
+  const scHasAdvancedValues = Boolean(
+    (scCfg.api_base_url ?? '').trim() ||
+      (scCfg.channel ?? '').trim() ||
+      (scCfg.openid ?? '').trim() ||
+      scCfg.noip,
+  );
+
+  const qqHasCredentials = Boolean(
+    (qqCfg.app_id ?? '').trim() &&
+      (newQqSecret.trim() || (qqCfg.has_client_secret && !qqCfg.credential_error)) &&
+      (qqCfg.target_id ?? '').trim(),
+  );
+  const qqHasUnsaved = Boolean(qqDraft !== null || newQqSecret.trim() !== '');
+  const qqIsCustomEndpoint =
+    (Boolean((qqCfg.api_base_url ?? '').trim()) &&
+      (qqCfg.api_base_url ?? '').trim().replace(/\/+$/, '') !== 'https://api.bot.qq.com') ||
+    Boolean((qqCfg.token_url ?? '').trim());
+  const qqTargetMeta = QQ_TARGET_META[qqCfg.target_type] ?? QQ_TARGET_META.c2c;
+
+  const currentSilenceLabel =
+    SILENCE_TIERS.find((t) => t.mode === persistedTgCfg.silence_mode)?.label ?? '关闭';
+
+  const updateTgCfg = (patch: Partial<NotifyTelegramConfig>) => {
+    setTgDraft({ ...tgCfg, ...patch });
+  };
+  const updateScCfg = (patch: Partial<NotifyServerChanConfig>) => {
+    setScDraft({ ...scCfg, ...patch });
+  };
+  const updateQqCfg = (patch: Partial<NotifyQQBotConfig>) => {
+    setQqDraft({ ...qqCfg, ...patch });
   };
 
-  const applyAndPersistRulePatch = async (patch: Partial<NotifyTelegramConfig>, label: string) => {
-    const nextCfg: NotifyTelegramConfig = { ...cfg, ...patch };
-    setDraft(nextCfg);
-    const canAutoSave =
-      !nextCfg.enabled ||
-      Boolean((newBotToken.trim() || nextCfg.has_bot_token) && (nextCfg.chat_id ?? '').trim());
-    if (!canAutoSave) {
-      setInlineFeedback('请先填写 Bot Token 与 Chat ID，再点击「保存配置」启用推送');
-      return;
-    }
+  // Global event rules & silence persist against persisted Telegram config only,
+  // completely decoupled from unsaved Telegram local form drafts.
+  const applyGlobalPolicyPatch = async (
+    patch: Partial<
+      Pick<
+        NotifyTelegramConfig,
+        | 'event_login'
+        | 'event_node_online_offline'
+        | 'event_renewal_expiry'
+        | 'event_return_route'
+        | 'silence_mode'
+      >
+    >,
+    label: string,
+  ) => {
     setErrorState(null);
     setNotice(null);
     try {
-      await saveMutation.mutateAsync({
-        ...nextCfg,
-        ...(newBotToken.trim() ? { bot_token: newBotToken.trim() } : {}),
+      const saved = await saveTgMutation.mutateAsync({
+        ...persistedTgCfg,
+        ...patch,
       });
-      if (newBotToken.trim()) {
-        setNewBotToken('');
+      if (tgDraft) {
+        setTgDraft({
+          ...tgDraft,
+          event_login: saved.event_login,
+          event_node_online_offline: saved.event_node_online_offline,
+          event_renewal_expiry: saved.event_renewal_expiry,
+          event_return_route: saved.event_return_route,
+          silence_mode: saved.silence_mode,
+          silence_until: saved.silence_until,
+        });
       }
-      setDraft(null);
       setInlineFeedback(`✓ ${label}已保存并立即生效`);
     } catch (err) {
       setErrorState(err);
     }
   };
 
-  const handleSave = async () => {
+  const applyTelegramTogglePatch = async (
+    patch: Partial<Pick<NotifyTelegramConfig, 'enabled' | 'enable_inline_actions'>>,
+    label: string,
+  ) => {
+    const nextCfg: NotifyTelegramConfig = { ...tgCfg, ...patch };
+    setTgDraft(nextCfg);
+    const canAutoSave =
+      !nextCfg.enabled ||
+      Boolean(
+        (newBotToken.trim() || (nextCfg.has_bot_token && !nextCfg.credential_error)) &&
+          (nextCfg.chat_id ?? '').trim(),
+      );
+    if (!canAutoSave) {
+      setInlineFeedback('请先填写 Bot Token 与 Chat ID，再点击「保存配置」启用 Telegram 推送');
+      return;
+    }
+    setErrorState(null);
+    setNotice(null);
+    try {
+      await saveTgMutation.mutateAsync({
+        ...nextCfg,
+        ...(newBotToken.trim() ? { bot_token: newBotToken.trim() } : {}),
+      });
+      if (newBotToken.trim()) {
+        setNewBotToken('');
+      }
+      setTgDraft(null);
+      setInlineFeedback(`✓ ${label}已保存并立即生效`);
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleSaveTelegram = async () => {
     setErrorState(null);
     setNotice(null);
     setInlineFeedback(null);
     const tok = newBotToken.trim();
-    const chatId = (cfg.chat_id ?? '').trim();
-    const shouldAutoEnable = !cfg.has_bot_token && !cfg.enabled && Boolean(tok && chatId);
+    const chatId = (tgCfg.chat_id ?? '').trim();
+    const shouldAutoEnable = !tgCfg.has_bot_token && !tgCfg.enabled && Boolean(tok && chatId);
     const payload: NotifyTelegramConfig & { bot_token?: string } = {
-      ...cfg,
-      enabled: shouldAutoEnable ? true : cfg.enabled,
+      ...tgCfg,
+      enabled: shouldAutoEnable ? true : tgCfg.enabled,
       ...(tok ? { bot_token: tok } : {}),
     };
     try {
-      await saveMutation.mutateAsync(payload);
+      await saveTgMutation.mutateAsync(payload);
       setNewBotToken('');
-      setDraft(null);
-      setInlineFeedback('✓ 配置已保存');
+      setTgDraft(null);
+      setConfirmClearChannel(null);
+      setInlineFeedback('✓ Telegram 配置已保存');
       setNotice(
         shouldAutoEnable
-          ? 'Telegram Bot 配置已保存，并已自动开启推送总开关'
+          ? 'Telegram Bot 配置已保存，并已自动开启推送'
           : payload.enabled
             ? 'Telegram Bot 通知配置已保存并生效'
-            : '配置已保存（注意：当前推送总开关仍为关闭状态，开启后才会发送告警）',
+            : 'Telegram 配置已保存（当前该渠道开关为关闭状态）',
       );
     } catch (err) {
       setErrorState(err);
     }
   };
 
-  const handleTest = async () => {
+  const handleClearTelegramToken = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    try {
+      await saveTgMutation.mutateAsync({
+        ...persistedTgCfg,
+        enabled: false,
+        bot_token: '',
+      });
+      setNewBotToken('');
+      setTgDraft(null);
+      setConfirmClearChannel(null);
+      setInlineFeedback('✓ 已清除 Telegram Bot Token');
+      setNotice('已清除已保存的 Telegram Bot Token 并关闭 Telegram 推送');
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleTestTelegram = async () => {
     setErrorState(null);
     setNotice(null);
     setInlineFeedback(null);
     const tok = newBotToken.trim();
-    const chatId = (cfg.chat_id ?? '').trim();
-    const threadId = (cfg.message_thread_id ?? '').trim();
-    const apiBase = (cfg.api_base_url ?? '').trim();
+    const chatId = (tgCfg.chat_id ?? '').trim();
+    const threadId = (tgCfg.message_thread_id ?? '').trim();
+    const apiBase = (tgCfg.api_base_url ?? '').trim();
     try {
-      const res = await testMutation.mutateAsync({
+      const res = await testTgMutation.mutateAsync({
         ...(tok ? { bot_token: tok } : {}),
         ...(chatId ? { chat_id: chatId } : {}),
-        ...(threadId ? { message_thread_id: threadId } : {}),
-        ...(apiBase ? { api_base_url: apiBase } : {}),
+        message_thread_id: threadId,
+        api_base_url: apiBase,
       });
-      setInlineFeedback('✓ 测试消息已发送');
+      setInlineFeedback('✓ Telegram 测试消息已发送');
       setNotice(
-        cfg.enabled
+        tgCfg.enabled
           ? res.message || '测试消息已发送至 Telegram 会话'
-          : `${res.message || '测试消息已发送至 Telegram 会话'}（提示：当前推送总开关未开启，实际告警仍需开启总开关才会推送）`,
+          : `${res.message || '测试消息已发送至 Telegram 会话'}（提示：当前 Telegram 开关未开启，需启用后才会接收正式告警）`,
       );
     } catch (err) {
       setErrorState(err);
+    }
+  };
+
+  const handleToggleServerChan = async (next: boolean) => {
+    const nextCfg: NotifyServerChanConfig = { ...scCfg, enabled: next };
+    setScDraft(nextCfg);
+    if (next && !scHasCredentials) {
+      setInlineFeedback('请先填写 SendKey，再点击「保存配置」启用 Server酱 推送');
+      return;
+    }
+    setErrorState(null);
+    setNotice(null);
+    try {
+      await saveScMutation.mutateAsync({
+        ...nextCfg,
+        ...(newSendKey.trim() ? { send_key: newSendKey.trim() } : {}),
+      });
+      if (newSendKey.trim()) {
+        setNewSendKey('');
+      }
+      setScDraft(null);
+      setInlineFeedback(next ? '✓ Server酱 推送已启用' : '✓ Server酱 推送已关闭');
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleSaveServerChan = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    const key = newSendKey.trim();
+    const shouldAutoEnable = !scCfg.has_send_key && !scCfg.enabled && Boolean(key);
+    const payload: NotifyServerChanConfig & { send_key?: string } = {
+      ...scCfg,
+      enabled: shouldAutoEnable ? true : scCfg.enabled,
+      ...(key ? { send_key: key } : {}),
+    };
+    try {
+      await saveScMutation.mutateAsync(payload);
+      setNewSendKey('');
+      setScDraft(null);
+      setConfirmClearChannel(null);
+      setInlineFeedback('✓ Server酱 配置已保存');
+      setNotice(
+        shouldAutoEnable
+          ? 'Server酱 配置已保存，并已自动开启推送'
+          : payload.enabled
+            ? 'Server酱 通知配置已保存并生效'
+            : 'Server酱 配置已保存（当前该渠道开关为关闭状态）',
+      );
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleClearServerChanKey = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    try {
+      await saveScMutation.mutateAsync({
+        ...(scQuery.data ?? DEFAULT_SC_CFG),
+        enabled: false,
+        send_key: '',
+      });
+      setNewSendKey('');
+      setScDraft(null);
+      setConfirmClearChannel(null);
+      setInlineFeedback('✓ 已清除 Server酱 SendKey');
+      setNotice('已清除已保存的 Server酱 SendKey 并关闭 Server酱 推送');
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleTestServerChan = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    const key = newSendKey.trim();
+    try {
+      const res = await testScMutation.mutateAsync({
+        ...(key ? { send_key: key } : {}),
+        api_base_url: (scCfg.api_base_url ?? '').trim(),
+        channel: (scCfg.channel ?? '').trim(),
+        openid: (scCfg.openid ?? '').trim(),
+        tags: (scCfg.tags ?? '').trim(),
+        noip: scCfg.noip,
+      });
+      setInlineFeedback('✓ Server酱 测试消息已发送');
+      setNotice(
+        scCfg.enabled
+          ? res.message || '测试消息已通过 Server酱 发送成功'
+          : `${res.message || '测试消息已通过 Server酱 发送成功'}（提示：当前 Server酱 开关未开启，需启用后才会接收正式告警）`,
+      );
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleToggleQQBot = async (next: boolean) => {
+    const nextCfg: NotifyQQBotConfig = { ...qqCfg, enabled: next };
+    setQqDraft(nextCfg);
+    if (next && !qqHasCredentials) {
+      setInlineFeedback('请先填写 AppID、ClientSecret 与目标 ID，再点击「保存配置」启用 QQ 机器人');
+      return;
+    }
+    setErrorState(null);
+    setNotice(null);
+    try {
+      await saveQqMutation.mutateAsync({
+        ...nextCfg,
+        ...(newQqSecret.trim() ? { client_secret: newQqSecret.trim() } : {}),
+      });
+      if (newQqSecret.trim()) {
+        setNewQqSecret('');
+      }
+      setQqDraft(null);
+      setInlineFeedback(next ? '✓ QQ 机器人推送已启用' : '✓ QQ 机器人推送已关闭');
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleSaveQQBot = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    const sec = newQqSecret.trim();
+    const appId = (qqCfg.app_id ?? '').trim();
+    const targetId = (qqCfg.target_id ?? '').trim();
+    const shouldAutoEnable =
+      !qqCfg.has_client_secret && !qqCfg.enabled && Boolean(appId && sec && targetId);
+    const payload: NotifyQQBotConfig & { client_secret?: string } = {
+      ...qqCfg,
+      enabled: shouldAutoEnable ? true : qqCfg.enabled,
+      ...(sec ? { client_secret: sec } : {}),
+    };
+    try {
+      await saveQqMutation.mutateAsync(payload);
+      setNewQqSecret('');
+      setQqDraft(null);
+      setConfirmClearChannel(null);
+      setInlineFeedback('✓ QQ 机器人配置已保存');
+      setNotice(
+        shouldAutoEnable
+          ? 'QQ 机器人配置已保存，并已自动开启推送'
+          : payload.enabled
+            ? 'QQ 机器人通知配置已保存并生效'
+            : 'QQ 机器人配置已保存（当前该渠道开关为关闭状态）',
+      );
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleClearQQBotSecret = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    try {
+      await saveQqMutation.mutateAsync({
+        ...(qqQuery.data ?? DEFAULT_QQ_CFG),
+        enabled: false,
+        client_secret: '',
+      });
+      setNewQqSecret('');
+      setQqDraft(null);
+      setConfirmClearChannel(null);
+      setInlineFeedback('✓ 已清除 QQ 机器人 ClientSecret');
+      setNotice('已清除已保存的 QQ 机器人 ClientSecret 并关闭 QQ 机器人推送');
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleTestQQBot = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    const sec = newQqSecret.trim();
+    const appId = (qqCfg.app_id ?? '').trim();
+    const targetId = (qqCfg.target_id ?? '').trim();
+    try {
+      const res = await testQqMutation.mutateAsync({
+        ...(appId ? { app_id: appId } : {}),
+        ...(sec ? { client_secret: sec } : {}),
+        target_type: qqCfg.target_type,
+        ...(targetId ? { target_id: targetId } : {}),
+        api_base_url: (qqCfg.api_base_url ?? '').trim(),
+        token_url: (qqCfg.token_url ?? '').trim(),
+      });
+      setInlineFeedback('✓ QQ 机器人测试消息已发送');
+      setNotice(
+        qqCfg.enabled
+          ? res.message || '测试消息已通过 QQ 机器人 OpenAPI 发送成功'
+          : `${res.message || '测试消息已通过 QQ 机器人 OpenAPI 发送成功'}（提示：当前 QQ 机器人开关未开启，需启用后才会接收正式告警）`,
+      );
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleDiscardActiveDraft = () => {
+    setInlineFeedback(null);
+    setConfirmClearChannel(null);
+    if (channelTab === 'telegram') {
+      setTgDraft(null);
+      setNewBotToken('');
+    } else if (channelTab === 'serverchan') {
+      setScDraft(null);
+      setNewSendKey('');
+    } else {
+      setQqDraft(null);
+      setNewQqSecret('');
     }
   };
 
@@ -345,7 +783,11 @@ export function NotifyPage() {
     }
   };
 
-  const handleRemoveNodeSilence = async (node_uuid: string, scope: 'all' | 'latency', name: string) => {
+  const handleRemoveNodeSilence = async (
+    node_uuid: string,
+    scope: 'all' | 'latency',
+    name: string,
+  ) => {
     setErrorState(null);
     setNotice(null);
     try {
@@ -356,69 +798,98 @@ export function NotifyPage() {
     }
   };
 
+  const activeChannelUnsaved =
+    channelTab === 'telegram'
+      ? tgHasUnsaved
+      : channelTab === 'serverchan'
+        ? scHasUnsaved
+        : qqHasUnsaved;
+
+  const activeChannelTitle =
+    channelTab === 'telegram'
+      ? 'Telegram Bot'
+      : channelTab === 'serverchan'
+        ? 'Server酱 (Turbo / SC3 / Max)'
+        : 'QQ 机器人 (官方 OpenAPI)';
+
+  const activeChannelSubtitle =
+    channelTab === 'telegram'
+      ? 'Token 经 AES-256-GCM 加密存库 · 支持快捷按钮与运维指令'
+      : channelTab === 'serverchan'
+        ? 'SendKey 加密存库 · 自动识别 Max / SC3 / Turbo 官方接口'
+        : 'AppSecret 加密存库 · 自动缓存 OAuth2 AccessToken (QQBot)';
+
   return (
     <section className="space-y-4 text-xs">
       <PageTabs
         tabs={[
-          { key: 'config', label: 'Telegram 通知配置' },
+          { key: 'config', label: '通知渠道与规则' },
           { key: 'history', label: `最近告警记录 (${alertEvents.length})` },
         ]}
         active={tab}
         onChange={setTab}
         right={
-          <div className="flex items-center gap-2.5">
-            <Pill variant={cfg.enabled ? 'success' : 'warning'}>
-              {cfg.enabled ? '推送已启用' : '总开关未启用'}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Pill variant={enabledChannelsCount > 0 ? 'success' : 'warning'}>
+              已启用 {enabledChannelsCount} / 3 渠道
             </Pill>
-            <div className="flex items-center gap-2 pl-2 border-l border-border">
-              <span className="text-xs font-medium text-foreground whitespace-nowrap">
-                推送总开关
-              </span>
-              <Switch
-                checked={cfg.enabled}
-                disabled={saveMutation.isPending}
-                onChange={(next) =>
-                  void applyAndPersistRulePatch(
-                    { enabled: next },
-                    next ? '推送总开关（已启用）' : '推送总开关（已关闭）',
-                  )
-                }
-                ariaLabel="启用 Telegram 通知总开关"
-              />
-            </div>
+            {persistedTgCfg.enabled && <Pill variant="primary">Telegram</Pill>}
+            {(scQuery.data?.enabled ?? false) && <Pill variant="primary">Server酱</Pill>}
+            {(qqQuery.data?.enabled ?? false) && <Pill variant="primary">QQBot</Pill>}
           </div>
         }
       />
 
-      {/* Unmissable disabled warning banner */}
-      {!cfg.enabled && (
+      {/* Unmissable banner when zero notification channels are enabled */}
+      {!isConfigInitialLoading && enabledChannelsCount === 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl bg-amber-500/8 border border-amber-500/25 px-4 py-3">
           <div className="flex items-start sm:items-center gap-2.5 text-xs text-amber-800 dark:text-amber-200 min-w-0">
             <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
             <span className="leading-relaxed">
-              {hasCredentials
-                ? '已检测到 Bot Token 与 Chat ID，但「推送总开关」处于关闭状态——所有离线、登录与回程告警均不会发送到 Telegram。'
-                : '尚未配置 Telegram Bot，填写 Bot Token 与 Chat ID 并保存后将自动启用实时推送。'}
+              当前未启用任何通知渠道（Telegram / Server酱 / QQ 机器人均处于关闭状态）——系统离线、登录安全与回程告警仅记录在历史列表中，不会主动推送。
             </span>
           </div>
-          {hasCredentials && (
-            <Button
-              size="sm"
-              className="shrink-0 w-full sm:w-auto"
-              disabled={saveMutation.isPending}
-              onClick={() =>
-                void applyAndPersistRulePatch({ enabled: true }, '推送总开关（已启用）')
-              }
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>立即启用推送</span>
-            </Button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {tgHasCredentials && (
+              <Button
+                size="sm"
+                disabled={saveTgMutation.isPending}
+                onClick={() =>
+                  void applyTelegramTogglePatch({ enabled: true }, 'Telegram 推送（已启用）')
+                }
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>启用 Telegram</span>
+              </Button>
+            )}
+            {scHasCredentials && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={saveScMutation.isPending}
+                onClick={() => void handleToggleServerChan(true)}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>启用 Server酱</span>
+              </Button>
+            )}
+            {qqHasCredentials && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={saveQqMutation.isPending}
+                onClick={() => void handleToggleQQBot(true)}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                <span>启用 QQBot</span>
+              </Button>
+            )}
+          </div>
         </div>
       )}
 
       <FeedbackBanner
-        error={errorState || cfgQuery.error}
+        error={errorState || cfgQuery.error || scQuery.error || qqQuery.error}
         success={notice}
         onDismiss={() => {
           setErrorState(null);
@@ -426,175 +897,802 @@ export function NotifyPage() {
         }}
       />
 
-      {/* TAB 1: Balanced 2-Row Configuration Layout */}
-      {tab === 'config' && (
+      {/* TAB 1: Multi-Channel Configuration Layout */}
+      {tab === 'config' && isConfigInitialLoading && (
+        <LoadingBar text="正在加载通知渠道与告警规则配置..." />
+      )}
+
+      {tab === 'config' && !isConfigInitialLoading && (
         <div className="space-y-4">
-          {/* Row 1: Bot Credentials (Left 5) + 4 Core Event Rules (Right 7), equal height */}
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
-            {/* Left 5 Cols: Bot Credentials */}
+          {/* Row 1: Channel Credentials (Left 5) + 4 Core Event Rules (Right 7), items-start avoids stretching */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+            {/* Left 5 Cols: Multi-Channel Credentials Card */}
             <Card className="xl:col-span-5 flex flex-col overflow-hidden">
-              <div className="px-4 py-3.5 border-b border-border flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="w-8 h-8 rounded-lg pill-primary inline-flex items-center justify-center shrink-0">
-                    <Bot className="h-4 w-4" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="font-semibold text-foreground truncate">Bot 凭证与会话目标</div>
-                    <div className="text-[11px] text-muted-foreground">
-                      Token 经 AES-256-GCM 加密存库 · 失败自动重试 3 次
-                    </div>
-                  </div>
-                </div>
-                {hasUnsavedChanges && (
-                  <Pill variant="warning" className="shrink-0">
-                    未保存
-                  </Pill>
-                )}
-              </div>
-
-              <div className="p-4 space-y-3.5 flex-1">
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <Label className="text-foreground">Bot Token</Label>
-                    {cfg.has_bot_token ? (
-                      <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono">
-                        已配置 {cfg.bot_token_masked || '***'}
-                      </span>
-                    ) : (
-                      <span className="text-[11px] text-muted-foreground">通过 @BotFather 获取</span>
-                    )}
-                  </div>
-                  <SecretInput
-                    value={newBotToken}
-                    onChange={(e) => setNewBotToken(e.target.value)}
-                    placeholder={
-                      cfg.has_bot_token ? '留空保持当前加密 Token 不变' : '123456789:AAH...'
-                    }
-                    className="font-mono"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <Label className="text-foreground">Chat ID *</Label>
-                    <Input
-                      type="text"
-                      value={cfg.chat_id ?? ''}
-                      onChange={(e) => updateCfg({ chat_id: e.target.value })}
-                      placeholder="个人或群组数字 ID"
-                      className="font-mono tabular-nums"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-foreground">话题 Thread ID（选填）</Label>
-                    <Input
-                      type="text"
-                      value={cfg.message_thread_id ?? ''}
-                      onChange={(e) => updateCfg({ message_thread_id: e.target.value })}
-                      placeholder="留空发主会话"
-                      className="font-mono tabular-nums"
-                    />
-                  </div>
-                </div>
-
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setShowAdvancedApi((prev) => !prev)}
-                    className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    <SlidersHorizontal className="h-3 w-3" />
-                    <span>
-                      {showAdvancedApi || isCustomApi
-                        ? '自定义 API 反代端点'
-                        : '高级设置：自定义 Telegram API 反代端点'}
+              <div className="px-4 py-3.5 border-b border-border space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-8 h-8 rounded-lg pill-primary inline-flex items-center justify-center shrink-0">
+                      {channelTab === 'telegram' ? (
+                        <Bot className="h-4 w-4" />
+                      ) : channelTab === 'serverchan' ? (
+                        <Radio className="h-4 w-4" />
+                      ) : (
+                        <MessageCircle className="h-4 w-4" />
+                      )}
                     </span>
-                    {isCustomApi && (
-                      <Pill variant="primary" className="text-[10px]">
-                        已自定义
-                      </Pill>
-                    )}
-                  </button>
-                  {(showAdvancedApi || isCustomApi) && (
-                    <div className="mt-2 space-y-1.5">
-                      <Input
-                        type="text"
-                        value={cfg.api_base_url ?? ''}
-                        onChange={(e) => updateCfg({ api_base_url: e.target.value })}
-                        placeholder="https://api.telegram.org"
-                        className="font-mono"
-                      />
-                      <div className="text-[11px] text-muted-foreground">
-                        主控服务器无法直连 Telegram 官方 API 时，可填自建 HTTPS 反代地址
+                    <div className="min-w-0">
+                      <div className="font-semibold text-foreground truncate">
+                        {activeChannelTitle}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground truncate">
+                        {activeChannelSubtitle}
                       </div>
                     </div>
+                  </div>
+                  {activeChannelUnsaved && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Pill variant="warning">未保存</Pill>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={handleDiscardActiveDraft}
+                        title="放弃当前渠道未保存更改"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>还原</span>
+                      </Button>
+                    </div>
                   )}
                 </div>
 
-                <div className="pt-2 border-t border-border/60 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="font-medium text-foreground">TG 消息快捷静默按钮</div>
-                    <div className="text-[11px] text-muted-foreground leading-relaxed">
-                      在节点告警下方附带「静默 1h / 6h / 24h / 仅静默延迟」按钮（30s 长轮询自动响应）
+                {/* 3-Channel Selector with ARIA tablist semantics */}
+                <div
+                  role="tablist"
+                  aria-label="选择通知渠道"
+                  className="grid grid-cols-3 gap-1.5 rounded-xl bg-muted/50 p-1 border border-border/70"
+                >
+                  {(
+                    [
+                      {
+                        key: 'telegram',
+                        label: 'Telegram',
+                        on: persistedTgCfg.enabled,
+                        dirty: tgHasUnsaved,
+                        err: Boolean(tgCfg.credential_error),
+                      },
+                      {
+                        key: 'serverchan',
+                        label: 'Server酱',
+                        on: scQuery.data?.enabled ?? scCfg.enabled,
+                        dirty: scHasUnsaved,
+                        err: Boolean(scCfg.credential_error),
+                      },
+                      {
+                        key: 'qqbot',
+                        label: 'QQ 机器人',
+                        on: qqQuery.data?.enabled ?? qqCfg.enabled,
+                        dirty: qqHasUnsaved,
+                        err: Boolean(qqCfg.credential_error),
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const active = channelTab === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => {
+                          setChannelTab(item.key);
+                          setInlineFeedback(null);
+                          setConfirmClearChannel(null);
+                        }}
+                        className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 ${
+                          active
+                            ? 'bg-card text-foreground shadow-xs border border-border'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            item.err
+                              ? 'bg-destructive'
+                              : item.on
+                                ? 'bg-emerald-500'
+                                : 'bg-slate-400/75 dark:bg-slate-500/75'
+                          }`}
+                        />
+                        <span className="truncate">{item.label}</span>
+                        {item.dirty && !active && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"
+                            title="存在未保存修改"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* CHANNEL 1: TELEGRAM */}
+              {channelTab === 'telegram' && (
+                <>
+                  <div className="p-4 space-y-3.5 flex-1">
+                    {tgCfg.credential_error && (
+                      <div className="rounded-xl bg-destructive/10 border border-destructive/30 px-3 py-2.5 text-[11px] text-destructive space-y-1.5">
+                        <div className="font-semibold">已保存的 Bot Token 无法解密（主密钥变更或密文损坏）</div>
+                        <div>请清除损坏凭据并重新录入有效的 Bot Token，否则 Telegram 推送将持续失败。</div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-3 rounded-xl bg-muted/35 border border-border/70 px-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">启用 Telegram 渠道</div>
+                        <div className="text-[11px] text-muted-foreground">
+                          与其他已启用渠道并行派发，失败自动重试 3 次
+                        </div>
+                      </div>
+                      <Switch
+                        checked={tgCfg.enabled}
+                        disabled={saveTgMutation.isPending}
+                        onChange={(next) =>
+                          void applyTelegramTogglePatch(
+                            { enabled: next },
+                            next ? 'Telegram 推送（已启用）' : 'Telegram 推送（已关闭）',
+                          )
+                        }
+                        ariaLabel="启用 Telegram 推送渠道"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label className="text-foreground">Bot Token</Label>
+                        <div className="flex items-center gap-2">
+                          {tgCfg.has_bot_token ? (
+                            tgCfg.credential_error ? (
+                              <span className="text-[11px] text-destructive font-medium">
+                                凭据损坏
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono">
+                                {newBotToken.trim()
+                                  ? '将替换旧 Token'
+                                  : `已配置 ${tgCfg.bot_token_masked || '***'}`}
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">
+                              通过 @BotFather 获取
+                            </span>
+                          )}
+                          {tgCfg.has_bot_token && confirmClearChannel !== 'telegram' && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearChannel('telegram')}
+                              className="text-[11px] text-destructive hover:underline font-medium"
+                            >
+                              清除凭据
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <SecretInput
+                        value={newBotToken}
+                        onChange={(e) => setNewBotToken(e.target.value)}
+                        placeholder={
+                          tgCfg.has_bot_token
+                            ? '留空保持当前加密 Token 不变'
+                            : '123456789:AAH...'
+                        }
+                        className="font-mono"
+                      />
+                      {confirmClearChannel === 'telegram' && (
+                        <div className="rounded-lg bg-destructive/8 border border-destructive/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-destructive">
+                            确认清除已保存的 Bot Token？（将同时关闭 Telegram 推送）
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => setConfirmClearChannel(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="xs"
+                              disabled={saveTgMutation.isPending}
+                              onClick={() => void handleClearTelegramToken()}
+                            >
+                              确认清除
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label className="text-foreground">Chat ID *</Label>
+                        <Input
+                          type="text"
+                          value={tgCfg.chat_id ?? ''}
+                          onChange={(e) => updateTgCfg({ chat_id: e.target.value })}
+                          placeholder="个人或群组数字 ID"
+                          className="font-mono tabular-nums"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label className="text-foreground">话题 Thread ID（选填）</Label>
+                        <Input
+                          type="text"
+                          value={tgCfg.message_thread_id ?? ''}
+                          onChange={(e) => updateTgCfg({ message_thread_id: e.target.value })}
+                          placeholder="留空发主会话"
+                          className="font-mono tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowTgAdvanced((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors"
+                      >
+                        <SlidersHorizontal className="h-3 w-3" />
+                        <span>
+                          {showTgAdvanced || tgIsCustomApi
+                            ? '自定义 API 反代端点'
+                            : '高级设置：自定义 Telegram API 反代端点'}
+                        </span>
+                        {tgIsCustomApi && (
+                          <Pill variant="primary" className="text-[10px]">
+                            已自定义
+                          </Pill>
+                        )}
+                      </button>
+                      {(showTgAdvanced || tgIsCustomApi) && (
+                        <div className="mt-2 space-y-1.5">
+                          <Input
+                            type="text"
+                            value={tgCfg.api_base_url ?? ''}
+                            onChange={(e) => updateTgCfg({ api_base_url: e.target.value })}
+                            placeholder="https://api.telegram.org"
+                            className="font-mono"
+                          />
+                          <div className="text-[11px] text-muted-foreground">
+                            主控服务器无法直连 Telegram 官方 API 时，可填自建 HTTPS 反代地址
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="pt-2 border-t border-border/60 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">TG 消息快捷静默按钮</div>
+                        <div className="text-[11px] text-muted-foreground leading-relaxed">
+                          在节点告警下方附带「静默 1h / 6h / 24h / 仅静默延迟」按钮（30s 长轮询自动响应）
+                        </div>
+                      </div>
+                      <Switch
+                        checked={inlineActionsEnabled}
+                        disabled={saveTgMutation.isPending}
+                        onChange={(next) =>
+                          void applyTelegramTogglePatch(
+                            { enable_inline_actions: next },
+                            next ? 'TG 快捷静默按钮（已开启）' : 'TG 快捷静默按钮（已关闭）',
+                          )
+                        }
+                        ariaLabel="开启 Telegram 消息下方快捷静默按钮"
+                      />
                     </div>
                   </div>
-                  <Switch
-                    checked={inlineActionsEnabled}
-                    disabled={saveMutation.isPending}
-                    onChange={(next) =>
-                      void applyAndPersistRulePatch(
-                        { enable_inline_actions: next },
-                        next ? 'TG 快捷静默按钮（已开启）' : 'TG 快捷静默按钮（已关闭）',
-                      )
-                    }
-                    ariaLabel="开启 Telegram 消息下方快捷静默按钮"
-                  />
-                </div>
-              </div>
 
-              <div className="px-4 py-3 bg-muted/25 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 mt-auto">
-                <div className="min-h-[18px] flex items-center min-w-0">
-                  {inlineFeedback ? (
-                    <span className="text-[11px] text-[var(--success)] font-medium truncate">
-                      {inlineFeedback}
-                    </span>
-                  ) : (
-                    <span className="text-[11px] text-muted-foreground">
-                      保存前可直接发送测试消息验证
-                    </span>
-                  )}
-                </div>
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="w-full sm:w-auto"
-                    disabled={testMutation.isPending || !hasCredentials}
-                    onClick={() => void handleTest()}
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    <span>{testMutation.isPending ? '发送中...' : '发送测试'}</span>
-                  </Button>
-                  <Button
-                    size="sm"
-                    className="w-full sm:w-auto"
-                    disabled={saveMutation.isPending}
-                    onClick={() => void handleSave()}
-                  >
-                    <Check className="h-3.5 w-3.5" />
-                    <span>{saveMutation.isPending ? '保存中...' : '保存配置'}</span>
-                  </Button>
-                </div>
-              </div>
+                  <div className="px-4 py-3 bg-muted/25 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 mt-auto">
+                    <div className="min-h-[18px] flex items-center min-w-0">
+                      {inlineFeedback ? (
+                        <span className="text-[11px] text-[var(--success)] font-medium truncate">
+                          {inlineFeedback}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">
+                          保存前可直接发送测试消息验证
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full sm:w-auto"
+                        disabled={testTgMutation.isPending || !tgHasCredentials}
+                        onClick={() => void handleTestTelegram()}
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        <span>{testTgMutation.isPending ? '发送中...' : '发送测试'}</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        className="w-full sm:w-auto"
+                        disabled={saveTgMutation.isPending}
+                        onClick={() => void handleSaveTelegram()}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        <span>{saveTgMutation.isPending ? '保存中...' : '保存配置'}</span>
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* CHANNEL 2: SERVERCHAN */}
+              {channelTab === 'serverchan' && (
+                <>
+                  <div className="p-4 space-y-3.5 flex-1">
+                    {scCfg.credential_error && (
+                      <div className="rounded-xl bg-destructive/10 border border-destructive/30 px-3 py-2.5 text-[11px] text-destructive space-y-1.5">
+                        <div className="font-semibold">已保存的 SendKey 无法解密（主密钥变更或密文损坏）</div>
+                        <div>请清除损坏凭据并重新录入有效的 SendKey，否则 Server酱 推送将持续失败。</div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-3 rounded-xl bg-muted/35 border border-border/70 px-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">启用 Server酱 渠道</div>
+                        <div className="text-[11px] text-muted-foreground">
+                          支持 Markdown 正文，按 SendKey 前缀自动路由官方接口
+                        </div>
+                      </div>
+                      <Switch
+                        checked={scCfg.enabled}
+                        disabled={saveScMutation.isPending}
+                        onChange={(next) => void handleToggleServerChan(next)}
+                        ariaLabel="启用 Server酱 推送渠道"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Label className="text-foreground">SendKey *</Label>
+                        <div className="flex items-center gap-1.5">
+                          {scDetectedEdition && (
+                            <Pill variant="primary" className="text-[10px]">
+                              {serverChanEditionLabel(scDetectedEdition)}
+                            </Pill>
+                          )}
+                          {scCfg.has_send_key ? (
+                            scCfg.credential_error ? (
+                              <span className="text-[11px] text-destructive font-medium">
+                                凭据损坏
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono">
+                                {newSendKey.trim()
+                                  ? '将替换旧 SendKey'
+                                  : scCfg.send_key_masked || '***'}
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">
+                              sct.ftqq.com / sc3.ft07.com
+                            </span>
+                          )}
+                          {scCfg.has_send_key && confirmClearChannel !== 'serverchan' && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearChannel('serverchan')}
+                              className="text-[11px] text-destructive hover:underline font-medium"
+                            >
+                              清除凭据
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <SecretInput
+                        value={newSendKey}
+                        onChange={(e) => setNewSendKey(e.target.value)}
+                        placeholder={
+                          scCfg.has_send_key
+                            ? '留空保持当前加密 SendKey 不变'
+                            : 'SCT... / sctp<uid>t... / scx-<uid>-...'
+                        }
+                        className="font-mono"
+                      />
+                      {confirmClearChannel === 'serverchan' && (
+                        <div className="rounded-lg bg-destructive/8 border border-destructive/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-destructive">
+                            确认清除已保存的 SendKey？（将同时关闭 Server酱 推送）
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => setConfirmClearChannel(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="xs"
+                              disabled={saveScMutation.isPending}
+                              onClick={() => void handleClearServerChanKey()}
+                            >
+                              确认清除
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                      <div className="text-[11px] text-muted-foreground leading-relaxed">
+                        自动识别：<code>scx-&#123;uid&#125;-</code> → Max（Bearer Header 鉴权）、
+                        <code>sctp&#123;uid&#125;t</code> → Server酱³、其余 → Turbo
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label className="text-foreground">消息标签 Tags（选填，Server酱³ / Max）</Label>
+                      <Input
+                        type="text"
+                        value={scCfg.tags ?? ''}
+                        onChange={(e) => updateScCfg({ tags: e.target.value })}
+                        placeholder="如：运维|告警（多个标签用 | 分隔）"
+                      />
+                    </div>
+
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowScAdvanced((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors"
+                      >
+                        <SlidersHorizontal className="h-3 w-3" />
+                        <span>
+                          {showScAdvanced || scHasAdvancedValues
+                            ? '高级参数（Turbo 通道 / OpenID / 反代）'
+                            : '高级设置：Turbo 通道、OpenID、隐藏 IP 与自定义反代'}
+                        </span>
+                        {scHasAdvancedValues && (
+                          <Pill variant="primary" className="text-[10px]">
+                            已配置
+                          </Pill>
+                        )}
+                      </button>
+                      {(showScAdvanced || scHasAdvancedValues) && (
+                        <div className="mt-2.5 space-y-3 rounded-xl bg-muted/30 border border-border/70 p-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div className="space-y-1">
+                              <Label className="text-foreground">Turbo 通道号 channel</Label>
+                              <Input
+                                type="text"
+                                value={scCfg.channel ?? ''}
+                                onChange={(e) => updateScCfg({ channel: e.target.value })}
+                                placeholder="留空用默认，如 9|66"
+                                className="font-mono"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label className="text-foreground">Turbo 抄送 openid</Label>
+                              <Input
+                                type="text"
+                                value={scCfg.openid ?? ''}
+                                onChange={(e) => updateScCfg({ openid: e.target.value })}
+                                placeholder="选填，多个用逗号分隔"
+                                className="font-mono"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-medium text-foreground">隐藏调用 IP（noip）</div>
+                              <div className="text-[11px] text-muted-foreground">
+                                Turbo 版开启后不在推送日志中记录调用方来源 IP
+                              </div>
+                            </div>
+                            <Switch
+                              checked={Boolean(scCfg.noip)}
+                              onChange={(next) => updateScCfg({ noip: next })}
+                              ariaLabel="隐藏 Server酱 调用 IP"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label className="text-foreground">自定义反代域名（选填）</Label>
+                            <Input
+                              type="text"
+                              value={scCfg.api_base_url ?? ''}
+                              onChange={(e) => updateScCfg({ api_base_url: e.target.value })}
+                              placeholder="留空自动使用官方网关（ftqq.com / ft07.com）"
+                              className="font-mono"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="px-4 py-3 bg-muted/25 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 mt-auto">
+                    <div className="min-h-[18px] flex items-center min-w-0">
+                      {inlineFeedback ? (
+                        <span className="text-[11px] text-[var(--success)] font-medium truncate">
+                          {inlineFeedback}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">
+                          保存前可直接发送测试消息验证
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full sm:w-auto"
+                        disabled={testScMutation.isPending || !scHasCredentials}
+                        onClick={() => void handleTestServerChan()}
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        <span>{testScMutation.isPending ? '发送中...' : '发送测试'}</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        className="w-full sm:w-auto"
+                        disabled={saveScMutation.isPending}
+                        onClick={() => void handleSaveServerChan()}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        <span>{saveScMutation.isPending ? '保存中...' : '保存配置'}</span>
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* CHANNEL 3: QQBOT */}
+              {channelTab === 'qqbot' && (
+                <>
+                  <div className="p-4 space-y-3.5 flex-1">
+                    {qqCfg.credential_error && (
+                      <div className="rounded-xl bg-destructive/10 border border-destructive/30 px-3 py-2.5 text-[11px] text-destructive space-y-1.5">
+                        <div className="font-semibold">
+                          已保存的 ClientSecret 无法解密（主密钥变更或密文损坏）
+                        </div>
+                        <div>请清除损坏凭据并重新录入有效的 ClientSecret，否则 QQ 机器人推送将持续失败。</div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between gap-3 rounded-xl bg-muted/35 border border-border/70 px-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">启用 QQ 机器人渠道</div>
+                        <div className="text-[11px] text-muted-foreground">
+                          基于 QQ 开放平台官方 OpenAPI（AccessToken 鉴权 + 主动消息）
+                        </div>
+                      </div>
+                      <Switch
+                        checked={qqCfg.enabled}
+                        disabled={saveQqMutation.isPending}
+                        onChange={(next) => void handleToggleQQBot(next)}
+                        ariaLabel="启用 QQ 机器人推送渠道"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <Label className="text-foreground">AppID *</Label>
+                        <Input
+                          type="text"
+                          value={qqCfg.app_id ?? ''}
+                          onChange={(e) => updateQqCfg({ app_id: e.target.value })}
+                          placeholder="QQ 开放平台机器人 AppID"
+                          className="font-mono tabular-nums"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label className="text-foreground">推送目标类型 *</Label>
+                        <AppSelect
+                          value={qqCfg.target_type}
+                          onValueChange={(v) =>
+                            updateQqCfg({
+                              target_type: v === 'group' || v === 'channel' ? v : 'c2c',
+                            })
+                          }
+                          ariaLabel="选择 QQ 机器人推送目标类型"
+                          options={[
+                            { value: 'c2c', label: '单聊 (C2C)' },
+                            { value: 'group', label: 'QQ 群聊 (Group)' },
+                            { value: 'channel', label: '频道子频道 (Channel)' },
+                          ]}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label className="text-foreground">ClientSecret *</Label>
+                        <div className="flex items-center gap-2">
+                          {qqCfg.has_client_secret ? (
+                            qqCfg.credential_error ? (
+                              <span className="text-[11px] text-destructive font-medium">
+                                凭据损坏
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-mono">
+                                {newQqSecret.trim()
+                                  ? '将替换旧 Secret'
+                                  : `已配置 ${qqCfg.client_secret_masked || '***'}`}
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-[11px] text-muted-foreground">
+                              QQ 开放平台 AppSecret
+                            </span>
+                          )}
+                          {qqCfg.has_client_secret && confirmClearChannel !== 'qqbot' && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearChannel('qqbot')}
+                              className="text-[11px] text-destructive hover:underline font-medium"
+                            >
+                              清除凭据
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <SecretInput
+                        value={newQqSecret}
+                        onChange={(e) => setNewQqSecret(e.target.value)}
+                        placeholder={
+                          qqCfg.has_client_secret
+                            ? '留空保持当前加密 ClientSecret 不变'
+                            : '机器人 ClientSecret (AppSecret)'
+                        }
+                        className="font-mono"
+                      />
+                      {confirmClearChannel === 'qqbot' && (
+                        <div className="rounded-lg bg-destructive/8 border border-destructive/25 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className="text-destructive">
+                            确认清除已保存的 ClientSecret？（将同时关闭 QQ 机器人推送）
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              onClick={() => setConfirmClearChannel(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              variant="destructive"
+                              size="xs"
+                              disabled={saveQqMutation.isPending}
+                              onClick={() => void handleClearQQBotSecret()}
+                            >
+                              确认清除
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Full-width Target ID so 32-char OpenIDs are never truncated */}
+                    <div className="space-y-1.5">
+                      <Label className="text-foreground">{qqTargetMeta.idLabel}</Label>
+                      <Input
+                        type="text"
+                        value={qqCfg.target_id ?? ''}
+                        onChange={(e) => updateQqCfg({ target_id: e.target.value })}
+                        placeholder={qqTargetMeta.placeholder}
+                        className="font-mono"
+                      />
+                    </div>
+
+                    <div className="rounded-xl bg-muted/35 border border-border/70 px-3 py-2 text-[11px] text-muted-foreground leading-relaxed space-y-1">
+                      <div>
+                        调用接口：<code className="text-foreground">{qqTargetMeta.endpointHint}</code>
+                      </div>
+                      <div>
+                        提示：请在 QQ 开放平台后台配置主控服务器出站 IP 白名单，并确保目标用户/群组允许接收机器人主动消息。
+                      </div>
+                    </div>
+
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowQqAdvanced((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground transition-colors"
+                      >
+                        <SlidersHorizontal className="h-3 w-3" />
+                        <span>
+                          {showQqAdvanced || qqIsCustomEndpoint
+                            ? '高级端点配置（OpenAPI / Token 地址）'
+                            : '高级设置：自定义 OpenAPI 域名（沙箱 / 旧域名 / 反代）'}
+                        </span>
+                        {qqIsCustomEndpoint && (
+                          <Pill variant="primary" className="text-[10px]">
+                            已自定义
+                          </Pill>
+                        )}
+                      </button>
+                      {(showQqAdvanced || qqIsCustomEndpoint) && (
+                        <div className="mt-2.5 space-y-2.5 rounded-xl bg-muted/30 border border-border/70 p-3">
+                          <div className="space-y-1">
+                            <Label className="text-foreground">OpenAPI 基础域名</Label>
+                            <Input
+                              type="text"
+                              value={qqCfg.api_base_url ?? ''}
+                              onChange={(e) => updateQqCfg({ api_base_url: e.target.value })}
+                              placeholder="https://api.bot.qq.com"
+                              className="font-mono"
+                            />
+                            <div className="text-[11px] text-muted-foreground">
+                              官方统一域名 <code>https://api.bot.qq.com</code>，沙箱可用{' '}
+                              <code>https://sandbox.api.sgroup.qq.com</code>
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-foreground">自定义 Token 获取地址（选填）</Label>
+                            <Input
+                              type="text"
+                              value={qqCfg.token_url ?? ''}
+                              onChange={(e) => updateQqCfg({ token_url: e.target.value })}
+                              placeholder="留空自动使用 {api_base_url}/app/getAppAccessToken"
+                              className="font-mono"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="px-4 py-3 bg-muted/25 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 mt-auto">
+                    <div className="min-h-[18px] flex items-center min-w-0">
+                      {inlineFeedback ? (
+                        <span className="text-[11px] text-[var(--success)] font-medium truncate">
+                          {inlineFeedback}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-muted-foreground">
+                          保存前可直接发送测试消息验证
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full sm:w-auto"
+                        disabled={testQqMutation.isPending || !qqHasCredentials}
+                        onClick={() => void handleTestQQBot()}
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        <span>{testQqMutation.isPending ? '发送中...' : '发送测试'}</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        className="w-full sm:w-auto"
+                        disabled={saveQqMutation.isPending}
+                        onClick={() => void handleSaveQQBot()}
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        <span>{saveQqMutation.isPending ? '保存中...' : '保存配置'}</span>
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
             </Card>
 
-            {/* Right 7 Cols: 4 Core Event Rules */}
+            {/* Right 7 Cols: 4 Core Event Rules (Global across all enabled channels) */}
             <Card className="xl:col-span-7 flex flex-col overflow-hidden">
               <div className="px-4 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="font-semibold text-foreground">推送事件规则</div>
+                  <div className="font-semibold text-foreground">推送事件规则（全局多渠道生效）</div>
                   <div className="text-[11px] text-muted-foreground mt-0.5">
-                    开关变更即时自动保存；点击任意卡片可在下方预览对应 Telegram 消息模板
+                    开关变更即时自动保存并作用于所有已启用渠道；点击任意卡片可在下方预览消息模板
                   </div>
                 </div>
                 <Pill variant="primary">{enabledEventsCount} / 4 已开启</Pill>
@@ -603,13 +1701,21 @@ export function NotifyPage() {
               <div className="p-3.5 sm:p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1">
                 {EVENT_META.map((ev) => {
                   const Icon = ev.icon;
-                  const active = cfg[ev.field];
+                  const active = persistedTgCfg[ev.field];
                   const selected = previewKey === ev.key;
                   return (
                     <div
                       key={ev.key}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setPreviewKey(ev.key)}
-                      className={`group rounded-xl border p-3.5 transition-all cursor-pointer flex flex-col justify-between gap-3 ${
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setPreviewKey(ev.key);
+                        }
+                      }}
+                      className={`group rounded-xl border p-3.5 transition-all cursor-pointer flex flex-col justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 ${
                         selected
                           ? 'border-primary/60 bg-primary/[0.04] ring-1 ring-primary/20'
                           : 'border-border bg-card hover:border-foreground/20 hover:bg-muted/30'
@@ -632,12 +1738,16 @@ export function NotifyPage() {
                               </Pill>
                             </div>
                           </div>
-                          <div className="shrink-0 pt-0.5" onClick={(e) => e.stopPropagation()}>
+                          <div
+                            className="shrink-0 pt-0.5"
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
                             <Switch
                               checked={active}
-                              disabled={saveMutation.isPending}
+                              disabled={saveTgMutation.isPending}
                               onChange={(next) =>
-                                void applyAndPersistRulePatch({ [ev.field]: next }, ev.title)
+                                void applyGlobalPolicyPatch({ [ev.field]: next }, ev.title)
                               }
                               ariaLabel={ev.title}
                             />
@@ -681,7 +1791,7 @@ export function NotifyPage() {
             </Card>
           </div>
 
-          {/* Row 2: Global Silence Control (Left 5) + Telegram Live Message Preview (Right 7), equal height */}
+          {/* Row 2: Global Silence Control (Left 5) + Live Message Preview (Right 7) */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
             {/* Left 5 Cols: 5-Tier Silence Control */}
             <Card className="xl:col-span-5 p-4 flex flex-col justify-between gap-4">
@@ -690,12 +1800,12 @@ export function NotifyPage() {
                   <div className="flex items-center gap-2.5 min-w-0">
                     <span
                       className={`w-8 h-8 rounded-lg inline-flex items-center justify-center shrink-0 ${
-                        cfg.silence_mode === 'off'
+                        persistedTgCfg.silence_mode === 'off'
                           ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
                           : 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
                       }`}
                     >
-                      {cfg.silence_mode === 'off' ? (
+                      {persistedTgCfg.silence_mode === 'off' ? (
                         <BellRing className="h-4 w-4" />
                       ) : (
                         <BellOff className="h-4 w-4" />
@@ -704,23 +1814,23 @@ export function NotifyPage() {
                     <div className="min-w-0">
                       <div className="font-semibold text-foreground">全局静默窗口</div>
                       <div className="text-[11px] text-muted-foreground">
-                        临时屏蔽异常告警，防止维护期间刷屏
+                        临时屏蔽所有渠道的普通异常告警，防止维护期间刷屏
                       </div>
                     </div>
                   </div>
                   <Pill
-                    variant={cfg.silence_mode === 'off' ? 'muted' : 'warning'}
+                    variant={persistedTgCfg.silence_mode === 'off' ? 'muted' : 'warning'}
                     className="shrink-0"
                   >
-                    {cfg.silence_mode === 'off' ? '未静默' : currentSilenceLabel}
+                    {persistedTgCfg.silence_mode === 'off' ? '未静默' : currentSilenceLabel}
                   </Pill>
                 </div>
 
                 <SegmentedTabs
-                  value={cfg.silence_mode}
+                  value={persistedTgCfg.silence_mode}
                   onValueChange={(nextMode) => {
                     const found = SILENCE_TIERS.find((t) => t.mode === nextMode);
-                    void applyAndPersistRulePatch(
+                    void applyGlobalPolicyPatch(
                       { silence_mode: nextMode },
                       `静默模式（${found?.label ?? nextMode}）`,
                     );
@@ -735,23 +1845,29 @@ export function NotifyPage() {
               <div className="rounded-xl bg-muted/40 border border-border/70 px-3.5 py-3 space-y-1.5 text-[11px] text-muted-foreground leading-relaxed">
                 <div className="font-medium text-foreground">静默放行策略</div>
                 <div>
-                  {cfg.silence_mode === 'off'
-                    ? '当前未开启静默，所有已启用的告警与恢复通知均正常推送。'
-                    : cfg.silence_mode === 'forever'
+                  {persistedTgCfg.silence_mode === 'off'
+                    ? '当前未开启静默，所有已启用的告警与恢复通知均正常推送至已开启渠道。'
+                    : persistedTgCfg.silence_mode === 'forever'
                       ? '当前处于永久静默状态：普通异常告警已屏蔽，仅放行管理员登录安全与故障恢复通知。'
-                      : cfg.silence_until
-                        ? `静默生效至 ${formatDateTime(cfg.silence_until)}（到期后自动恢复）；静默期间仍强制放行登录安全与故障恢复通知。`
+                      : persistedTgCfg.silence_until
+                        ? `静默生效至 ${formatDateTime(persistedTgCfg.silence_until)}（到期后自动恢复）；静默期间仍强制放行登录安全与故障恢复通知。`
                         : '静默生效中，仅放行管理员登录安全与故障恢复通知。'}
                 </div>
               </div>
             </Card>
 
-            {/* Right 7 Cols: Live Telegram Message Preview */}
+            {/* Right 7 Cols: Channel-Aware Live Message Preview */}
             <Card className="xl:col-span-7 flex flex-col overflow-hidden">
               <div className="px-4 py-3 border-b border-border flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <MessageSquare className="h-4 w-4 text-muted-foreground shrink-0" />
-                  <span className="font-semibold text-foreground">Telegram 推送消息预览</span>
+                  <span className="font-semibold text-foreground">
+                    {channelTab === 'telegram'
+                      ? 'Telegram 推送消息预览'
+                      : channelTab === 'serverchan'
+                        ? 'Server酱 Markdown 原文预览'
+                        : 'QQ 机器人推送消息预览'}
+                  </span>
                 </div>
                 <div className="flex flex-wrap gap-1">
                   {EVENT_META.map((ev) => (
@@ -771,37 +1887,66 @@ export function NotifyPage() {
                 <div className="rounded-2xl bg-muted/35 border border-border/80 p-3.5 sm:p-4">
                   <div className="flex items-start gap-2.5">
                     <div className="w-8 h-8 rounded-full bg-primary/15 text-primary inline-flex items-center justify-center shrink-0 mt-0.5">
-                      <Bot className="h-4 w-4" />
+                      {channelTab === 'telegram' ? (
+                        <Bot className="h-4 w-4" />
+                      ) : channelTab === 'serverchan' ? (
+                        <Radio className="h-4 w-4" />
+                      ) : (
+                        <MessageCircle className="h-4 w-4" />
+                      )}
                     </div>
                     <div className="min-w-0 flex-1 rounded-2xl rounded-tl-sm bg-card border border-border shadow-xs p-3.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-foreground text-xs">Lite-Plus Bot</span>
-                        <Pill variant="primary" className="text-[10px]">
-                          {activePreview.previewTag}
-                        </Pill>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground text-xs">
+                          {channelTab === 'telegram'
+                            ? 'Lite-Plus Bot'
+                            : channelTab === 'serverchan'
+                              ? previewQuery.data?.serverchan_title || 'Server酱 推送卡片'
+                              : `QQ 机器人 · ${qqTargetMeta.label}`}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {channelTab === 'serverchan' && scDetectedEdition && (
+                            <Pill variant="muted" className="text-[10px]">
+                              {serverChanEditionLabel(scDetectedEdition)}
+                            </Pill>
+                          )}
+                          <Pill variant="primary" className="text-[10px]">
+                            {activePreview.previewTag}
+                          </Pill>
+                        </div>
                       </div>
                       <pre className="font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
                         {previewQuery.isLoading
                           ? '正在渲染真实推送文案...'
                           : previewQuery.error
                             ? '无法获取服务端预览文案，请稍后重试'
-                            : previewQuery.data?.text || '暂无预览文案'}
+                            : channelTab === 'serverchan'
+                              ? previewQuery.data?.serverchan_desp ||
+                                previewQuery.data?.text ||
+                                '暂无预览文案'
+                              : previewQuery.data?.text || '暂无预览文案'}
                       </pre>
-                      {inlineActionsEnabled && previewKey !== 'login' && (
-                        <div className="pt-2 border-t border-border/60 space-y-1.5">
-                          <div className="grid grid-cols-3 gap-1.5">
-                            {['🔕 静默此节点 1h', '🔕 6h', '🔕 24h'].map((label) => (
-                              <div
-                                key={label}
-                                className="rounded-lg bg-muted/65 border border-border/80 px-2 py-1 text-center text-[10px] font-medium text-foreground/90"
-                              >
-                                {label}
-                              </div>
-                            ))}
+                      {channelTab === 'serverchan' &&
+                        scDetectedEdition !== 'turbo' &&
+                        (scCfg.tags ?? '').trim() && (
+                          <div className="pt-1.5 border-t border-border/60 flex flex-wrap gap-1">
+                            {(scCfg.tags ?? '')
+                              .split('|')
+                              .map((t) => t.trim())
+                              .filter(Boolean)
+                              .map((tag) => (
+                                <Pill key={tag} variant="muted" className="text-[10px]">
+                                  #{tag}
+                                </Pill>
+                              ))}
                           </div>
-                          {previewKey === 'return_route' && (
-                            <div className="grid grid-cols-2 gap-1.5">
-                              {['🔇 仅静默延迟 24h', '🚫 永久静默延迟'].map((label) => (
+                        )}
+                      {channelTab === 'telegram' &&
+                        inlineActionsEnabled &&
+                        previewKey !== 'login' && (
+                          <div className="pt-2 border-t border-border/60 space-y-1.5">
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {['🔕 静默此节点 1h', '🔕 6h', '🔕 24h'].map((label) => (
                                 <div
                                   key={label}
                                   className="rounded-lg bg-muted/65 border border-border/80 px-2 py-1 text-center text-[10px] font-medium text-foreground/90"
@@ -810,9 +1955,20 @@ export function NotifyPage() {
                                 </div>
                               ))}
                             </div>
-                          )}
-                        </div>
-                      )}
+                            {previewKey === 'return_route' && (
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {['🔇 仅静默延迟 24h', '🚫 永久静默延迟'].map((label) => (
+                                  <div
+                                    key={label}
+                                    className="rounded-lg bg-muted/65 border border-border/80 px-2 py-1 text-center text-[10px] font-medium text-foreground/90"
+                                  >
+                                    {label}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
                     </div>
                   </div>
                 </div>
@@ -820,7 +1976,7 @@ export function NotifyPage() {
             </Card>
           </div>
 
-          {/* Row 3: Per-Node Targeted Silence Rules (Synced with Telegram Inline Buttons) */}
+          {/* Row 3: Per-Node Targeted Silence Rules (Synced across all channels & Telegram Inline Buttons) */}
           <Card className="overflow-hidden">
             <div className="px-4 py-3.5 border-b border-border flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
@@ -835,7 +1991,7 @@ export function NotifyPage() {
                     </Pill>
                   </div>
                   <div className="text-[11px] text-muted-foreground mt-0.5">
-                    支持在面板或直接在 Telegram 告警消息下方点击按钮静默单个节点（可仅静默延迟抖动，保留离线/回程切线提醒）
+                    对全部通知渠道生效；支持在面板或直接在 Telegram 告警消息下方点击按钮静默单个节点
                   </div>
                 </div>
               </div>

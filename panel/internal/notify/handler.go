@@ -10,7 +10,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 )
 
-// RegisterRoutes mounts the Telegram notification endpoints onto mux (matching api.ModuleRegistrar).
+// RegisterRoutes mounts the notification endpoints onto mux (matching api.ModuleRegistrar).
 func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	readScoped := func(h http.HandlerFunc) http.Handler {
 		return deps.Auth.Authenticate(deps.Auth.RequireScope(auth.ScopeAIRead, deps.Audit)(h))
@@ -23,6 +23,15 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	mux.Handle("PUT /api/v1/notify/telegram", sessionOnly(s.handlePutTelegram(deps.Audit)))
 	mux.Handle("POST /api/v1/notify/telegram/test", sessionOnly(s.handleTestTelegram(deps.Audit)))
 	mux.Handle("POST /api/v1/notify/telegram/preview", readScoped(s.handlePreviewTelegram))
+
+	mux.Handle("GET /api/v1/notify/serverchan", readScoped(s.handleGetServerChan))
+	mux.Handle("PUT /api/v1/notify/serverchan", sessionOnly(s.handlePutServerChan(deps.Audit)))
+	mux.Handle("POST /api/v1/notify/serverchan/test", sessionOnly(s.handleTestServerChan(deps.Audit)))
+
+	mux.Handle("GET /api/v1/notify/qqbot", readScoped(s.handleGetQQBot))
+	mux.Handle("PUT /api/v1/notify/qqbot", sessionOnly(s.handlePutQQBot(deps.Audit)))
+	mux.Handle("POST /api/v1/notify/qqbot/test", sessionOnly(s.handleTestQQBot(deps.Audit)))
+
 	mux.Handle("GET /api/v1/notify/silences", readScoped(s.handleListNodeSilences))
 	mux.Handle("POST /api/v1/notify/silences", sessionOnly(s.handleUpsertNodeSilence(deps.Audit)))
 	mux.Handle("DELETE /api/v1/notify/silences/{node_uuid}/{scope}", sessionOnly(s.handleDeleteNodeSilence(deps.Audit)))
@@ -130,6 +139,175 @@ func (s *Service) handlePreviewTelegram(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	apierr.WriteJSON(w, http.StatusOK, res)
+}
+
+func (s *Service) handleGetServerChan(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.GetServerChanConfig(r.Context())
+	if err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	apierr.WriteJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Service) handlePutServerChan(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var req UpdateServerChanConfigRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
+			return
+		}
+		cfg, err := s.UpdateServerChanConfig(r.Context(), req)
+		if err != nil {
+			apierr.WriteError(w, err)
+			return
+		}
+		if auditSvc != nil && p != nil {
+			_ = auditSvc.RecordMap(r.Context(), audit.Entry{
+				ActorType:    p.ActorType,
+				ActorID:      p.AdminID,
+				TokenID:      p.TokenID,
+				ClientName:   p.ClientName,
+				Action:       "notify.serverchan.update",
+				ResourceType: "notify_serverchan_config",
+				ResourceID:   "1",
+				IP:           auth.ClientIP(r),
+				Status:       audit.StatusOK,
+			}, map[string]any{
+				"enabled":          cfg.Enabled,
+				"detected_edition": cfg.DetectedEdition,
+				"noip":             cfg.NoIP,
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, cfg)
+	}
+}
+
+func (s *Service) handleTestServerChan(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var req TestServerChanRequest
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
+				return
+			}
+		}
+		if err := s.SendServerChanTest(r.Context(), req); err != nil {
+			if auditSvc != nil && p != nil {
+				_ = auditSvc.RecordMap(r.Context(), audit.Entry{
+					ActorType:    p.ActorType,
+					ActorID:      p.AdminID,
+					ClientName:   p.ClientName,
+					Action:       "notify.serverchan.test",
+					ResourceType: "notify_serverchan_config",
+					ResourceID:   "1",
+					IP:           auth.ClientIP(r),
+					Status:       audit.StatusError,
+				}, map[string]any{"error": err.Error()})
+			}
+			apierr.WriteError(w, apierr.BadRequest(apierr.CodeValidationFailed, "failed to deliver ServerChan test message: "+err.Error()))
+			return
+		}
+		if auditSvc != nil && p != nil {
+			_ = auditSvc.Record(r.Context(), audit.Entry{
+				ActorType:    p.ActorType,
+				ActorID:      p.AdminID,
+				ClientName:   p.ClientName,
+				Action:       "notify.serverchan.test",
+				ResourceType: "notify_serverchan_config",
+				ResourceID:   "1",
+				IP:           auth.ClientIP(r),
+				Status:       audit.StatusOK,
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+func (s *Service) handleGetQQBot(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.GetQQBotConfig(r.Context())
+	if err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	apierr.WriteJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Service) handlePutQQBot(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var req UpdateQQBotConfigRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
+			return
+		}
+		cfg, err := s.UpdateQQBotConfig(r.Context(), req)
+		if err != nil {
+			apierr.WriteError(w, err)
+			return
+		}
+		if auditSvc != nil && p != nil {
+			_ = auditSvc.RecordMap(r.Context(), audit.Entry{
+				ActorType:    p.ActorType,
+				ActorID:      p.AdminID,
+				TokenID:      p.TokenID,
+				ClientName:   p.ClientName,
+				Action:       "notify.qqbot.update",
+				ResourceType: "notify_qqbot_config",
+				ResourceID:   "1",
+				IP:           auth.ClientIP(r),
+				Status:       audit.StatusOK,
+			}, map[string]any{
+				"enabled":     cfg.Enabled,
+				"target_type": cfg.TargetType,
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, cfg)
+	}
+}
+
+func (s *Service) handleTestQQBot(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var req TestQQBotRequest
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
+				return
+			}
+		}
+		if err := s.SendQQBotTest(r.Context(), req); err != nil {
+			if auditSvc != nil && p != nil {
+				_ = auditSvc.RecordMap(r.Context(), audit.Entry{
+					ActorType:    p.ActorType,
+					ActorID:      p.AdminID,
+					ClientName:   p.ClientName,
+					Action:       "notify.qqbot.test",
+					ResourceType: "notify_qqbot_config",
+					ResourceID:   "1",
+					IP:           auth.ClientIP(r),
+					Status:       audit.StatusError,
+				}, map[string]any{"error": err.Error()})
+			}
+			apierr.WriteError(w, apierr.BadRequest(apierr.CodeValidationFailed, "failed to deliver QQBot test message: "+err.Error()))
+			return
+		}
+		if auditSvc != nil && p != nil {
+			_ = auditSvc.Record(r.Context(), audit.Entry{
+				ActorType:    p.ActorType,
+				ActorID:      p.AdminID,
+				ClientName:   p.ClientName,
+				Action:       "notify.qqbot.test",
+				ResourceType: "notify_qqbot_config",
+				ResourceID:   "1",
+				IP:           auth.ClientIP(r),
+				Status:       audit.StatusOK,
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
 }
 
 func (s *Service) handleListNodeSilences(w http.ResponseWriter, r *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -32,6 +33,7 @@ type TelegramConfig struct {
 	Enabled                bool    `json:"enabled"`
 	HasBotToken            bool    `json:"has_bot_token"`
 	BotTokenMasked         string  `json:"bot_token_masked,omitempty"`
+	CredentialError        bool    `json:"credential_error,omitempty"`
 	ChatID                 string  `json:"chat_id"`
 	MessageThreadID        string  `json:"message_thread_id,omitempty"`
 	APIBaseURL             string  `json:"api_base_url"`
@@ -61,12 +63,13 @@ type UpdateTelegramConfigRequest struct {
 }
 
 // TestMessageRequest optionally overrides saved Telegram settings to verify connectivity before saving.
+// Pointer string fields distinguish omitted (nil -> use stored value) from explicit empty ("" -> clear override).
 type TestMessageRequest struct {
-	BotToken        string `json:"bot_token,omitempty"`
-	ChatID          string `json:"chat_id,omitempty"`
-	MessageThreadID string `json:"message_thread_id,omitempty"`
-	APIBaseURL      string `json:"api_base_url,omitempty"`
-	Message         string `json:"message,omitempty"`
+	BotToken        string  `json:"bot_token,omitempty"`
+	ChatID          string  `json:"chat_id,omitempty"`
+	MessageThreadID *string `json:"message_thread_id,omitempty"`
+	APIBaseURL      *string `json:"api_base_url,omitempty"`
+	Message         string  `json:"message,omitempty"`
 }
 
 // PreviewRequest renders a live preview for one of the 4 locked core event types.
@@ -80,10 +83,12 @@ type PreviewRequest struct {
 	Meta       map[string]any `json:"meta,omitempty"`
 }
 
-// PreviewResponse returns the rendered Telegram message preview.
+// PreviewResponse returns the rendered notification message preview.
 type PreviewResponse struct {
-	EventType EventType `json:"event_type"`
-	Text      string    `json:"text"`
+	EventType       EventType `json:"event_type"`
+	Text            string    `json:"text"`
+	ServerChanTitle string    `json:"serverchan_title,omitempty"`
+	ServerChanDesp  string    `json:"serverchan_desp,omitempty"`
 }
 
 type storedTelegramConfig struct {
@@ -91,7 +96,8 @@ type storedTelegramConfig struct {
 	botTokenEnc string
 }
 
-// Service implements the Telegram single-channel Notifier with 4 core events and 5-tier silence.
+// Service implements multi-channel notifications (Telegram Bot, ServerChan, QQBot)
+// with 4 core events, 5-tier global silence, and per-node targeted silences.
 type Service struct {
 	db                *sql.DB
 	keys              *crypto.KeyRing
@@ -106,6 +112,9 @@ type Service struct {
 	autoDeleteMu      sync.Mutex
 	autoDeleteTimers  map[string]*time.Timer
 	menuAutoDeleteTTL time.Duration
+	qqTokenCacheMu    sync.Mutex
+	qqTokenCache      map[string]qqTokenCacheEntry
+	qqTokenFlights    map[string]*qqTokenFlight
 }
 
 // Option customizes Service behavior (primarily for deterministic testing).
@@ -190,13 +199,21 @@ func (s *Service) UpdateConfig(ctx context.Context, req UpdateTelegramConfigRequ
 			WithAllowedValues(ValidSilenceModes()...)
 	}
 
+	existing, err := s.loadStoredConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	apiBase := strings.TrimSpace(req.APIBaseURL)
 	if apiBase == "" {
 		apiBase = DefaultTelegramAPIBase
 	}
 	apiBase = strings.TrimRight(apiBase, "/")
-	if err := s.validateAPIBaseURL(ctx, apiBase); err != nil {
-		return nil, err
+	// Allow disabling/clearing credentials offline even if default or previously saved custom URL is unreachable.
+	if req.Enabled || (apiBase != DefaultTelegramAPIBase && apiBase != existing.cfg.APIBaseURL) {
+		if err := s.validateAPIBaseURL(ctx, apiBase); err != nil {
+			return nil, err
+		}
 	}
 
 	chatID := strings.TrimSpace(req.ChatID)
@@ -208,11 +225,6 @@ func (s *Service) UpdateConfig(ctx context.Context, req UpdateTelegramConfigRequ
 		}
 	}
 
-	existing, err := s.loadStoredConfig(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	tokenEnc := existing.botTokenEnc
 	if req.BotToken != nil {
 		trimmedTok := normalizeTelegramBotToken(*req.BotToken)
@@ -222,7 +234,9 @@ func (s *Service) UpdateConfig(ctx context.Context, req UpdateTelegramConfigRequ
 			if s.keys == nil {
 				return nil, apierr.Internal("keyring is not configured")
 			}
-			enc, err := s.keys.Encrypt(crypto.PurposeTGToken, []byte(trimmedTok), []byte(tgTokenAAD))
+			tokBytes := []byte(trimmedTok)
+			enc, err := s.keys.Encrypt(crypto.PurposeTGToken, tokBytes, []byte(tgTokenAAD))
+			clear(tokBytes)
 			if err != nil {
 				return nil, fmt.Errorf("encrypt telegram bot token: %w", err)
 			}
@@ -326,8 +340,8 @@ func IsSilenced(cfg TelegramConfig, ev Event, now time.Time) bool {
 	}
 }
 
-// Send dispatches ev to Telegram if enabled, toggled on, and not silenced.
-// It also records the event in alert_events for operational visibility.
+// Send dispatches ev to all enabled notification channels (Telegram, ServerChan, QQBot)
+// if toggled on and not silenced. It records the event once in alert_events for visibility.
 func (s *Service) Send(ctx context.Context, ev Event) error {
 	if !IsValidEventType(ev.Type) {
 		return apierr.BadRequest(apierr.CodeValidationFailed, "unsupported notification event type").
@@ -351,9 +365,6 @@ func (s *Service) Send(ctx context.Context, ev Event) error {
 	if err != nil {
 		return err
 	}
-	if !st.cfg.Enabled {
-		return nil
-	}
 	if !IsEventEnabled(st.cfg, ev.Type) {
 		return nil
 	}
@@ -364,21 +375,65 @@ func (s *Service) Send(ctx context.Context, ev Event) error {
 	if s.IsNodeSilenced(ctx, ev, nowUTC) {
 		return nil
 	}
-	if st.botTokenEnc == "" || st.cfg.ChatID == "" {
-		return nil
+
+	var (
+		wg      sync.WaitGroup
+		errMu   sync.Mutex
+		errs    []error
+		addErr  = func(channel string, chErr error) {
+			if chErr == nil {
+				return
+			}
+			slog.Warn("notification delivery failed", "channel", channel, "event_type", ev.Type, "err", chErr)
+			errMu.Lock()
+			errs = append(errs, chErr)
+			errMu.Unlock()
+		}
+	)
+
+	// Dispatch all enabled channels in parallel with independent 30s budgets so a slow/failing
+	// channel cannot starve or block the others.
+	if st.cfg.Enabled && st.botTokenEnc != "" && st.cfg.ChatID != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			chCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if s.keys == nil {
+				addErr("telegram", errors.New("keyring is not configured"))
+				return
+			}
+			tokenBytes, decErr := s.keys.Decrypt(crypto.PurposeTGToken, st.botTokenEnc, []byte(tgTokenAAD))
+			if decErr != nil {
+				addErr("telegram", fmt.Errorf("decrypt telegram bot token: %w", decErr))
+				return
+			}
+			defer clear(tokenBytes)
+			text := RenderMessage(ev)
+			var markup *tgInlineKeyboardMarkup
+			if st.cfg.EnableInlineActions {
+				markup = buildInlineKeyboard(ev)
+			}
+			addErr("telegram", s.sendWithRetry(chCtx, st.cfg.APIBaseURL, string(tokenBytes), st.cfg.ChatID, st.cfg.MessageThreadID, text, markup))
+		}()
 	}
 
-	tokenBytes, err := s.keys.Decrypt(crypto.PurposeTGToken, st.botTokenEnc, []byte(tgTokenAAD))
-	if err != nil {
-		return fmt.Errorf("decrypt telegram bot token: %w", err)
-	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		chCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		addErr("serverchan", s.dispatchServerChan(chCtx, ev))
+	}()
+	go func() {
+		defer wg.Done()
+		chCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		addErr("qqbot", s.dispatchQQBot(chCtx, ev))
+	}()
 
-	text := RenderMessage(ev)
-	var markup *tgInlineKeyboardMarkup
-	if st.cfg.EnableInlineActions {
-		markup = buildInlineKeyboard(ev)
-	}
-	return s.sendWithRetry(ctx, st.cfg.APIBaseURL, string(tokenBytes), st.cfg.ChatID, st.cfg.MessageThreadID, text, markup)
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // SendTest sends an immediate verification message using stored config or request overrides.
@@ -393,10 +448,14 @@ func (s *Service) SendTest(ctx context.Context, req TestMessageRequest) error {
 		if st.botTokenEnc == "" {
 			return apierr.BadRequest(apierr.CodeValidationFailed, "bot_token is not configured").WithField("bot_token")
 		}
+		if s.keys == nil {
+			return apierr.Internal("keyring is not configured")
+		}
 		raw, err := s.keys.Decrypt(crypto.PurposeTGToken, st.botTokenEnc, []byte(tgTokenAAD))
 		if err != nil {
 			return fmt.Errorf("decrypt telegram bot token: %w", err)
 		}
+		defer clear(raw)
 		botToken = string(raw)
 	}
 
@@ -408,14 +467,20 @@ func (s *Service) SendTest(ctx context.Context, req TestMessageRequest) error {
 		return apierr.BadRequest(apierr.CodeValidationFailed, "chat_id is required").WithField("chat_id")
 	}
 
-	threadID := strings.TrimSpace(req.MessageThreadID)
-	if threadID == "" {
-		threadID = st.cfg.MessageThreadID
+	threadID := st.cfg.MessageThreadID
+	if req.MessageThreadID != nil {
+		threadID = strings.TrimSpace(*req.MessageThreadID)
+	}
+	if threadID != "" {
+		if _, err := strconv.ParseInt(threadID, 10, 64); err != nil {
+			return apierr.BadRequest(apierr.CodeValidationFailed, "message_thread_id must be a numeric Telegram topic ID").
+				WithField("message_thread_id")
+		}
 	}
 
-	apiBase := strings.TrimSpace(req.APIBaseURL)
-	if apiBase == "" {
-		apiBase = st.cfg.APIBaseURL
+	apiBase := st.cfg.APIBaseURL
+	if req.APIBaseURL != nil {
+		apiBase = strings.TrimRight(strings.TrimSpace(*req.APIBaseURL), "/")
 	}
 	if apiBase == "" {
 		apiBase = DefaultTelegramAPIBase
@@ -461,9 +526,12 @@ func (s *Service) Preview(req PreviewRequest) (*PreviewResponse, error) {
 		Meta:       req.Meta,
 	}
 	fillSamplePreview(&ev)
+	scTitle, scDesp, _ := RenderServerChanMessage(ev, ServerChanEditionMax)
 	return &PreviewResponse{
-		EventType: evType,
-		Text:      RenderMessage(ev),
+		EventType:       evType,
+		Text:            RenderMessage(ev),
+		ServerChanTitle: scTitle,
+		ServerChanDesp:  scDesp,
 	}, nil
 }
 
@@ -544,19 +612,21 @@ func (s *Service) sendOnce(ctx context.Context, apiBase, botToken, chatID, threa
 		return false, err
 	}
 
-	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", strings.TrimRight(apiBase, "/"), normalizeTelegramBotToken(botToken))
+	normTok := normalizeTelegramBotToken(botToken)
+	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", strings.TrimRight(apiBase, "/"), normTok)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return false, err
+		return false, redactSecretErr(err, normTok)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return true, err
+		return true, redactSecretErr(err, normTok)
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	safeBody := truncateSecretText(string(respBody), normTok)
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var tgResp struct {
@@ -564,17 +634,17 @@ func (s *Service) sendOnce(ctx context.Context, apiBase, botToken, chatID, threa
 			Description string `json:"description"`
 		}
 		if jsonErr := json.Unmarshal(respBody, &tgResp); jsonErr == nil && !tgResp.OK {
-			return false, fmt.Errorf("telegram api rejected message: %s", tgResp.Description)
+			return false, fmt.Errorf("telegram api rejected message: %s", truncateSecretText(tgResp.Description, normTok))
 		}
 		return false, nil
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return true, fmt.Errorf("telegram api status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return true, fmt.Errorf("telegram api status %d: %s", resp.StatusCode, safeBody)
 	}
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnauthorized {
-		return false, fmt.Errorf("telegram api status %d: %s (请检查 Bot Token 是否完整有效，格式应为 数字:密钥，且不要被浏览器自动填充为面板密码)", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return false, fmt.Errorf("telegram api status %d: %s (请检查 Bot Token 是否完整有效，格式应为 数字:密钥，且不要被浏览器自动填充为面板密码)", resp.StatusCode, safeBody)
 	}
-	return false, fmt.Errorf("telegram api status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	return false, fmt.Errorf("telegram api status %d: %s", resp.StatusCode, safeBody)
 }
 
 func (s *Service) loadStoredConfig(ctx context.Context) (*storedTelegramConfig, error) {
@@ -613,8 +683,13 @@ func (s *Service) loadStoredConfig(ctx context.Context) (*storedTelegramConfig, 
 	st.cfg.Enabled = enabled == 1
 	st.cfg.HasBotToken = st.botTokenEnc != ""
 	if st.botTokenEnc != "" && s.keys != nil {
-		if raw, decErr := s.keys.Decrypt(crypto.PurposeTGToken, st.botTokenEnc, []byte(tgTokenAAD)); decErr == nil {
-			st.cfg.BotTokenMasked = maskToken(string(raw))
+		raw, decErr := s.keys.Decrypt(crypto.PurposeTGToken, st.botTokenEnc, []byte(tgTokenAAD))
+		if decErr != nil {
+			st.cfg.CredentialError = true
+		} else {
+			tok := string(raw)
+			clear(raw)
+			st.cfg.BotTokenMasked = maskToken(tok)
 		}
 	}
 	if st.cfg.APIBaseURL == "" {
@@ -658,6 +733,14 @@ func (s *Service) recordAlertEvent(ctx context.Context, ev Event) {
 		INSERT INTO alert_events(kind, node_uuid, severity, title, body, created_at)
 		VALUES(?, ?, ?, ?, ?, ?)
 	`, kind, nodeSQL, sev, title, ev.Body, db.FormatUTC(ev.OccurredAt))
+
+	// Opportunistic bounded retention: keep last 90 days and at most 5000 alert events.
+	cutoff := db.FormatUTC(ev.OccurredAt.Add(-90 * 24 * time.Hour))
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM alert_events WHERE created_at < ?`, cutoff)
+	_, _ = s.db.ExecContext(ctx, `
+		DELETE FROM alert_events
+		WHERE id NOT IN (SELECT id FROM alert_events ORDER BY id DESC LIMIT 5000)
+	`)
 }
 
 func mapEventToAlertKind(t EventType) string {
@@ -692,6 +775,15 @@ func computeSilenceUntil(mode string, now time.Time) *time.Time {
 }
 
 func (s *Service) validateAPIBaseURL(ctx context.Context, raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return apierr.BadRequest(apierr.CodeValidationFailed, "api_base_url must be a valid URL").
+			WithField("api_base_url")
+	}
+	if parsed.RawQuery != "" || parsed.Fragment != "" {
+		return apierr.BadRequest(apierr.CodeValidationFailed, "api_base_url must not contain query parameters or fragments").
+			WithField("api_base_url")
+	}
 	if s.customHTTPClient {
 		if s.resolver == nil {
 			return validateAPIBaseURL(raw)
@@ -713,6 +805,10 @@ func validateAPIBaseURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return apierr.BadRequest(apierr.CodeValidationFailed, "api_base_url must be a valid http or https URL").
+			WithField("api_base_url")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return apierr.BadRequest(apierr.CodeValidationFailed, "api_base_url must not contain query parameters or fragments").
 			WithField("api_base_url")
 	}
 	return nil

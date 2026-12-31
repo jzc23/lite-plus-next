@@ -82,7 +82,7 @@ type Event struct {
 	Meta       map[string]any `json:"meta,omitempty"`
 }
 
-// Notifier is the extensible notification channel interface (v2.0 ships Telegram Bot only).
+// Notifier is the extensible notification channel interface (Telegram Bot, ServerChan, QQBot).
 type Notifier interface {
 	ChannelName() string
 	Send(ctx context.Context, ev Event) error
