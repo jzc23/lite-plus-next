@@ -216,7 +216,13 @@ export function buildCFSMServerFromKV(
     const lossPts: Array<Record<string, unknown>> = [];
     const nodeHist = hist?.by_node?.[uuid];
     if (nodeHist?.ping?.length) {
-      const cutoff = Date.now() - CFSM_LATENCY_WINDOW_HOURS * 3600 * 1000;
+      let latestPtMs = 0;
+      for (const pt of nodeHist.ping) {
+        const t = parseTsMs(pt.ts);
+        if (t > latestPtMs) latestPtMs = t;
+      }
+      const anchorMs = latestPtMs > 0 ? latestPtMs : parseTsMs(hist?.updated_at, Date.now());
+      const cutoff = anchorMs - CFSM_LATENCY_WINDOW_HOURS * 3600 * 1000;
       const buckets = new Map<number, { ts: number; ping: Record<string, unknown>; loss: Record<string, unknown> }>();
       for (const pt of nodeHist.ping) {
         const tsMs = parseTsMs(pt.ts);
@@ -235,7 +241,8 @@ export function buildCFSMServerFromKV(
           b.loss['ts'] = tsMs;
         }
         b.ping[slot] = pt.loss_pct >= 100 ? null : pt.rtt_ms;
-        b.loss[slot] = pt.loss_pct;
+        const prevLoss = b.loss[slot];
+        b.loss[slot] = typeof prevLoss === 'number' ? Math.max(prevLoss, pt.loss_pct) : pt.loss_pct;
       }
       const sortedKeys = Array.from(buckets.keys()).sort((a, b) => a - b).slice(-CFSM_LATENCY_WINDOW_POINTS);
       for (const k of sortedKeys) {
