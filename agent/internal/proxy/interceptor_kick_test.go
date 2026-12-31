@@ -65,3 +65,90 @@ func TestInterceptorKickUserDisconnectsWithoutBlacklisting(t *testing.T) {
 		t.Fatalf("expected RevokeUser to reject subsequent connections")
 	}
 }
+
+type closeDuringIOCallConn struct {
+	net.Conn
+	onRead  func()
+	onWrite func()
+}
+
+func (c *closeDuringIOCallConn) Read(p []byte) (int, error) {
+	n := copy(p, make([]byte, 17))
+	if c.onRead != nil {
+		c.onRead()
+	}
+	return n, nil
+}
+
+func (c *closeDuringIOCallConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		c.onWrite()
+	}
+	return len(p), nil
+}
+
+func TestInterceptedConnPostCloseFlush(t *testing.T) {
+	t.Run("write_races_with_close", func(t *testing.T) {
+		layout := agentrt.NewLayout(t.TempDir())
+		_ = layout.EnsureDirs()
+		in := NewInterceptor(layout)
+
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		var wrapped *InterceptedConn
+		stub := &closeDuringIOCallConn{
+			Conn: c1,
+			onWrite: func() {
+				_ = wrapped.Close()
+			},
+		}
+		var err error
+		wrapped, err = in.InterceptConn(stub, ConnMeta{UserID: "u-down", InboundID: "inb-anytls"})
+		if err != nil {
+			t.Fatalf("InterceptConn: %v", err)
+		}
+
+		// Simulate Close() running between c.Conn.Write returning and downPending.Add.
+		if _, err := wrapped.Write(make([]byte, 42)); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+
+		batch := in.FlushUsageBatch()
+		if len(batch.Records) != 1 || batch.Records[0].UploadBytes != 0 || batch.Records[0].DownloadBytes != 42 {
+			t.Fatalf("expected post-close Write bytes to flush immediately, got %+v", batch.Records)
+		}
+	})
+
+	t.Run("read_races_with_close", func(t *testing.T) {
+		layout := agentrt.NewLayout(t.TempDir())
+		_ = layout.EnsureDirs()
+		in := NewInterceptor(layout)
+
+		c1, c2 := net.Pipe()
+		defer c2.Close()
+
+		var wrapped *InterceptedConn
+		stub := &closeDuringIOCallConn{
+			Conn: c1,
+			onRead: func() {
+				_ = wrapped.Close()
+			},
+		}
+		var err error
+		wrapped, err = in.InterceptConn(stub, ConnMeta{UserID: "u-up", InboundID: "inb-anytls"})
+		if err != nil {
+			t.Fatalf("InterceptConn: %v", err)
+		}
+
+		// Simulate Close() running between c.Conn.Read returning and upPending.Add.
+		if _, err := wrapped.Read(make([]byte, 64)); err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+
+		batch := in.FlushUsageBatch()
+		if len(batch.Records) != 1 || batch.Records[0].UploadBytes != 17 || batch.Records[0].DownloadBytes != 0 {
+			t.Fatalf("expected post-close Read bytes to flush immediately, got %+v", batch.Records)
+		}
+	})
+}
