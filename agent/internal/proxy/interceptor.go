@@ -860,7 +860,11 @@ func (c *InterceptedConn) Read(p []byte) (int, error) {
 			_ = c.limiter.Wait(context.Background(), n)
 		}
 		c.upPending.Add(int64(n))
-		c.maybeFlush()
+		if c.closed.Load() {
+			c.Flush()
+		} else {
+			c.maybeFlush()
+		}
 	}
 	return n, err
 }
@@ -877,7 +881,11 @@ func (c *InterceptedConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.downPending.Add(int64(n))
-		c.maybeFlush()
+		if c.closed.Load() {
+			c.Flush()
+		} else {
+			c.maybeFlush()
+		}
 	}
 	return n, err
 }
