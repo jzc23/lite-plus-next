@@ -28,6 +28,7 @@ import {
   useDecoySites,
   useDeleteInboundMutation,
   useDeleteVirtualInboundMutation,
+  useGeoDataConfig,
   useInbounds,
   useOutbounds,
   useParseInboundUriMutation,
@@ -43,6 +44,7 @@ import {
   useUpsertInboundMutation,
 } from '../api/endpoints';
 import type {
+  FirewallGeoRule,
   InboundItem,
   InboundLinkedOutbound,
   InboundStaticAccount,
@@ -52,6 +54,7 @@ import type {
 } from '../api/types';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { MultiCombobox } from '@/components/ui/combobox';
 import { confirmAction } from '@/components/ui/confirm-dialog';
 import { UnderlineTabs } from '@/components/ui/tabs';
 import {
@@ -70,6 +73,7 @@ import { NumberInput } from '@/components/ui/NumberInput';
 import { Pill } from '@/components/ui/Pill';
 import { AppSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/Switch';
+import { buildFirewallSourceOptions, parseFirewallSourceToken } from '../lib/firewallSources';
 import { copyText, formatDateTime, randomPort } from '../lib/format';
 import {
   ALL_PROTOCOLS,
@@ -188,6 +192,7 @@ interface InboundDraft {
   firewall_public: boolean;
   firewall_allow_nodes: string[];
   firewall_allow_external_inbounds: string[];
+  firewall_geo_rules: FirewallGeoRule[];
   firewall_linked_outbounds: InboundLinkedOutbound[];
   max_conns_per_ip: number;
   ss_method: string;
@@ -262,6 +267,7 @@ function makeNewDraft(defaultNodeUuid: string): InboundDraft {
     firewall_public: true,
     firewall_allow_nodes: [],
     firewall_allow_external_inbounds: [],
+    firewall_geo_rules: [],
     firewall_linked_outbounds: [],
     max_conns_per_ip: 200,
     ss_method: SS_2022_MULTIUSER_CIPHERS[0],
@@ -356,9 +362,11 @@ function inboundToDraft(item: InboundItem): InboundDraft {
       item.firewall_public ??
       (item.firewall_allow &&
         (item.firewall_allow_nodes ?? []).length === 0 &&
-        (item.firewall_allow_external_inbounds ?? []).length === 0),
+        (item.firewall_allow_external_inbounds ?? []).length === 0 &&
+        (item.firewall_geo_rules ?? []).length === 0),
     firewall_allow_nodes: (item.firewall_allow_nodes ?? []).filter((u) => u && u !== item.node_uuid),
     firewall_allow_external_inbounds: [...(item.firewall_allow_external_inbounds ?? [])],
+    firewall_geo_rules: [...(item.firewall_geo_rules ?? [])],
     firewall_linked_outbounds: [...(item.firewall_linked_outbounds ?? [])],
     max_conns_per_ip: item.max_conns_per_ip ?? 200,
     ss_method: item.settings.ss_method ?? SS_2022_MULTIUSER_CIPHERS[0],
@@ -615,10 +623,20 @@ export function InboundsPage() {
   const [errorState, setErrorState] = useState<unknown>(null);
   const [modalError, setModalError] = useState<unknown>(null);
 
+  const geoConfigQuery = useGeoDataConfig();
   const inbounds = useMemo(() => inboundsQuery.data ?? [], [inboundsQuery.data]);
   const servers = useMemo(() => serversQuery.data ?? [], [serversQuery.data]);
   const certs = useMemo(() => certsQuery.data ?? [], [certsQuery.data]);
   const decoys = useMemo(() => decoysQuery.data ?? [], [decoysQuery.data]);
+  const geoFirewallOptions = useMemo(
+    () =>
+      buildFirewallSourceOptions(
+        (geoConfigQuery.data?.catalog ?? [])
+          .filter((g) => g.kind === 'geoip')
+          .map((g) => ({ code: g.code, description: g.label, category: g.category })),
+      ),
+    [geoConfigQuery.data?.catalog],
+  );
 
   useEffect(() => {
     if (modalOpen && !draft.id && !draft.node_uuid && servers.length > 0) {
@@ -1563,6 +1581,7 @@ export function InboundsPage() {
         firewall_public: draft.firewall_public,
         firewall_allow_nodes: draft.firewall_allow_nodes.filter((u) => u && u !== draft.node_uuid),
         firewall_allow_external_inbounds: draft.firewall_allow_external_inbounds,
+        firewall_geo_rules: draft.firewall_geo_rules,
         max_conns_per_ip: cap.supportsTcpConnLimit ? Math.max(0, draft.max_conns_per_ip) : 0,
         ss_server_key:
           draft.protocol === 'shadowsocks' && draft.ss_server_key.trim()
@@ -1896,8 +1915,9 @@ export function InboundsPage() {
                 ).length;
                 const linkedExtCount = (inb.firewall_allow_external_inbounds ?? []).length;
                 const legacyNodesCount = (inb.firewall_allow_nodes ?? []).length;
+                const linkedGeoRules = inb.firewall_geo_rules ?? [];
                 const totalWhitelistSources =
-                  linkedOutboundsCount + linkedExtCount + legacyNodesCount;
+                  linkedOutboundsCount + linkedExtCount + legacyNodesCount + linkedGeoRules.length;
                 const isPublicFw =
                   inb.firewall_public ?? (inb.firewall_allow && totalWhitelistSources === 0);
                 const secVariant =
@@ -2064,6 +2084,9 @@ export function InboundsPage() {
                           {[
                             linkedOutboundsCount > 0 ? `${linkedOutboundsCount}出站` : '',
                             linkedExtCount > 0 ? `${linkedExtCount}外部` : '',
+                            linkedGeoRules.length > 0
+                              ? `GeoIP(${linkedGeoRules.map((r) => (r.mode === 'exclude' ? `!${r.code}` : r.code)).join(',')})`
+                              : '',
                             legacyNodesCount > 0 ? `${legacyNodesCount}中转` : '',
                           ]
                             .filter(Boolean)
@@ -2215,7 +2238,9 @@ export function InboundsPage() {
             ).length;
             const linkedExtCount = (inb.firewall_allow_external_inbounds ?? []).length;
             const legacyNodesCount = (inb.firewall_allow_nodes ?? []).length;
-            const totalWhitelistSources = linkedOutboundsCount + linkedExtCount + legacyNodesCount;
+            const linkedGeoRules = inb.firewall_geo_rules ?? [];
+            const totalWhitelistSources =
+              linkedOutboundsCount + linkedExtCount + legacyNodesCount + linkedGeoRules.length;
             const isPublicFw =
               inb.firewall_public ?? (inb.firewall_allow && totalWhitelistSources === 0);
             const secVariant =
@@ -2401,6 +2426,9 @@ export function InboundsPage() {
                           {[
                             linkedOutboundsCount > 0 ? `${linkedOutboundsCount}出站` : '',
                             linkedExtCount > 0 ? `${linkedExtCount}外部` : '',
+                            linkedGeoRules.length > 0
+                              ? `GeoIP(${linkedGeoRules.map((r) => (r.mode === 'exclude' ? `!${r.code}` : r.code)).join(',')})`
+                              : '',
                             legacyNodesCount > 0 ? `${legacyNodesCount}中转` : '',
                           ]
                             .filter(Boolean)
@@ -3422,6 +3450,59 @@ export function InboundsPage() {
                       })}
                   </div>
                 )}
+              </div>
+
+              {/* GeoIP include / exclude firewall linkage */}
+              <div className="space-y-1.5 pt-2.5 border-t border-border">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-medium text-foreground">
+                    指定 GeoIP 放行 / 排除（nftables GeoIP 集合）
+                  </div>
+                  {draft.firewall_geo_rules.length > 0 && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setDraft((prev) => ({ ...prev, firewall_geo_rules: [] }))}
+                    >
+                      清空 GeoIP
+                    </Button>
+                  )}
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  关闭上方「公开端口」后生效，与拓扑画布 GeoIP 连线互通；支持仅放行（如{' '}
+                  <code className="font-mono">geoip:cn</code>）或排除（如{' '}
+                  <code className="font-mono">!geoip:cn</code>）多个地区。
+                </div>
+                <MultiCombobox
+                  values={draft.firewall_geo_rules.map((r) =>
+                    r.mode === 'exclude' ? `!geoip:${r.code}` : `geoip:${r.code}`,
+                  )}
+                  onChange={(nextTokens) => {
+                    const dedup = new Set<string>();
+                    const nextRules: FirewallGeoRule[] = [];
+                    for (const tok of nextTokens) {
+                      const parsed = parseFirewallSourceToken(tok);
+                      if (!parsed) continue;
+                      if (parsed.kind === 'geoip' || parsed.kind === 'geoip_not') {
+                        const mode: FirewallGeoRule['mode'] =
+                          parsed.kind === 'geoip_not' ? 'exclude' : 'include';
+                        const key = `${mode}:${parsed.code}`;
+                        if (!dedup.has(key)) {
+                          dedup.add(key);
+                          nextRules.push({ mode, code: parsed.code });
+                        }
+                      }
+                    }
+                    setDraft((prev) => ({ ...prev, firewall_geo_rules: nextRules }));
+                  }}
+                  options={geoFirewallOptions}
+                  openOnFocus
+                  mono
+                  placeholder="搜索国家/地区代码（如 cn / us / jp / hk）选择仅放行或排除..."
+                  footerHint="可同时多选多个 GeoIP 放行或排除条目；点击标签 × 即可移除"
+                  ariaLabel="选择入站联动防火墙 GeoIP 规则"
+                />
               </div>
 
               {/* Legacy manual relay nodes compatibility strip (only shown if pre-existing data had manual nodes) */}
