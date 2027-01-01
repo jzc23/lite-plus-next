@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -922,7 +923,7 @@ func (s *Service) BuildOutboundFromInbound(ctx context.Context, inboundID string
 			host = inb.PublicHost
 		} else if inb.ShareStrategy == "listen" && isConcreteListenAddress(inb.Listen) {
 			host = strings.TrimSpace(inb.Listen)
-		} else if inb.Settings.TLSDomain != "" {
+		} else if inb.Security != "reality" && inb.Settings.TLSDomain != "" {
 			host = inb.Settings.TLSDomain
 		}
 	}
@@ -938,15 +939,36 @@ func (s *Service) BuildOutboundFromInbound(ctx context.Context, inboundID string
 	if inb.Flow != "" {
 		settings["flow"] = inb.Flow
 	}
-	if inb.Settings.SNI != "" {
-		settings["sni"] = inb.Settings.SNI
+	firstCSV := func(raw string) string {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				return p
+			}
+		}
+		return ""
 	}
-	if inb.Settings.ALPN != "" {
+	sniVal := firstCSV(inb.Settings.SNI)
+	if sniVal == "" && inb.Security == "reality" && inb.Settings.RealityDest != "" {
+		if h, _, err := net.SplitHostPort(strings.TrimSpace(inb.Settings.RealityDest)); err == nil && h != "" && h != "127.0.0.1" && h != "::1" && h != "localhost" {
+			sniVal = h
+		}
+	}
+	if sniVal == "" && inb.Settings.TLSDomain != "" {
+		sniVal = firstCSV(inb.Settings.TLSDomain)
+	}
+	if sniVal != "" {
+		settings["sni"] = sniVal
+	}
+	if inb.Settings.ALPN != "" && inb.Security != "reality" {
 		settings["alpn"] = inb.Settings.ALPN
 	}
 	if inb.Security == "reality" {
-		settings["reality_public_key"] = inb.Settings.RealityPublicKey
-		settings["reality_short_id"] = inb.Settings.RealityShortID
+		pubKey := strings.TrimSpace(inb.RealityPublicKey)
+		if pubKey == "" {
+			pubKey = strings.TrimSpace(inb.Settings.RealityPublicKey)
+		}
+		settings["reality_public_key"] = pubKey
+		settings["reality_short_id"] = firstCSV(inb.Settings.RealityShortID)
 		settings["fingerprint"] = inb.Settings.Fingerprint
 	}
 	if inb.Protocol == "shadowsocks" {

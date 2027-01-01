@@ -877,6 +877,9 @@ func applyProbeSingBoxTLS(m map[string]any, ob wsproto.ProxyOutboundSpec, forceT
 	}
 
 	sni := strVal(ob.Settings, "sni")
+	if parts := splitProbeCSV(sni); len(parts) > 0 {
+		sni = parts[0]
+	}
 	if sni == "" {
 		sni = ob.Address
 	}
@@ -887,18 +890,24 @@ func applyProbeSingBoxTLS(m map[string]any, ob wsproto.ProxyOutboundSpec, forceT
 	if boolVal(ob.Settings, "insecure", false) {
 		tlsObj["insecure"] = true
 	}
-	if alpn := splitProbeCSV(strVal(ob.Settings, "alpn")); len(alpn) > 0 {
-		tlsObj["alpn"] = alpn
+	if sec != "reality" {
+		if alpn := splitProbeCSV(strVal(ob.Settings, "alpn")); len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
 	}
 	fp := strVal(ob.Settings, "fingerprint")
 	if sec == "reality" {
 		if fp == "" {
 			fp = "chrome"
 		}
+		shortID := strVal(ob.Settings, "reality_short_id")
+		if parts := splitProbeCSV(shortID); len(parts) > 0 {
+			shortID = parts[0]
+		}
 		tlsObj["reality"] = map[string]any{
 			"enabled":    true,
 			"public_key": strVal(ob.Settings, "reality_public_key"),
-			"short_id":   strVal(ob.Settings, "reality_short_id"),
+			"short_id":   shortID,
 		}
 	}
 	if fp != "" {

@@ -1220,6 +1220,9 @@ func applySingBoxOutboundTLS(m map[string]any, ob wsproto.ProxyOutboundSpec, for
 			return
 		}
 	}
+	if parts := splitCSV(sni); len(parts) > 0 {
+		sni = parts[0]
+	}
 	if sni == "" {
 		sni = ob.Address
 	}
@@ -1230,18 +1233,24 @@ func applySingBoxOutboundTLS(m map[string]any, ob wsproto.ProxyOutboundSpec, for
 	if boolSetting(ob.Settings, "insecure", false) {
 		tlsObj["insecure"] = true
 	}
-	if alpn := splitCSV(strSetting(ob.Settings, "alpn")); len(alpn) > 0 {
-		tlsObj["alpn"] = alpn
+	if sec != "reality" {
+		if alpn := splitCSV(strSetting(ob.Settings, "alpn")); len(alpn) > 0 {
+			tlsObj["alpn"] = alpn
+		}
 	}
 	fp := strSetting(ob.Settings, "fingerprint")
 	if sec == "reality" {
 		if fp == "" {
 			fp = "chrome"
 		}
+		shortID := strSetting(ob.Settings, "reality_short_id")
+		if parts := splitCSV(shortID); len(parts) > 0 {
+			shortID = parts[0]
+		}
 		tlsObj["reality"] = map[string]any{
 			"enabled":    true,
 			"public_key": pubKey,
-			"short_id":   strSetting(ob.Settings, "reality_short_id"),
+			"short_id":   shortID,
 		}
 	}
 	if fp != "" {
