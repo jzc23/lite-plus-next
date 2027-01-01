@@ -1043,25 +1043,6 @@ export interface PanelUpgradeResult {
   message: string;
 }
 
-export interface ServerAgentUpgradeItem {
-  server_uuid: string;
-  server_name: string;
-  ok: boolean;
-  version?: string;
-  current_version?: string;
-  updater_ready: boolean;
-  message?: string;
-  error?: string;
-}
-
-export interface BulkAgentUpgradeResult {
-  version: string;
-  total: number;
-  succeeded: number;
-  failed: number;
-  results: ServerAgentUpgradeItem[];
-}
-
 export interface DashboardSummary {
   db_size_bytes: number;
   db_file_bytes: number;

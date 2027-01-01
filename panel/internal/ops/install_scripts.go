@@ -244,61 +244,8 @@ if [ "$NO_TUNING" != "1" ]; then
 %s
 fi
 
-mkdir -p "${INSTALL_DIR}/pending-upgrade"
-chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}/pending-upgrade"
-touch "${INSTALL_DIR}/.updater-enabled"
-chown "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}/.updater-enabled"
-cat >"/usr/local/sbin/${SERVICE_NAME}-apply-upgrade.sh" <<UEOF
-#!/usr/bin/env bash
-set -euo pipefail
-PENDING="${INSTALL_DIR}/pending-upgrade"
-TRIGGER="\${PENDING}/trigger.json"
-PROC="\${PENDING}/trigger.processing.json"
-[ -f "\$TRIGGER" ] || exit 0
-mv -f "\$TRIGGER" "\$PROC"
-EXPECT_SHA="\$(awk -F'"' '/"sha256"/{print \$4; exit}' "\$PROC" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
-[ -n "\$EXPECT_SHA" ] && [ -f "\${PENDING}/lite-agent.new" ] || { rm -f "\$PROC"; exit 1; }
-ACTUAL="\$(sha256sum "\${PENDING}/lite-agent.new" | awk '{print \$1}')"
-[ "\$ACTUAL" = "\$EXPECT_SHA" ] || { rm -f "\$PROC" "\${PENDING}/lite-agent.new"; exit 1; }
-cp -a "${BIN_PATH}" "${BIN_PATH}.bak" 2>/dev/null || true
-chown root:root "\${PENDING}/lite-agent.new"
-chmod 0755 "\${PENDING}/lite-agent.new"
-mv -f "\${PENDING}/lite-agent.new" "${BIN_PATH}"
-command -v setcap >/dev/null 2>&1 && setcap cap_net_bind_service,cap_net_admin,cap_net_raw=ep "${BIN_PATH}" || true
-systemctl restart "${SERVICE_NAME}.service" || true
-sleep 3
-if ! systemctl is-active --quiet "${SERVICE_NAME}.service"; then
-  [ -f "${BIN_PATH}.bak" ] && mv -f "${BIN_PATH}.bak" "${BIN_PATH}" || true
-  command -v setcap >/dev/null 2>&1 && setcap cap_net_bind_service,cap_net_admin,cap_net_raw=ep "${BIN_PATH}" || true
-  systemctl restart "${SERVICE_NAME}.service" || true
-  rm -f "\$PROC"
-  exit 1
-fi
-rm -f "${BIN_PATH}.bak" "\$PROC"
-UEOF
-chmod 0755 "/usr/local/sbin/${SERVICE_NAME}-apply-upgrade.sh"
-cat >"/etc/systemd/system/${SERVICE_NAME}-updater.service" <<EOF
-[Unit]
-Description=Lite-Plus Next Agent Atomic Updater
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/${SERVICE_NAME}-apply-upgrade.sh
-EOF
-cat >"/etc/systemd/system/${SERVICE_NAME}-updater.path" <<EOF
-[Unit]
-Description=Watch for staged Lite-Plus Next Agent upgrades
-
-[Path]
-PathExists=${INSTALL_DIR}/pending-upgrade/trigger.json
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
 systemctl daemon-reload
-systemctl enable --now lite-plus-firewall.service "${SERVICE_NAME}.service" "${SERVICE_NAME}-updater.path"
+systemctl enable --now lite-plus-firewall.service "${SERVICE_NAME}.service"
 echo "Lite-Plus Agent (${SERVICE_NAME}) installed and started as non-root user ${RUN_USER}."
 `, "lite-agent", "/opt/lite-plus-agent", "lite-plus-agent", "/usr/local/bin/lite-agent", linuxTuningScriptAppendixA3)
 }

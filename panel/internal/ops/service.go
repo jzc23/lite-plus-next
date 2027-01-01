@@ -360,7 +360,6 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	mux.Handle("POST /api/v1/servers", sessionOnly(s.handleCreateServer))
 	mux.Handle("POST /api/v1/servers/reorder", operateScoped(s.handleReorderServers))
 	mux.Handle("POST /api/v1/servers/detect-regions", operateScoped(s.handleDetectServerRegions))
-	mux.Handle("POST /api/v1/servers/upgrade-all", sessionOnly(s.handleUpgradeAllServerAgents))
 	mux.Handle("GET /api/v1/servers/{uuid}", readScoped(s.handleGetServer))
 	mux.Handle("PUT /api/v1/servers/{uuid}", operateScoped(s.handleUpdateServer))
 	mux.Handle("DELETE /api/v1/servers/{uuid}", sessionOnly(s.handleDeleteServer))

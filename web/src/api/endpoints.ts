@@ -40,9 +40,7 @@ import type {
   PanelAccessConfig,
   PanelUpgradeResult,
   PingProbeResult,
-  ServerAgentUpgradeItem,
   UpdateCheckResult,
-  BulkAgentUpgradeResult,
   ProbeThemesListResponse,
   ProtectionBan,
   ProtectionGroup,
@@ -3186,43 +3184,5 @@ export function useTriggerPanelUpgradeMutation() {
         method: 'POST',
         body: payload ?? {},
       }),
-  });
-}
-
-export function useUpgradeServerAgentMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({
-      uuid,
-      version,
-      repo,
-      github_proxy,
-    }: {
-      uuid: string;
-      version?: string;
-      repo?: string;
-      github_proxy?: string;
-    }) =>
-      apiRequest<ServerAgentUpgradeItem>(`/api/v1/servers/${uuid}/upgrade`, {
-        method: 'POST',
-        body: { version, repo, github_proxy },
-      }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['servers'] });
-    },
-  });
-}
-
-export function useUpgradeAllServerAgentsMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (payload?: { version?: string; repo?: string; github_proxy?: string }) =>
-      apiRequest<BulkAgentUpgradeResult>('/api/v1/servers/upgrade-all', {
-        method: 'POST',
-        body: payload ?? {},
-      }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['servers'] });
-    },
   });
 }

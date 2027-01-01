@@ -17,14 +17,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/lite-plus/lite-plus-next/panel/internal/api"
 	"github.com/lite-plus/lite-plus-next/panel/internal/audit"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/netguard"
-	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
 const (
@@ -85,27 +83,6 @@ type PanelUpgradeResult struct {
 	Staged         bool   `json:"staged"`
 	UpdaterReady   bool   `json:"updater_ready"`
 	Message        string `json:"message"`
-}
-
-// ServerAgentUpgradeItem reports the upgrade result for one managed server.
-type ServerAgentUpgradeItem struct {
-	ServerUUID     string `json:"server_uuid"`
-	ServerName     string `json:"server_name"`
-	OK             bool   `json:"ok"`
-	Version        string `json:"version,omitempty"`
-	CurrentVersion string `json:"current_version,omitempty"`
-	UpdaterReady   bool   `json:"updater_ready"`
-	Message        string `json:"message,omitempty"`
-	Error          string `json:"error,omitempty"`
-}
-
-// BulkAgentUpgradeResult summarizes a batch upgrade across all online agents.
-type BulkAgentUpgradeResult struct {
-	Version   string                   `json:"version"`
-	Total     int                      `json:"total"`
-	Succeeded int                      `json:"succeeded"`
-	Failed    int                      `json:"failed"`
-	Results   []ServerAgentUpgradeItem `json:"results"`
 }
 
 type panelTriggerPayload struct {
@@ -588,70 +565,7 @@ func normalizeAgentOSArch(osName, arch string) (string, string) {
 	return o, a
 }
 
-func (s *Service) isNodeOnline(uuid string) bool {
-	if s.hub == nil {
-		return false
-	}
-	for _, id := range s.hub.OnlineNodes() {
-		if id == uuid {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Service) upgradeSingleServerWithRelease(ctx context.Context, srv Server, rel *UpdateCheckResult) ServerAgentUpgradeItem {
-	item := ServerAgentUpgradeItem{
-		ServerUUID: srv.UUID,
-		ServerName: srv.Name,
-	}
-	if !s.isNodeOnline(srv.UUID) {
-		item.Error = "节点离线，无法下发升级指令"
-		return item
-	}
-
-	osName, arch, curVer := srv.OS, srv.Arch, srv.AgentVersion
-	item.CurrentVersion = curVer
-
-	normOS, normArch := normalizeAgentOSArch(osName, arch)
-	assetName := fmt.Sprintf("lite-agent-%s-%s", normOS, normArch)
-	if normOS == "windows" {
-		assetName += ".exe"
-	}
-	asset, ok := rel.Assets[assetName]
-	if !ok {
-		item.Error = fmt.Sprintf("Release %s 缺少对应架构文件 %s", rel.LatestVersion, assetName)
-		return item
-	}
-
-	rpcCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-	reply, err := s.hub.CallRPC(rpcCtx, srv.UUID, wsproto.TypeAgentUpgrade, wsproto.AgentUpgradeRequest{
-		Version:     rel.LatestVersion,
-		DownloadURL: asset.URL,
-		SHA256:      asset.SHA256,
-		Arch:        normArch,
-	})
-	if err != nil {
-		item.Error = err.Error()
-		return item
-	}
-	var resp wsproto.AgentUpgradeResponse
-	if err := reply.DecodePayload(&resp); err != nil {
-		item.Error = "解析节点升级回执失败: " + err.Error()
-		return item
-	}
-	item.OK = resp.OK
-	item.Version = resp.Version
-	if resp.CurrentVersion != "" {
-		item.CurrentVersion = resp.CurrentVersion
-	}
-	item.UpdaterReady = resp.UpdaterReady
-	item.Message = resp.Message
-	return item
-}
-
-// --- HTTP Handlers for System & Agent One-Click Upgrades ---
+// --- HTTP Handlers for Panel One-Click Upgrades ---
 
 func (s *Service) handleCheckSystemUpdate(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -709,108 +623,4 @@ func (s *Service) handleTriggerPanelUpgrade(w http.ResponseWriter, r *http.Reque
 		"updater_ready": res.UpdaterReady,
 	})
 	apierr.WriteJSON(w, http.StatusOK, res)
-}
-
-func (s *Service) handleUpgradeServerAgent(w http.ResponseWriter, r *http.Request) {
-	uuid := r.PathValue("uuid")
-	srv, err := s.GetServer(r.Context(), uuid)
-	if err != nil {
-		apierr.WriteError(w, err)
-		return
-	}
-	var req UpgradeRequest
-	if r.Body != nil {
-		_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
-	}
-	repo, err := resolveReleaseRepo(req.Repo)
-	if err != nil {
-		apierr.WriteError(w, err)
-		return
-	}
-	rel, err := s.fetchReleaseInfo(r.Context(), repo, req.Version, req.GitHubProxy)
-	if err != nil {
-		apierr.WriteError(w, err)
-		return
-	}
-	item := s.upgradeSingleServerWithRelease(r.Context(), *srv, rel)
-	status := audit.StatusOK
-	if !item.OK {
-		status = audit.StatusError
-	}
-	s.recordAudit(r, "servers.upgrade_agent", "server", uuid, status, map[string]any{
-		"version":       rel.LatestVersion,
-		"updater_ready": item.UpdaterReady,
-		"error":         item.Error,
-	})
-	if !item.OK {
-		apierr.WriteError(w, apierr.Internal(item.Error))
-		return
-	}
-	apierr.WriteJSON(w, http.StatusOK, item)
-}
-
-func (s *Service) handleUpgradeAllServerAgents(w http.ResponseWriter, r *http.Request) {
-	var req UpgradeRequest
-	if r.Body != nil {
-		_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
-	}
-	repo, err := resolveReleaseRepo(req.Repo)
-	if err != nil {
-		apierr.WriteError(w, err)
-		return
-	}
-	rel, err := s.fetchReleaseInfo(r.Context(), repo, req.Version, req.GitHubProxy)
-	if err != nil {
-		apierr.WriteError(w, err)
-		return
-	}
-	servers, err := s.ListServers(r.Context(), "", "", "")
-	if err != nil {
-		apierr.WriteError(w, err)
-		return
-	}
-
-	var online []Server
-	for _, srv := range servers {
-		if s.isNodeOnline(srv.UUID) {
-			online = append(online, srv)
-		}
-	}
-
-	results := make([]ServerAgentUpgradeItem, len(online))
-	sem := make(chan struct{}, 5)
-	var wg sync.WaitGroup
-	for i, srv := range online {
-		wg.Add(1)
-		go func(idx int, target Server) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[idx] = s.upgradeSingleServerWithRelease(r.Context(), target, rel)
-		}(i, srv)
-	}
-	wg.Wait()
-
-	succeeded, failed := 0, 0
-	for _, item := range results {
-		if item.OK {
-			succeeded++
-		} else {
-			failed++
-		}
-	}
-	out := BulkAgentUpgradeResult{
-		Version:   rel.LatestVersion,
-		Total:     len(results),
-		Succeeded: succeeded,
-		Failed:    failed,
-		Results:   results,
-	}
-	s.recordAudit(r, "servers.upgrade_all_agents", "server", "", audit.StatusOK, map[string]any{
-		"version":   rel.LatestVersion,
-		"total":     out.Total,
-		"succeeded": out.Succeeded,
-		"failed":    out.Failed,
-	})
-	apierr.WriteJSON(w, http.StatusOK, out)
 }

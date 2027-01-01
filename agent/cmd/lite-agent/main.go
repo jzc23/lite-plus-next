@@ -510,20 +510,6 @@ func (a *AgentRuntime) registerHandlers() {
 		return &rep, err
 	})
 
-	// Agent Self-Upgrade RPC (downloads, SHA256-verifies, and stages binary for systemd.path updater)
-	a.Client.RegisterHandler(wsproto.TypeAgentUpgrade, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
-		var req wsproto.AgentUpgradeRequest
-		if err := f.DecodePayload(&req); err != nil {
-			return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade payload")
-		}
-		res, err := upgrade.StageAgentUpgrade(ctx, a.Layout.Root, currentAgentVersion(), req)
-		if err != nil {
-			return nil, err
-		}
-		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, res)
-		return &rep, err
-	})
-
 	// Agent Runtime Config RPC
 	a.Client.RegisterHandler(wsproto.TypeAgentConfigApply, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
 		var p wsproto.AgentConfigApplyPayload
