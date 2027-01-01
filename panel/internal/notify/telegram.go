@@ -115,6 +115,11 @@ type Service struct {
 	qqTokenCacheMu    sync.Mutex
 	qqTokenCache      map[string]qqTokenCacheEntry
 	qqTokenFlights    map[string]*qqTokenFlight
+	qqTokenCacheGen   uint64
+	qqDiscoverMu      sync.Mutex
+	qqDiscover        *qqBotDiscoverSession
+	qqDiscoverSeq     uint64
+	qqDiscoverTTL     time.Duration
 }
 
 // Option customizes Service behavior (primarily for deterministic testing).

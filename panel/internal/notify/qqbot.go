@@ -258,6 +258,11 @@ func (s *Service) UpdateQQBotConfig(ctx context.Context, req UpdateQQBotConfigRe
 	}
 
 	s.clearQQTokenCache()
+	if req.ClientSecret != nil || appID != existing.cfg.AppID || apiBase != existing.cfg.APIBaseURL || tokenURL != existing.cfg.TokenURL {
+		s.ClearQQBotDiscover()
+	} else if !req.Enabled {
+		s.StopQQBotDiscover()
+	}
 	return s.GetQQBotConfig(ctx)
 }
 
@@ -575,6 +580,7 @@ func (s *Service) getQQBotAccessToken(ctx context.Context, apiBase, explicitToke
 			return "", ctx.Err()
 		}
 	}
+	gen := s.qqTokenCacheGen
 	fl := &qqTokenFlight{done: make(chan struct{})}
 	s.qqTokenFlights[cacheKey] = fl
 	s.qqTokenCacheMu.Unlock()
@@ -588,7 +594,8 @@ func (s *Service) getQQBotAccessToken(ctx context.Context, apiBase, explicitToke
 	if s.qqTokenFlights[cacheKey] == fl {
 		delete(s.qqTokenFlights, cacheKey)
 	}
-	if err == nil && tok != "" {
+	// Only populate cache if credentials/cache were not cleared while this request was in flight.
+	if err == nil && tok != "" && s.qqTokenCacheGen == gen {
 		// Official docs: refresh within the last 60 seconds before expiry while the previous token stays valid.
 		var cacheDuration time.Duration
 		if ttl > qqBotTokenRefreshLead {
@@ -667,11 +674,11 @@ func (s *Service) fetchQQBotAccessToken(ctx context.Context, tokenURL, appID, cl
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return "", 0, &qqTokenRetryableError{
-			err: fmt.Errorf("qqbot getAppAccessToken status %d: %s", resp.StatusCode, truncateSecretText(string(respBody), clientSecret)),
+			err: fmt.Errorf("getAppAccessToken status %d: %s", resp.StatusCode, truncateSecretText(string(respBody), clientSecret)),
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", 0, fmt.Errorf("qqbot getAppAccessToken status %d: %s", resp.StatusCode, truncateSecretText(string(respBody), clientSecret))
+		return "", 0, fmt.Errorf("getAppAccessToken status %d: %s", resp.StatusCode, truncateSecretText(string(respBody), clientSecret))
 	}
 
 	var parsed struct {
@@ -682,7 +689,7 @@ func (s *Service) fetchQQBotAccessToken(ctx context.Context, tokenURL, appID, cl
 		Message     string          `json:"message"`
 	}
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
-		return "", 0, fmt.Errorf("decode qqbot access_token response: %w", err)
+		return "", 0, fmt.Errorf("decode access_token response: %w", err)
 	}
 	bizCode := parsed.ErrCode
 	if bizCode == 0 {
@@ -693,10 +700,10 @@ func (s *Service) fetchQQBotAccessToken(ctx context.Context, tokenURL, appID, cl
 		if msg == "" {
 			msg = string(respBody)
 		}
-		return "", 0, fmt.Errorf("qqbot getAppAccessToken rejected (code=%d): %s", bizCode, truncateSecretText(msg, clientSecret))
+		return "", 0, fmt.Errorf("getAppAccessToken rejected (code=%d): %s", bizCode, truncateSecretText(msg, clientSecret))
 	}
 	if strings.TrimSpace(parsed.AccessToken) == "" {
-		return "", 0, fmt.Errorf("qqbot getAppAccessToken returned empty access_token: %s", truncateSecretText(string(respBody), clientSecret))
+		return "", 0, fmt.Errorf("getAppAccessToken returned empty access_token: %s", truncateSecretText(string(respBody), clientSecret))
 	}
 
 	ttlSec := parseFlexibleInt(parsed.ExpiresIn, 7200)
@@ -705,8 +712,10 @@ func (s *Service) fetchQQBotAccessToken(ctx context.Context, tokenURL, appID, cl
 
 func (s *Service) clearQQTokenCache() {
 	s.qqTokenCacheMu.Lock()
+	s.qqTokenCacheGen++
 	clear(s.qqTokenCache)
 	s.qqTokenCache = nil
+	s.qqTokenFlights = nil
 	s.qqTokenCacheMu.Unlock()
 }
 

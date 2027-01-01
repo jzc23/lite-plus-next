@@ -249,7 +249,9 @@ export function App() {
         <RootGate />
         <ConfirmDialogHost />
         <Toaster
-          position="top-center"
+          position="top-right"
+          offset={{ top: 84, right: 24 }}
+          mobileOffset={{ top: 'calc(env(safe-area-inset-top) + 64px)', left: 16, right: 16 }}
           richColors
           closeButton
           toastOptions={{

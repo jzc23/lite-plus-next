@@ -621,6 +621,29 @@ export interface NotifyQQBotConfig {
   updated_at?: string;
 }
 
+export interface QQBotDiscoveredTarget {
+  target_type: 'c2c' | 'group' | 'channel';
+  target_id: string;
+  event_type: string;
+  sender_name?: string;
+  guild_id?: string;
+  message_preview?: string;
+  replied: boolean;
+  seen_at: string;
+}
+
+export interface QQBotDiscoverStatus {
+  state: 'idle' | 'connecting' | 'listening' | 'completed' | 'error';
+  session_id?: string;
+  bot_name?: string;
+  target_hint?: 'c2c' | 'group' | 'channel';
+  active_intents?: number;
+  error?: string;
+  started_at?: string;
+  expires_at?: string;
+  targets: QQBotDiscoveredTarget[];
+}
+
 export interface NotifyNodeSilence {
   node_uuid: string;
   node_name: string;
