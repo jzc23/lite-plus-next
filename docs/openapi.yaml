@@ -666,6 +666,66 @@ paths:
               schema:
                 $ref: "#/components/schemas/AuditLogListResponse"
 
+  /api/v1/notify/qqbot/discover:
+    get:
+      summary: Get ephemeral QQBot chat ID discovery status and captured targets (session only)
+      responses:
+        "200":
+          description: Current discovery snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QQBotDiscoverStatus"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+    delete:
+      summary: Stop active discovery session and clear retained captured targets (session only)
+      responses:
+        "200":
+          description: Idle discovery snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QQBotDiscoverStatus"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/notify/qqbot/discover/start:
+    post:
+      summary: Start bounded WebSocket Gateway listener to capture QQBot chat IDs (session only)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/QQBotDiscoverRequest"
+      responses:
+        "200":
+          description: Connecting discovery snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QQBotDiscoverStatus"
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "409":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/notify/qqbot/discover/stop:
+    post:
+      summary: Stop active QQBot discovery session and retain captured targets temporarily (session only)
+      responses:
+        "200":
+          description: Stopped discovery snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QQBotDiscoverStatus"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+
 components:
   responses:
     ApiErrorResponse:
@@ -1181,6 +1241,75 @@ components:
     SilenceMode:
       type: string
       enum: ["off", "24h", "3d", "7d", "forever"]
+
+    QQBotDiscoverRequest:
+      type: object
+      properties:
+        app_id:
+          type: string
+        client_secret:
+          type: string
+        target_type:
+          type: string
+          enum: [c2c, group, channel]
+        api_base_url:
+          type: string
+        token_url:
+          type: string
+        reply_in_qq:
+          type: boolean
+
+    QQBotDiscoveredTarget:
+      type: object
+      required: [target_type, target_id, event_type, replied, seen_at]
+      properties:
+        target_type:
+          type: string
+          enum: [c2c, group, channel]
+        target_id:
+          type: string
+        event_type:
+          type: string
+        sender_name:
+          type: string
+        guild_id:
+          type: string
+        message_preview:
+          type: string
+        replied:
+          type: boolean
+        seen_at:
+          type: string
+          format: date-time
+
+    QQBotDiscoverStatus:
+      type: object
+      required: [state, targets]
+      properties:
+        state:
+          type: string
+          enum: [idle, connecting, listening, completed, error]
+        session_id:
+          type: string
+        bot_name:
+          type: string
+        target_hint:
+          type: string
+          enum: [c2c, group, channel]
+        active_intents:
+          type: integer
+        error:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/QQBotDiscoveredTarget"
 
     LockedRoutePrefix:
       type: string

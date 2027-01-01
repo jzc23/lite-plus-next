@@ -2,6 +2,8 @@ package notify
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 
 	"github.com/lite-plus/lite-plus-next/panel/internal/api"
@@ -31,6 +33,10 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	mux.Handle("GET /api/v1/notify/qqbot", readScoped(s.handleGetQQBot))
 	mux.Handle("PUT /api/v1/notify/qqbot", sessionOnly(s.handlePutQQBot(deps.Audit)))
 	mux.Handle("POST /api/v1/notify/qqbot/test", sessionOnly(s.handleTestQQBot(deps.Audit)))
+	mux.Handle("GET /api/v1/notify/qqbot/discover", sessionOnly(s.handleGetQQBotDiscover))
+	mux.Handle("DELETE /api/v1/notify/qqbot/discover", sessionOnly(s.handleClearQQBotDiscover(deps.Audit)))
+	mux.Handle("POST /api/v1/notify/qqbot/discover/start", sessionOnly(s.handleStartQQBotDiscover(deps.Audit)))
+	mux.Handle("POST /api/v1/notify/qqbot/discover/stop", sessionOnly(s.handleStopQQBotDiscover(deps.Audit)))
 
 	mux.Handle("GET /api/v1/notify/silences", readScoped(s.handleListNodeSilences))
 	mux.Handle("POST /api/v1/notify/silences", sessionOnly(s.handleUpsertNodeSilence(deps.Audit)))
@@ -239,6 +245,9 @@ func (s *Service) handlePutQQBot(auditSvc *audit.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		p, _ := auth.PrincipalFromContext(r.Context())
 		var req UpdateQQBotConfigRequest
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
 			return
@@ -273,7 +282,8 @@ func (s *Service) handleTestQQBot(auditSvc *audit.Service) http.HandlerFunc {
 		p, _ := auth.PrincipalFromContext(r.Context())
 		var req TestQQBotRequest
 		if r.Body != nil && r.ContentLength != 0 {
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 				apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
 				return
 			}
@@ -307,6 +317,109 @@ func (s *Service) handleTestQQBot(auditSvc *audit.Service) http.HandlerFunc {
 			})
 		}
 		apierr.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+func (s *Service) handleGetQQBotDiscover(w http.ResponseWriter, _ *http.Request) {
+	apierr.WriteJSON(w, http.StatusOK, s.GetQQBotDiscoverStatus())
+}
+
+func (s *Service) handleClearQQBotDiscover(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		status := s.ClearQQBotDiscover()
+		if auditSvc != nil && p != nil {
+			_ = auditSvc.Record(r.Context(), audit.Entry{
+				ActorType:    p.ActorType,
+				ActorID:      p.AdminID,
+				ClientName:   p.ClientName,
+				Action:       "notify.qqbot.discover.clear",
+				ResourceType: "notify_qqbot_config",
+				ResourceID:   "1",
+				IP:           auth.ClientIP(r),
+				Status:       audit.StatusOK,
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, status)
+	}
+}
+
+func (s *Service) handleStartQQBotDiscover(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		var req QQBotDiscoverRequest
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
+				return
+			}
+		}
+		status, err := s.StartQQBotDiscover(r.Context(), req)
+		if err != nil {
+			if auditSvc != nil && p != nil {
+				_ = auditSvc.RecordMap(r.Context(), audit.Entry{
+					ActorType:    p.ActorType,
+					ActorID:      p.AdminID,
+					ClientName:   p.ClientName,
+					Action:       "notify.qqbot.discover.start",
+					ResourceType: "notify_qqbot_config",
+					ResourceID:   "1",
+					IP:           auth.ClientIP(r),
+					Status:       audit.StatusError,
+				}, map[string]any{"error": err.Error()})
+			}
+			apierr.WriteError(w, err)
+			return
+		}
+		if auditSvc != nil && p != nil {
+			replyInQQ := true
+			if req.ReplyInQQ != nil {
+				replyInQQ = *req.ReplyInQQ
+			}
+			targetType := status.TargetHint
+			if targetType == "" {
+				targetType = req.TargetType
+			}
+			_ = auditSvc.RecordMap(r.Context(), audit.Entry{
+				ActorType:    p.ActorType,
+				ActorID:      p.AdminID,
+				ClientName:   p.ClientName,
+				Action:       "notify.qqbot.discover.start",
+				ResourceType: "notify_qqbot_config",
+				ResourceID:   "1",
+				IP:           auth.ClientIP(r),
+				Status:       audit.StatusOK,
+			}, map[string]any{
+				"session_id":  status.SessionID,
+				"target_type": targetType,
+				"reply_in_qq": replyInQQ,
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, status)
+	}
+}
+
+func (s *Service) handleStopQQBotDiscover(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		p, _ := auth.PrincipalFromContext(r.Context())
+		status := s.StopQQBotDiscover()
+		if auditSvc != nil && p != nil {
+			_ = auditSvc.RecordMap(r.Context(), audit.Entry{
+				ActorType:    p.ActorType,
+				ActorID:      p.AdminID,
+				ClientName:   p.ClientName,
+				Action:       "notify.qqbot.discover.stop",
+				ResourceType: "notify_qqbot_config",
+				ResourceID:   "1",
+				IP:           auth.ClientIP(r),
+				Status:       audit.StatusOK,
+			}, map[string]any{
+				"session_id": status.SessionID,
+				"found":      len(status.Targets),
+			})
+		}
+		apierr.WriteJSON(w, http.StatusOK, status)
 	}
 }
 

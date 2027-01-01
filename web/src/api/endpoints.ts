@@ -28,6 +28,7 @@ import type {
   MonitorTargetItem,
   NotifyNodeSilence,
   NotifyQQBotConfig,
+  QQBotDiscoverStatus,
   NotifyServerChanConfig,
   NotifyTelegramConfig,
   OnlineIpEntry,
@@ -1931,6 +1932,7 @@ export function useSaveQQBotConfigMutation() {
     onSuccess: (data) => {
       qc.setQueryData(['notify', 'qqbot'], data);
       void qc.invalidateQueries({ queryKey: ['notify', 'qqbot'] });
+      void qc.invalidateQueries({ queryKey: ['notify', 'qqbot', 'discover'] });
     },
   });
 }
@@ -1950,6 +1952,67 @@ export function useTestQQBotNotifyMutation() {
         method: 'POST',
         ...(payload ? { body: payload } : {}),
       }),
+  });
+}
+
+export function useQQBotDiscoverStatus(enabled: boolean) {
+  return useQuery({
+    queryKey: ['notify', 'qqbot', 'discover'],
+    queryFn: () => apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover'),
+    enabled,
+    retry: false,
+    refetchInterval: (query) => {
+      if (query.state.errorUpdateCount >= 3) return false;
+      const st = query.state.data?.state;
+      return st === 'connecting' || st === 'listening' ? 1500 : false;
+    },
+  });
+}
+
+export function useStartQQBotDiscoverMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload?: {
+      app_id?: string;
+      client_secret?: string;
+      target_type?: 'c2c' | 'group' | 'channel';
+      api_base_url?: string;
+      token_url?: string;
+      reply_in_qq?: boolean;
+    }) =>
+      apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover/start', {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'qqbot', 'discover'], data);
+    },
+  });
+}
+
+export function useStopQQBotDiscoverMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover/stop', {
+        method: 'POST',
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'qqbot', 'discover'], data);
+    },
+  });
+}
+
+export function useClearQQBotDiscoverMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover', {
+        method: 'DELETE',
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'qqbot', 'discover'], data);
+    },
   });
 }
 

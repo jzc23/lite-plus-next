@@ -387,6 +387,9 @@ func (i *Instance) Shutdown() {
 		i.Ops.SetPanelShuttingDown(true)
 		i.Ops.FlushPendingTraffic(context.Background(), "")
 	}
+	if i.Notify != nil {
+		i.Notify.StopQQBotDiscover()
+	}
 	if i.cancelBg != nil {
 		i.cancelBg()
 	}
