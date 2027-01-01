@@ -4,8 +4,11 @@ import { apiRequest, apiRequestText } from './client';
 import { formatStatsBucketLabel } from '../lib/statsFormat';
 import type { components } from './generated/schema';
 import type {
+  AgentUpgradeHistoryItem,
   AiToolDefinition,
   AlertEventItem,
+  BatchUpgradeServersRequest,
+  BatchUpgradeServersResponse,
   BillingRecordItem,
   CertItem,
   CfCredentialItem,
@@ -61,6 +64,8 @@ import type {
   TopologyLayout,
   TopologyOperation,
   TracerouteProbeResult,
+  TriggerServerUpgradeRequest,
+  TriggerServerUpgradeResponse,
   VirtualInboundItem,
 } from './types';
 
@@ -128,6 +133,7 @@ interface BackendCreateServerResult {
 interface BackendInstallCommandsResult {
   server_uuid: string;
   commands: Record<string, string>;
+  upgrade_command?: string;
 }
 
 interface BackendRotateServerTokenResult {
@@ -572,6 +578,7 @@ export function useServerInstallCommand(uuid: string | null, rawToken?: string |
         docker_cmd: res.commands['docker'] ?? '',
         macos_cmd: res.commands['macos'] ?? '',
         windows_cmd: res.commands['windows'] ?? '',
+        upgrade_cmd: res.upgrade_command ?? res.commands['upgrade'] ?? '',
       };
     },
     retry: false,
@@ -587,6 +594,58 @@ export function useDetectServerRegionsMutation() {
         { method: 'POST' },
       ),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+  });
+}
+
+export function useTriggerServerUpgradeMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ uuid, ...body }: TriggerServerUpgradeRequest) =>
+      apiRequest<TriggerServerUpgradeResponse>(
+        `/api/v1/servers/${encodeURIComponent(uuid)}/upgrade`,
+        {
+          method: 'POST',
+          body,
+        },
+      ),
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: ['servers'] });
+      void qc.invalidateQueries({ queryKey: ['servers', vars.uuid, 'upgrade-history'] });
+    },
+  });
+}
+
+export function useBatchUpgradeServersMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: BatchUpgradeServersRequest) =>
+      apiRequest<BatchUpgradeServersResponse>('/api/v1/servers/upgrade-batch', {
+        method: 'POST',
+        body,
+      }),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+  });
+}
+
+export function useServerUpgradeHistory(uuid: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ['servers', uuid ?? '', 'upgrade-history'],
+    enabled: Boolean(uuid) && enabled,
+    queryFn: async () => {
+      const res = await apiRequest<ListWrap<AgentUpgradeHistoryItem>>(
+        `/api/v1/servers/${encodeURIComponent(uuid ?? '')}/upgrade-history?limit=20`,
+      );
+      return unwrapList(res);
+    },
+  });
+}
+
+export function useClearUpgradeCacheMutation() {
+  return useMutation({
+    mutationFn: () =>
+      apiRequest<{ ok: boolean }>('/api/v1/servers/upgrade-cache/clear', {
+        method: 'POST',
+      }),
   });
 }
 
@@ -616,6 +675,7 @@ export function useRotateAgentTokenMutation() {
         docker_cmd: cmds.commands['docker'] ?? '',
         macos_cmd: cmds.commands['macos'] ?? '',
         windows_cmd: cmds.commands['windows'] ?? '',
+        upgrade_cmd: cmds.upgrade_command ?? '',
       };
     },
     onSuccess: (data, input) => {

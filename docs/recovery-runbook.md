@@ -193,3 +193,31 @@ sudo systemctl restart lite-panel
    sudo rm -f "$DATA_DIR"/panel.db.bak-*
    sudo rm -rf "$DATA_DIR"/.recovery-bak-*
    ```
+
+---
+
+## 五、非 root Agent 自升级异常与手动回滚排障
+
+非 root Agent 二进制位于 `/opt/lite-plus-agent/bin/lite-agent`（软链 `/usr/local/bin/lite-agent`），Layer-3 只读崩溃守卫位于 `/usr/local/libexec/lite-agent/prestart-guard.sh`（`root:root 0755`），升级状态文件位于 `/opt/lite-plus-agent/upgrade/state.json`（`0600`）。
+
+### 1. 面板端一键恢复（优先）
+- 在「服务器管理 → 编辑服务器 → Agent 升级策略」标签页：
+  - **手动回滚**：若新版本已连上主控但代理业务异常，点击「手动回滚至上一版本」（调用 `agent.upgrade.rollback` 还原 `lite-agent.bak` 并重启）。
+  - **解除熔断 / 重置状态**：排查完自动回滚原因后，点击「确认异常并重置/解除熔断」（清除 `upgrade_rolled_back_version` 与 `rolled_back`/`failed` 状态）。
+  - **刷新主控发布缓存**：点击「刷新主控发布缓存」（`POST /api/v1/servers/upgrade-cache/clear`）清除主控 `<dataDir>/releases/` 中的 `checksums.txt` 与旧二进制缓存。
+
+### 2. 节点本地手工回滚（节点已离线无法连回主控）
+```bash
+sudo systemctl stop lite-plus-agent
+sudo mv -f /opt/lite-plus-agent/bin/lite-agent.bak /opt/lite-plus-agent/bin/lite-agent
+sudo chown lite-agent:lite-agent /opt/lite-plus-agent/bin/lite-agent
+sudo chmod 0755 /opt/lite-plus-agent/bin/lite-agent
+sudo rm -f /opt/lite-plus-agent/upgrade/state.json
+sudo systemctl start lite-plus-agent
+```
+
+### 3. 老节点从只读 `/usr/local/bin/lite-agent` 迁移
+执行一次官方升级脚本即可自动迁移二进制路径与只读 `ExecStartPre` 守卫（保留现有 Token 与数据目录）：
+```bash
+curl -fsSL https://<panel>/install-agent.sh | sudo bash -s -- --upgrade
+```

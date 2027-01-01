@@ -726,6 +726,113 @@ paths:
         "403":
           $ref: "#/components/responses/ApiErrorResponse"
 
+  /api/v1/servers/{uuid}/upgrade:
+    post:
+      tags: [Servers]
+      summary: Trigger single-node non-root Agent upgrade lifecycle action (session-only)
+      security: [{ SessionCookie: [] }]
+      parameters:
+        - name: uuid
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum: [stage, apply, cancel, rollback, reset]
+                force: { type: boolean }
+                allow_downgrade: { type: boolean }
+                target_version: { type: string }
+                reason: { type: string }
+      responses:
+        "200":
+          description: Structured Agent upgrade acknowledgement
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+        "403":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/servers/{uuid}/upgrade-history:
+    get:
+      tags: [Servers]
+      summary: List persisted Agent upgrade and rollback history for a server
+      security: [{ SessionCookie: [] }, { BearerToken: [] }]
+      parameters:
+        - name: uuid
+          in: path
+          required: true
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100 }
+      responses:
+        "200":
+          description: Upgrade history items
+
+  /api/v1/servers/upgrade-batch:
+    post:
+      tags: [Servers]
+      summary: Trigger batch Agent stage/apply/cancel across selected or all outdated nodes (session-only)
+      security: [{ SessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                uuids:
+                  type: array
+                  items: { type: string }
+                action:
+                  type: string
+                  enum: [stage, apply, cancel]
+                force: { type: boolean }
+                allow_downgrade: { type: boolean }
+                target_version: { type: string }
+      responses:
+        "200":
+          description: Per-node batch upgrade results
+        "400":
+          $ref: "#/components/responses/ApiErrorResponse"
+
+  /api/v1/servers/upgrade-cache/clear:
+    post:
+      tags: [Servers]
+      summary: Clear cached release checksums.txt and downloaded Agent binaries on Panel (session-only)
+      security: [{ SessionCookie: [] }]
+      responses:
+        "200":
+          description: Cache cleared
+
+  /api/agent/releases/{version}/{asset}:
+    get:
+      tags: [Servers]
+      summary: Agent-authenticated release binary proxy cache (verified against checksums.txt)
+      security: [{ BearerToken: [] }]
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+        - name: asset
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [lite-agent-linux-amd64, lite-agent-linux-arm64]
+      responses:
+        "200":
+          description: Verified Agent binary stream with X-Checksum-SHA256 header
+        "401":
+          $ref: "#/components/responses/ApiErrorResponse"
+
 components:
   responses:
     ApiErrorResponse:

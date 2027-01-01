@@ -143,6 +143,11 @@ func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
 	return p, ok && p != nil
 }
 
+// ContextWithPrincipal returns a derived context carrying p (for tests and middleware wiring).
+func ContextWithPrincipal(ctx context.Context, p *Principal) context.Context {
+	return context.WithValue(ctx, principalContextKey, p)
+}
+
 // ClientIP extracts the verified client IP.
 // By default (when no trusted reverse proxies are configured), it strictly uses RemoteAddr
 // to prevent X-Forwarded-For / X-Real-IP spoofing of login rate limits, audit logs, and SSH my_ip.

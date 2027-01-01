@@ -13,7 +13,19 @@ export interface AgentCapabilities {
   firewall_version?: number;
   protection?: boolean;
   dual_stack_listen?: boolean;
+  self_upgrade?: boolean;
 }
+
+export type ServerUpgradeMode = 'manual' | 'idle' | 'window' | 'window_idle' | 'immediate';
+export type ServerUpgradeStatus =
+  | 'idle'
+  | 'staging'
+  | 'staged'
+  | 'waiting_idle'
+  | 'applying'
+  | 'verifying'
+  | 'rolled_back'
+  | 'failed';
 
 export interface ServerLatencySample {
   target_id: string;
@@ -76,11 +88,82 @@ export interface ServerItem {
   udp_conns?: number;
   processes?: number;
   agent_version?: string;
+  panel_version?: string;
+  upgrade_available?: boolean;
+  upgrade_mode?: ServerUpgradeMode;
+  upgrade_auto_stage?: boolean;
+  upgrade_idle_seconds?: number;
+  upgrade_window_start?: string;
+  upgrade_window_end?: string;
+  upgrade_timezone?: string;
+  upgrade_status?: ServerUpgradeStatus;
+  upgrade_staged_version?: string;
+  upgrade_error?: string;
+  upgrade_rolled_back_version?: string;
+  has_upgrade_backup?: boolean;
+  active_proxy_conns?: number;
+  idle_seconds?: number;
   avg_latency_ms?: number;
   latencies?: ServerLatencySample[];
   token_grace_expires_at?: string | null;
   previous_token_expires_at?: string | null;
   capabilities?: AgentCapabilities;
+}
+
+export interface TriggerServerUpgradeRequest {
+  uuid: string;
+  action: 'stage' | 'apply' | 'cancel' | 'rollback' | 'reset';
+  force?: boolean;
+  allow_downgrade?: boolean;
+  target_version?: string;
+  reason?: string;
+}
+
+export interface TriggerServerUpgradeResponse {
+  server_uuid: string;
+  action: string;
+  target_version: string;
+  ack: {
+    ok: boolean;
+    error_code?: string;
+    state: string;
+    current_version?: string;
+    staged_version?: string;
+    has_backup?: boolean;
+    active_proxy_conns?: number;
+    idle_seconds?: number;
+    detail?: string;
+  };
+}
+
+export interface BatchUpgradeServersRequest {
+  uuids?: string[];
+  action: 'stage' | 'apply' | 'cancel';
+  force?: boolean;
+  allow_downgrade?: boolean;
+  target_version?: string;
+}
+
+export interface BatchUpgradeServersResponse {
+  items: Array<{
+    server_uuid: string;
+    server_name: string;
+    ok: boolean;
+    state?: string;
+    detail?: string;
+  }>;
+}
+
+export interface AgentUpgradeHistoryItem {
+  id: number;
+  server_uuid: string;
+  action: string;
+  from_version: string;
+  to_version: string;
+  status: string;
+  detail: string;
+  actor: string;
+  created_at: string;
 }
 
 export interface ServerInstallCommandResponse {
@@ -93,6 +176,7 @@ export interface ServerInstallCommandResponse {
   docker_cmd: string;
   macos_cmd?: string;
   windows_cmd?: string;
+  upgrade_cmd?: string;
 }
 
 export interface VirtualInboundItem {

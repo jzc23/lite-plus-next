@@ -1,4 +1,18 @@
-import { Check, Copy, Globe, Pencil, Plus, RefreshCw, Search, Terminal, Trash2 } from 'lucide-react';
+import {
+  ArrowUpCircle,
+  Check,
+  Copy,
+  Download,
+  Globe,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Terminal,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { confirmAction } from '@/components/ui/confirm-dialog';
@@ -17,7 +31,9 @@ import { AppSelect, type SelectOption } from '@/components/ui/select';
 import { SegmentedTabs, UnderlineTabs } from '@/components/ui/tabs';
 import { ApiClientError } from '../api/client';
 import {
+  useBatchUpgradeServersMutation,
   useCalibrateTrafficMutation,
+  useClearUpgradeCacheMutation,
   useDeleteServerMutation,
   useDetectServerRegionsMutation,
   useFxRates,
@@ -25,9 +41,17 @@ import {
   useRotateAgentTokenMutation,
   useServerInstallCommand,
   useServers,
+  useServerUpgradeHistory,
+  useTriggerServerUpgradeMutation,
   useUpsertServerMutation,
 } from '../api/endpoints';
-import type { ServerItem } from '../api/types';
+import type { ServerItem, ServerUpgradeMode } from '../api/types';
+import {
+  filterStageableServers,
+  formatVersionLabel,
+  getUpgradeBadge,
+  summarizeBatchUpgradeResult,
+} from '../lib/agentUpgrade';
 import { EmptyState, FeedbackBanner, KpiCard, LoadingBar } from '../components/ui/Feedback';
 import { Modal } from '../components/ui/Modal';
 import { NumberInput } from '../components/ui/NumberInput';
@@ -44,7 +68,7 @@ import {
 } from '../lib/billing';
 import { copyText, formatBytes, formatDateShort, formatSpeed } from '../lib/format';
 
-type EditTab = 'basic' | 'traffic' | 'billing';
+type EditTab = 'basic' | 'traffic' | 'billing' | 'upgrade';
 
 interface ServerDraft {
   uuid?: string;
@@ -66,7 +90,21 @@ interface ServerDraft {
   billing_cycle_days: number;
   billing_expired_at: string;
   auto_renewal: boolean;
+  upgrade_mode: ServerUpgradeMode;
+  upgrade_auto_stage: boolean;
+  upgrade_idle_seconds: number;
+  upgrade_window_start: string;
+  upgrade_window_end: string;
+  upgrade_timezone: string;
 }
+
+const UPGRADE_MODE_OPTIONS: readonly SelectOption[] = [
+  { value: 'manual', label: '点击手动升级（默认 · 最稳妥）' },
+  { value: 'idle', label: '无活跃连接自动升级（空闲触发）' },
+  { value: 'window', label: '维护窗口自动升级（定时）' },
+  { value: 'window_idle', label: '维护窗口 + 无活跃连接自动升级' },
+  { value: 'immediate', label: '主控更新后自动滚动升级（逐台）' },
+];
 
 const NUMBER_INPUT_CLASS =
   'flex h-8 w-full rounded-md border border-input bg-card px-2.5 py-1.5 text-xs text-foreground shadow-sm transition-colors placeholder:text-muted-foreground hover:border-foreground/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:bg-muted/60 disabled:text-muted-foreground disabled:opacity-70';
@@ -232,6 +270,12 @@ const EMPTY_DRAFT: ServerDraft = {
   billing_cycle_days: 30,
   billing_expired_at: '',
   auto_renewal: false,
+  upgrade_mode: 'manual',
+  upgrade_auto_stage: true,
+  upgrade_idle_seconds: 180,
+  upgrade_window_start: '03:00',
+  upgrade_window_end: '05:00',
+  upgrade_timezone: 'Asia/Shanghai',
 };
 
 function toDraft(s: ServerItem): ServerDraft {
@@ -256,6 +300,12 @@ function toDraft(s: ServerItem): ServerDraft {
     billing_cycle_days: s.billing_cycle_days ?? 30,
     billing_expired_at: s.billing_expired_at ? s.billing_expired_at.slice(0, 10) : '',
     auto_renewal: s.auto_renewal,
+    upgrade_mode: s.upgrade_mode || 'manual',
+    upgrade_auto_stage: s.upgrade_auto_stage ?? true,
+    upgrade_idle_seconds: s.upgrade_idle_seconds ?? 180,
+    upgrade_window_start: s.upgrade_window_start || '03:00',
+    upgrade_window_end: s.upgrade_window_end || '05:00',
+    upgrade_timezone: s.upgrade_timezone || 'Asia/Shanghai',
   };
 }
 
@@ -268,6 +318,11 @@ export function ServersPage() {
   const resetCalibMutation = useResetTrafficCalibrationMutation();
   const rotateMutation = useRotateAgentTokenMutation();
   const detectRegionsMutation = useDetectServerRegionsMutation();
+  const upgradeMutation = useTriggerServerUpgradeMutation();
+  const batchUpgradeMutation = useBatchUpgradeServersMutation();
+  const clearCacheMutation = useClearUpgradeCacheMutation();
+  const [busyUpgradeUuids, setBusyUpgradeUuids] = useState<Set<string>>(() => new Set());
+  const [upgradeCmdCopied, setUpgradeCmdCopied] = useState(false);
 
   const [search, setSearch] = useState('');
   const [editOpen, setEditOpen] = useState(false);
@@ -327,6 +382,10 @@ export function ServersPage() {
     () => (draft.uuid ? servers.find((s) => s.uuid === draft.uuid) ?? null : null),
     [servers, draft.uuid],
   );
+  const upgradeHistoryQuery = useServerUpgradeHistory(
+    editingServer?.uuid,
+    editOpen && editTab === 'upgrade',
+  );
 
   const regionCountryOptions = useMemo<SelectOption[]>(() => {
     const autoLabel = editingServer?.region
@@ -358,6 +417,7 @@ export function ServersPage() {
   }, [servers, search]);
 
   const onlineCount = servers.filter((s) => s.online).length;
+  const stageableServers = useMemo(() => filterStageableServers(servers), [servers]);
   const totalMonthBytes = servers.reduce((acc, s) => acc + (s.month_used_bytes ?? 0), 0);
   const monthlyBillCnyMicros = useMemo(
     () =>
@@ -443,6 +503,12 @@ export function ServersPage() {
             ? ''
             : null,
         auto_renewal: draft.auto_renewal,
+        upgrade_mode: draft.upgrade_mode,
+        upgrade_auto_stage: draft.upgrade_auto_stage,
+        upgrade_idle_seconds: Math.max(30, Math.min(3600, Math.floor(draft.upgrade_idle_seconds || 180))),
+        upgrade_window_start: draft.upgrade_window_start.trim() || '03:00',
+        upgrade_window_end: draft.upgrade_window_end.trim() || '05:00',
+        upgrade_timezone: draft.upgrade_timezone.trim() || 'Asia/Shanghai',
       });
 
       if (shouldCalibrate && draft.uuid) {
@@ -505,6 +571,78 @@ export function ServersPage() {
     }
   };
 
+  const handleTriggerUpgrade = async (
+    srv: ServerItem,
+    action: 'stage' | 'apply' | 'cancel' | 'rollback' | 'reset',
+    force = false,
+  ) => {
+    setErrorState(null);
+    setNotice(null);
+    if (action === 'apply') {
+      const conns = srv.active_proxy_conns ?? 0;
+      const targetTxt = formatVersionLabel(srv.panel_version || srv.upgrade_staged_version);
+      const ok = await confirmAction({
+        title: `升级节点 Agent · ${srv.name}`,
+        description:
+          conns > 0
+            ? `当前节点有 ${conns} 条活跃代理/中转连接。确认立即切换至 ${targetTxt} 并重启 Agent（预计中断 1~3 秒，启动失败将自动回滚并推送 Telegram 通知）？`
+            : `确认将节点「${srv.name}」切换至 ${targetTxt}（当前无活跃连接，预计耗时 1~3 秒，异常自动回滚）？`,
+        confirmText: '确认立即升级',
+        destructive: false,
+      });
+      if (!ok) return;
+    } else if (action === 'rollback') {
+      const ok = await confirmAction({
+        title: `手动回滚节点 Agent · ${srv.name}`,
+        description: `确认将节点「${srv.name}」立即回退到上一版本备份（lite-agent.bak）并重启服务（预计中断 1~3 秒）？`,
+        confirmText: '确认回滚',
+        destructive: true,
+      });
+      if (!ok) return;
+    }
+    setBusyUpgradeUuids((prev) => new Set(prev).add(srv.uuid));
+    try {
+      const res = await upgradeMutation.mutateAsync({
+        uuid: srv.uuid,
+        action,
+        force,
+      });
+      if (res.ack.ok) {
+        setNotice(`节点「${srv.name}」：${res.ack.detail || '升级指令已受理'}`);
+      } else {
+        setErrorState(new Error(res.ack.detail || '节点拒绝升级指令'));
+      }
+    } catch (err) {
+      setErrorState(err);
+    } finally {
+      setBusyUpgradeUuids((prev) => {
+        const next = new Set(prev);
+        next.delete(srv.uuid);
+        return next;
+      });
+    }
+  };
+
+  const handleBatchStageAll = async () => {
+    if (stageableServers.length === 0) return;
+    setErrorState(null);
+    setNotice(null);
+    try {
+      const res = await batchUpgradeMutation.mutateAsync({
+        uuids: stageableServers.map((s) => s.uuid),
+        action: 'stage',
+      });
+      const summary = summarizeBatchUpgradeResult(res, '静默预下载');
+      if (summary.error) {
+        setErrorState(new Error(summary.error));
+      } else if (summary.notice) {
+        setNotice(summary.notice);
+      }
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
   const handleRotateToken = async (force = false) => {
     if (!installUuid) return;
     setErrorState(null);
@@ -552,6 +690,24 @@ export function ServersPage() {
             />
           </div>
           <div className="grid grid-cols-2 sm:flex items-center gap-2">
+            {stageableServers.length > 0 && (
+              <Button
+                variant="outline"
+                className="w-full sm:w-auto justify-center border-primary/40 text-primary hover:bg-primary/10"
+                disabled={batchUpgradeMutation.isPending}
+                onClick={() => void handleBatchStageAll()}
+                title="后台静默预下载并校验新版 Agent（零业务中断）"
+              >
+                <Download
+                  className={`h-3.5 w-3.5 shrink-0 ${batchUpgradeMutation.isPending ? 'animate-pulse' : ''}`}
+                />
+                <span>
+                  {batchUpgradeMutation.isPending
+                    ? '预下载中...'
+                    : `预下载新版 (${stageableServers.length})`}
+                </span>
+              </Button>
+            )}
             <Button
               variant="outline"
               className="w-full sm:w-auto justify-center"
@@ -647,6 +803,18 @@ export function ServersPage() {
                   const resetTxt =
                     s.traffic_reset_day > 0 ? `每月 ${s.traffic_reset_day} 日重置` : '不重置';
                   const regionText = s.region_override || s.region;
+                  const upgradeBadge = getUpgradeBadge(s);
+                  const canQuickUpgrade = Boolean(
+                    s.online && s.upgrade_available && s.capabilities?.self_upgrade,
+                  );
+                  const canCancelUpgrade =
+                    s.online &&
+                    (s.upgrade_status === 'waiting_idle' || s.upgrade_status === 'staged');
+                  const isBusyUpgrade =
+                    busyUpgradeUuids.has(s.uuid) ||
+                    s.upgrade_status === 'staging' ||
+                    s.upgrade_status === 'applying' ||
+                    s.upgrade_status === 'verifying';
 
                   const ramDetail =
                     (s.mem_total_bytes ?? 0) > 0
@@ -670,11 +838,26 @@ export function ServersPage() {
                   return (
                     <TableRow key={s.uuid}>
                       <TableCell className="py-3 px-4 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-medium">
                             {regionText ? `${regionText} ` : ''}
                             {s.name}
                           </span>
+                          {s.agent_version && (
+                            <span className="text-[10px] font-mono text-muted-foreground">
+                              {formatVersionLabel(s.agent_version)}
+                            </span>
+                          )}
+                          {upgradeBadge && (
+                            <span title={upgradeBadge.title} className="inline-flex">
+                              <Pill
+                                variant={upgradeBadge.variant}
+                                className="text-[10px] px-1.5 py-0"
+                              >
+                                {upgradeBadge.label}
+                              </Pill>
+                            </span>
+                          )}
                           {s.hidden && (
                             <Pill variant="warning" className="text-[10px] px-1.5 py-0">
                               隐藏
@@ -685,6 +868,11 @@ export function ServersPage() {
                           {s.ipv4 || '待探针上报'}
                           {s.ipv6 ? ` · ${s.ipv6}` : ''}
                         </div>
+                        {s.upgrade_error && (
+                          <div className="text-[10px] text-[var(--error)] mt-0.5 max-w-[280px] whitespace-normal leading-snug">
+                            升级异常：{s.upgrade_error}
+                          </div>
+                        )}
                       </TableCell>
 
                       <TableCell className="py-3 px-4 whitespace-nowrap" title={loadDetail}>
@@ -766,6 +954,48 @@ export function ServersPage() {
 
                       <TableCell className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          {canQuickUpgrade &&
+                            (s.upgrade_status === 'idle' || s.upgrade_status === 'failed' || !s.upgrade_status) && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={isBusyUpgrade}
+                                title={`仅后台静默预下载 ${formatVersionLabel(s.panel_version)}（零中断）`}
+                                onClick={() => void handleTriggerUpgrade(s, 'stage')}
+                              >
+                                <Download className="h-3 w-3" />
+                              </Button>
+                            )}
+                          {canQuickUpgrade && (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              disabled={isBusyUpgrade}
+                              className="border-primary/40 text-primary hover:bg-primary/10"
+                              title={`点击立即升级至 ${formatVersionLabel(s.panel_version)}`}
+                              onClick={() => void handleTriggerUpgrade(s, 'apply', true)}
+                            >
+                              <ArrowUpCircle className="h-3 w-3" />
+                              <span>
+                                {s.upgrade_status === 'staging'
+                                  ? '预下载中'
+                                  : isBusyUpgrade
+                                    ? '升级中'
+                                    : '升级'}
+                              </span>
+                            </Button>
+                          )}
+                          {canCancelUpgrade && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              disabled={busyUpgradeUuids.has(s.uuid)}
+                              title="取消待生效/已预下载的升级"
+                              onClick={() => void handleTriggerUpgrade(s, 'cancel')}
+                            >
+                              <XCircle className="h-3 w-3" />
+                            </Button>
+                          )}
                           <Button
                             variant="outline"
                             size="xs"
@@ -810,6 +1040,17 @@ export function ServersPage() {
               const resetTxt =
                 s.traffic_reset_day > 0 ? `每月 ${s.traffic_reset_day} 日重置` : '不重置';
               const regionDisplay = regionBadgeText(s.region_override || s.region);
+              const upgradeBadge = getUpgradeBadge(s);
+              const canQuickUpgrade = Boolean(
+                s.online && s.upgrade_available && s.capabilities?.self_upgrade,
+              );
+              const canCancelUpgrade =
+                s.online && (s.upgrade_status === 'waiting_idle' || s.upgrade_status === 'staged');
+              const isBusyUpgrade =
+                busyUpgradeUuids.has(s.uuid) ||
+                s.upgrade_status === 'staging' ||
+                s.upgrade_status === 'applying' ||
+                s.upgrade_status === 'verifying';
               const cpuPct = Math.min(100, Math.max(0, s.cpu_pct ?? 0));
               const memPct = Math.min(100, Math.max(0, Math.round(s.mem_pct ?? 0)));
               const diskPct = Math.min(100, Math.max(0, Math.round(s.disk_pct ?? 0)));
@@ -834,6 +1075,21 @@ export function ServersPage() {
                         <span className="font-semibold text-[13px] text-foreground truncate">
                           {s.name}
                         </span>
+                        {s.agent_version && (
+                          <span className="text-[10px] font-mono text-muted-foreground">
+                            {formatVersionLabel(s.agent_version)}
+                          </span>
+                        )}
+                        {upgradeBadge && (
+                          <span title={upgradeBadge.title} className="inline-flex">
+                            <Pill
+                              variant={upgradeBadge.variant}
+                              className="text-[10px] px-1.5 py-0"
+                            >
+                              {upgradeBadge.label}
+                            </Pill>
+                          </span>
+                        )}
                         {s.hidden && (
                           <Pill variant="warning" className="text-[10px] px-1.5 py-0">
                             隐藏
@@ -971,39 +1227,80 @@ export function ServersPage() {
                   </div>
 
                   {/* Thumb-Friendly Footer Action Bar */}
-                  <div className="grid grid-cols-3 gap-2 pt-2.5 border-t border-border/70">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-8 w-full justify-center px-2 text-xs"
-                      onClick={() => {
-                        setInstallUuid(s.uuid);
-                        setInstallRawToken(null);
-                        setInstallGraceUntil(s.previous_token_expires_at ?? null);
-                        setConfirmForceRotate(false);
-                      }}
-                    >
-                      <Terminal className="h-3.5 w-3.5 shrink-0" />
-                      <span>部署命令</span>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-8 w-full justify-center px-2 text-xs"
-                      onClick={() => openEdit(s)}
-                    >
-                      <Pencil className="h-3.5 w-3.5 shrink-0" />
-                      <span>编辑</span>
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-8 w-full justify-center px-2 text-xs border-destructive/30 text-[var(--error)] hover:text-[var(--error)] hover:bg-destructive/10"
-                      onClick={() => void handleDelete(s)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                      <span>删除</span>
-                    </Button>
+                  <div className="space-y-2 pt-2.5 border-t border-border/70">
+                    {s.upgrade_error && (
+                      <div className="p-2 rounded-lg soft-warning-box text-[11px] leading-snug">
+                        升级异常：{s.upgrade_error}
+                      </div>
+                    )}
+                    {(canQuickUpgrade || canCancelUpgrade) && (
+                      <div className="flex items-center gap-2">
+                        {canQuickUpgrade && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={isBusyUpgrade}
+                            className="h-8 flex-1 justify-center px-2 text-xs border-primary/40 text-primary hover:bg-primary/10"
+                            onClick={() => void handleTriggerUpgrade(s, 'apply', true)}
+                          >
+                            <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              {s.upgrade_status === 'staging'
+                                ? '正在预下载...'
+                                : isBusyUpgrade
+                                  ? '正在升级...'
+                                  : `立即升级 → ${formatVersionLabel(s.panel_version)}`}
+                            </span>
+                          </Button>
+                        )}
+                        {canCancelUpgrade && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={busyUpgradeUuids.has(s.uuid)}
+                            className="h-8 justify-center px-2.5 text-xs"
+                            onClick={() => void handleTriggerUpgrade(s, 'cancel')}
+                          >
+                            <XCircle className="h-3.5 w-3.5 shrink-0" />
+                            <span>取消</span>
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-3 gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 w-full justify-center px-2 text-xs"
+                        onClick={() => {
+                          setInstallUuid(s.uuid);
+                          setInstallRawToken(null);
+                          setInstallGraceUntil(s.previous_token_expires_at ?? null);
+                          setConfirmForceRotate(false);
+                        }}
+                      >
+                        <Terminal className="h-3.5 w-3.5 shrink-0" />
+                        <span>部署命令</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 w-full justify-center px-2 text-xs"
+                        onClick={() => openEdit(s)}
+                      >
+                        <Pencil className="h-3.5 w-3.5 shrink-0" />
+                        <span>编辑</span>
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-8 w-full justify-center px-2 text-xs border-destructive/30 text-[var(--error)] hover:text-[var(--error)] hover:bg-destructive/10"
+                        onClick={() => void handleDelete(s)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>删除</span>
+                      </Button>
+                    </div>
                   </div>
                 </Card>
               );
@@ -1012,7 +1309,7 @@ export function ServersPage() {
         </>
       )}
 
-      {/* Fixed-Height 3-Tab Server Edit Modal (.modal-lg) */}
+      {/* Fixed-Height 4-Tab Server Edit Modal (.modal-lg) */}
       <Modal
         open={editOpen}
         size="lg"
@@ -1027,6 +1324,7 @@ export function ServersPage() {
               { key: 'basic', label: '基础与 SSH 端口' },
               { key: 'traffic', label: '带宽与流量重置' },
               { key: 'billing', label: '到期时间与账单周期' },
+              { key: 'upgrade', label: 'Agent 升级策略' },
             ]}
           />
         }
@@ -1356,6 +1654,260 @@ export function ServersPage() {
             </div>
           </div>
         )}
+
+        {editTab === 'upgrade' && (
+          <div className="space-y-3.5">
+            {editingServer && (
+              <div className="p-3.5 sm:p-4 rounded-xl border border-border bg-muted/35 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold">当前节点版本与运行状态</div>
+                  <div className="flex items-center gap-1.5">
+                    {editingServer.agent_version && (
+                      <Pill variant="muted" className="font-mono text-[10px]">
+                        Agent {formatVersionLabel(editingServer.agent_version)}
+                      </Pill>
+                    )}
+                    {editingServer.panel_version && (
+                      <Pill variant="primary" className="font-mono text-[10px]">
+                        主控 {formatVersionLabel(editingServer.panel_version)}
+                      </Pill>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                  <span>
+                    非 root 在线自升级：
+                    <strong className="text-foreground ml-1">
+                      {editingServer.capabilities?.self_upgrade ? '已就绪' : '未就绪（需执行一次 --upgrade 迁移）'}
+                    </strong>
+                  </span>
+                  {editingServer.online && (
+                    <span className="tabular-nums">
+                      当前活跃连接：{editingServer.active_proxy_conns ?? 0} 条 · 连续空闲：
+                      {editingServer.idle_seconds ?? 0}s
+                    </span>
+                  )}
+                </div>
+                {editingServer.upgrade_rolled_back_version && (
+                  <div className="p-2 rounded-lg soft-warning-box text-[11px]">
+                    自动滚动熔断已触发：版本 {formatVersionLabel(editingServer.upgrade_rolled_back_version)} 曾发生自动回滚。排查完成后点击下方「确认并解除熔断」即可恢复。
+                  </div>
+                )}
+                {editingServer.upgrade_error && (
+                  <div className="p-2 rounded-lg soft-warning-box text-[11px]">
+                    最近异常：{editingServer.upgrade_error}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {editingServer.online &&
+                    editingServer.capabilities?.self_upgrade &&
+                    editingServer.upgrade_available && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={busyUpgradeUuids.has(editingServer.uuid)}
+                        onClick={() => void handleTriggerUpgrade(editingServer, 'stage')}
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>仅预下载新版</span>
+                      </Button>
+                    )}
+                  {editingServer.online &&
+                    (editingServer.upgrade_status === 'staged' ||
+                      editingServer.upgrade_status === 'waiting_idle') && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={busyUpgradeUuids.has(editingServer.uuid)}
+                        onClick={() => void handleTriggerUpgrade(editingServer, 'cancel')}
+                      >
+                        <XCircle className="h-3 w-3" />
+                        <span>取消待生效升级</span>
+                      </Button>
+                    )}
+                  {editingServer.online &&
+                    editingServer.capabilities?.self_upgrade &&
+                    editingServer.has_upgrade_backup && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={busyUpgradeUuids.has(editingServer.uuid)}
+                        className="border-[var(--warning)] text-[var(--warning)] hover:bg-[var(--warning)]/10"
+                        onClick={() => void handleTriggerUpgrade(editingServer, 'rollback')}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>手动回滚至上一版本</span>
+                      </Button>
+                    )}
+                  {(editingServer.upgrade_status === 'rolled_back' ||
+                    editingServer.upgrade_status === 'failed' ||
+                    editingServer.upgrade_status === 'staging' ||
+                    editingServer.upgrade_status === 'applying' ||
+                    editingServer.upgrade_status === 'verifying' ||
+                    Boolean(editingServer.upgrade_rolled_back_version)) && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={busyUpgradeUuids.has(editingServer.uuid)}
+                      onClick={() => void handleTriggerUpgrade(editingServer, 'reset')}
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>确认异常并重置/解除熔断</span>
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={clearCacheMutation.isPending}
+                    onClick={() => {
+                      setErrorState(null);
+                      clearCacheMutation.mutate(undefined, {
+                        onSuccess: () => setNotice('已清理主控发布清单与二进制缓存，下次预下载将拉取最新校验清单'),
+                        onError: (err) => setErrorState(err),
+                      });
+                    }}
+                  >
+                    <span>{clearCacheMutation.isPending ? '清理中...' : '刷新主控发布缓存'}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <div className="p-3.5 sm:p-4 rounded-xl border border-border bg-muted/35 space-y-3">
+              <div className="font-semibold">节点升级触发策略（无需 root 提权）</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="sm:col-span-2 space-y-1.5">
+                  <Label className="text-muted-foreground">版本切换方式</Label>
+                  <AppSelect
+                    value={draft.upgrade_mode}
+                    onValueChange={(v) =>
+                      setDraft({ ...draft, upgrade_mode: v as ServerUpgradeMode })
+                    }
+                    options={UPGRADE_MODE_OPTIONS}
+                    ariaLabel="版本切换方式"
+                  />
+                </div>
+
+                {(draft.upgrade_mode === 'idle' || draft.upgrade_mode === 'window_idle') && (
+                  <div className="space-y-1.5">
+                    <Label className="text-muted-foreground">
+                      连续空闲判定时长（秒，30~3600）
+                    </Label>
+                    <NumberInput
+                      min={30}
+                      max={3600}
+                      value={draft.upgrade_idle_seconds}
+                      onChange={(v) => setDraft({ ...draft, upgrade_idle_seconds: v })}
+                      className={`${NUMBER_INPUT_CLASS} tabular-nums`}
+                    />
+                  </div>
+                )}
+
+                {(draft.upgrade_mode === 'window' || draft.upgrade_mode === 'window_idle') && (
+                  <>
+                    <div className="space-y-1.5">
+                      <Label className="text-muted-foreground">维护窗口开始（HH:MM）</Label>
+                      <Input
+                        type="text"
+                        value={draft.upgrade_window_start}
+                        onChange={(e) =>
+                          setDraft({ ...draft, upgrade_window_start: e.target.value })
+                        }
+                        placeholder="03:00"
+                        className="font-mono tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-muted-foreground">维护窗口结束（HH:MM）</Label>
+                      <Input
+                        type="text"
+                        value={draft.upgrade_window_end}
+                        onChange={(e) =>
+                          setDraft({ ...draft, upgrade_window_end: e.target.value })
+                        }
+                        placeholder="05:00"
+                        className="font-mono tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-muted-foreground">维护窗口时区</Label>
+                      <AppSelect
+                        value={draft.upgrade_timezone}
+                        onValueChange={(v) => setDraft({ ...draft, upgrade_timezone: v })}
+                        options={TRAFFIC_RESET_TZ_OPTIONS}
+                        ariaLabel="维护窗口时区"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-border">
+                <div className="min-w-0">
+                  <div className="font-medium">后台静默预下载与离线校验（推荐开启）</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    主控更新后自动将新版静默拉取到节点并完成 SHA256 与 --version 预检，零中断；点击或满足条件时 1~3 秒瞬切
+                  </div>
+                </div>
+                <Switch
+                  checked={draft.upgrade_auto_stage}
+                  onChange={(next) => setDraft({ ...draft, upgrade_auto_stage: next })}
+                  ariaLabel="后台静默预下载"
+                />
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg soft-success-box text-[11px] leading-relaxed">
+              三重防变砖与 Telegram 通知：全程保持非 root 沙箱（NoNewPrivileges=true）；切换前执行离线预检、启动后 45 秒内未连回主控自动回滚旧版、连续崩溃由只读 systemd 守卫自动恢复，升级成功与自动回滚均实时推送 Telegram 通知。
+            </div>
+
+            {editingServer && (
+              <div className="p-3.5 sm:p-4 rounded-xl border border-border bg-muted/35 space-y-2">
+                <div className="font-semibold">最近升级记录</div>
+                {upgradeHistoryQuery.isLoading ? (
+                  <div className="text-[11px] text-muted-foreground">正在加载升级历史...</div>
+                ) : (upgradeHistoryQuery.data ?? []).length === 0 ? (
+                  <div className="text-[11px] text-muted-foreground">暂无升级或回滚历史记录</div>
+                ) : (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {(upgradeHistoryQuery.data ?? []).map((h) => (
+                      <div
+                        key={h.id}
+                        className="flex flex-wrap items-center justify-between gap-2 text-[11px] py-1 border-b border-border/60 last:border-b-0"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Pill
+                            variant={
+                              h.status === 'succeeded' || h.status === 'ok' || h.status === 'staged'
+                                ? 'success'
+                                : h.status === 'rolled_back' || h.status === 'failed'
+                                  ? 'error'
+                                  : 'muted'
+                            }
+                            className="text-[10px] px-1.5 py-0"
+                          >
+                            {h.action}/{h.status}
+                          </Pill>
+                          <span className="font-mono text-muted-foreground">
+                            {h.from_version || '-'} → {h.to_version || '-'}
+                          </span>
+                          {h.detail && (
+                            <span className="truncate max-w-[260px] text-foreground" title={h.detail}>
+                              {h.detail}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[10px] font-mono text-muted-foreground shrink-0">
+                          {h.created_at.slice(0, 19).replace('T', ' ')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </Modal>
 
       {/* One-Click Agent Install & 24h Token Rotation Modal (.modal-md) */}
@@ -1517,6 +2069,46 @@ export function ServersPage() {
                   {rotateMutation.isPending ? '强制重签中...' : '确认强制重签（作废更早旧 Token）'}
                 </Button>
               </div>
+            </div>
+          )}
+          {installQuery.data?.upgrade_cmd && (
+            <div className="p-3 sm:p-3.5 rounded-xl bg-muted/40 border border-border space-y-2 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span className="font-medium text-foreground">
+                  存量老节点迁移 / 启用非 root 面板自升级（执行一次即可）
+                </span>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    const ucmd = installQuery.data?.upgrade_cmd;
+                    if (ucmd) {
+                      void copyText(ucmd).then((ok) => {
+                        if (ok) {
+                          setUpgradeCmdCopied(true);
+                          setNotice('已复制节点迁移升级命令 ✓');
+                          window.setTimeout(() => setUpgradeCmdCopied(false), 1600);
+                        }
+                      });
+                    }
+                  }}
+                >
+                  {upgradeCmdCopied ? (
+                    <>
+                      <Check className="h-3 w-3 text-[var(--success)]" />
+                      <span>已复制</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>复制迁移命令</span>
+                    </>
+                  )}
+                </Button>
+              </div>
+              <pre className="p-2.5 rounded-lg bg-card border border-border font-mono text-[11px] overflow-x-auto whitespace-pre-wrap break-all text-[var(--code-foreground)]">
+                {installQuery.data.upgrade_cmd}
+              </pre>
             </div>
           )}
           <div className="p-3 rounded-lg soft-success-box text-[11px]">

@@ -20,6 +20,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/billing"
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
+	"github.com/lite-plus/lite-plus-next/shared/buildinfo"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
 	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
@@ -109,9 +110,24 @@ type Server struct {
 	TCPConns       int                   `json:"tcp_conns,omitempty"`
 	UDPConns       int                   `json:"udp_conns,omitempty"`
 	Processes      int                   `json:"processes,omitempty"`
-	AgentVersion   string                `json:"agent_version,omitempty"`
-	AvgLatencyMs   float64               `json:"avg_latency_ms,omitempty"`
-	Latencies      []ServerLatencySample `json:"latencies,omitempty"`
+	AgentVersion             string                `json:"agent_version,omitempty"`
+	PanelVersion             string                `json:"panel_version,omitempty"`
+	UpgradeAvailable         bool                  `json:"upgrade_available"`
+	UpgradeMode              string                `json:"upgrade_mode"`
+	UpgradeAutoStage         bool                  `json:"upgrade_auto_stage"`
+	UpgradeIdleSeconds       int                   `json:"upgrade_idle_seconds"`
+	UpgradeWindowStart       string                `json:"upgrade_window_start"`
+	UpgradeWindowEnd         string                `json:"upgrade_window_end"`
+	UpgradeTimezone          string                `json:"upgrade_timezone"`
+	UpgradeStatus            string                `json:"upgrade_status"`
+	UpgradeStagedVersion     string                `json:"upgrade_staged_version,omitempty"`
+	UpgradeError             string                `json:"upgrade_error,omitempty"`
+	UpgradeRolledBackVersion string                `json:"upgrade_rolled_back_version,omitempty"`
+	HasUpgradeBackup         bool                  `json:"has_upgrade_backup"`
+	ActiveProxyConns         *int                  `json:"active_proxy_conns,omitempty"`
+	IdleSeconds              *int                  `json:"idle_seconds,omitempty"`
+	AvgLatencyMs             float64               `json:"avg_latency_ms,omitempty"`
+	Latencies                []ServerLatencySample `json:"latencies,omitempty"`
 }
 
 // CreateServerRequest creates a new managed server.
@@ -141,6 +157,12 @@ type CreateServerRequest struct {
 	BillingCycleDays       *int    `json:"billing_cycle_days,omitempty"`
 	BillingExpiredAt       *string `json:"billing_expired_at,omitempty"`
 	AutoRenewal            bool    `json:"auto_renewal,omitempty"`
+	UpgradeMode            string  `json:"upgrade_mode,omitempty"`
+	UpgradeAutoStage       *bool   `json:"upgrade_auto_stage,omitempty"`
+	UpgradeIdleSeconds     *int    `json:"upgrade_idle_seconds,omitempty"`
+	UpgradeWindowStart     string  `json:"upgrade_window_start,omitempty"`
+	UpgradeWindowEnd       string  `json:"upgrade_window_end,omitempty"`
+	UpgradeTimezone        string  `json:"upgrade_timezone,omitempty"`
 	DryRun                 bool    `json:"dry_run,omitempty"`
 }
 
@@ -175,6 +197,12 @@ type UpdateServerRequest struct {
 	BillingCycleDays   *int    `json:"billing_cycle_days,omitempty"`
 	BillingExpiredAt   *string `json:"billing_expired_at,omitempty"`
 	AutoRenewal        *bool   `json:"auto_renewal,omitempty"`
+	UpgradeMode        *string `json:"upgrade_mode,omitempty"`
+	UpgradeAutoStage   *bool   `json:"upgrade_auto_stage,omitempty"`
+	UpgradeIdleSeconds *int    `json:"upgrade_idle_seconds,omitempty"`
+	UpgradeWindowStart *string `json:"upgrade_window_start,omitempty"`
+	UpgradeWindowEnd   *string `json:"upgrade_window_end,omitempty"`
+	UpgradeTimezone    *string `json:"upgrade_timezone,omitempty"`
 	DryRun             bool    `json:"dry_run,omitempty"`
 }
 
@@ -233,10 +261,12 @@ type DeploymentProfile struct {
 	UpdatedAt   string           `json:"updated_at"`
 }
 
-// InstallCommandsResult holds ready-to-run non-root install commands for all 4 platforms.
+// InstallCommandsResult holds ready-to-run non-root install commands for all 4 platforms
+// plus an optional in-place migration/upgrade command for legacy Linux nodes.
 type InstallCommandsResult struct {
-	ServerUUID string            `json:"server_uuid"`
-	Commands   map[string]string `json:"commands"` // linux, windows, macos, docker
+	ServerUUID     string            `json:"server_uuid"`
+	Commands       map[string]string `json:"commands"` // strictly 4 platforms: linux, windows, macos, docker
+	UpgradeCommand string            `json:"upgrade_command,omitempty"`
 }
 
 // NormalizeBandwidth normalizes strings like "100Mbps" -> "100 Mbps", "1gbps" -> "1 Gbps".
@@ -393,6 +423,48 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerRequest) (*C
 
 	nowStr := db.FormatUTC(s.now().UTC())
 
+	upgradeMode := strings.ToLower(strings.TrimSpace(req.UpgradeMode))
+	if upgradeMode == "" {
+		upgradeMode = UpgradeModeManual
+	}
+	if !IsValidUpgradeMode(upgradeMode) {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid upgrade_mode").
+			WithField("upgrade_mode").
+			WithAllowedValues(ValidUpgradeModes()...)
+	}
+	upgradeAutoStage := true
+	if req.UpgradeAutoStage != nil {
+		upgradeAutoStage = *req.UpgradeAutoStage
+	}
+	upgradeIdleSec := DefaultUpgradeIdleSeconds
+	if req.UpgradeIdleSeconds != nil {
+		upgradeIdleSec = *req.UpgradeIdleSeconds
+	}
+	if upgradeIdleSec < 30 || upgradeIdleSec > 3600 {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "upgrade_idle_seconds must be 30..3600").WithField("upgrade_idle_seconds")
+	}
+	upgradeWinStart := strings.TrimSpace(req.UpgradeWindowStart)
+	if upgradeWinStart == "" {
+		upgradeWinStart = DefaultUpgradeWindowStart
+	}
+	if !isValidHHMM(upgradeWinStart) {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "upgrade_window_start must be HH:MM").WithField("upgrade_window_start")
+	}
+	upgradeWinEnd := strings.TrimSpace(req.UpgradeWindowEnd)
+	if upgradeWinEnd == "" {
+		upgradeWinEnd = DefaultUpgradeWindowEnd
+	}
+	if !isValidHHMM(upgradeWinEnd) {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "upgrade_window_end must be HH:MM").WithField("upgrade_window_end")
+	}
+	upgradeTZ := strings.TrimSpace(req.UpgradeTimezone)
+	if upgradeTZ == "" {
+		upgradeTZ = DefaultUpgradeTimezone
+	}
+	if _, tzErr := time.LoadLocation(upgradeTZ); tzErr != nil {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid upgrade_timezone (must be valid IANA timezone)").WithField("upgrade_timezone")
+	}
+
 	weight := 0
 	if req.Weight != nil {
 		weight = *req.Weight
@@ -433,6 +505,14 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerRequest) (*C
 		BillingExpiredAt:    expPtr,
 		AutoRenewal:         req.AutoRenewal,
 		Online:              false,
+		PanelVersion:        s.PanelVersion(),
+		UpgradeMode:         upgradeMode,
+		UpgradeAutoStage:    upgradeAutoStage,
+		UpgradeIdleSeconds:  upgradeIdleSec,
+		UpgradeWindowStart:  upgradeWinStart,
+		UpgradeWindowEnd:    upgradeWinEnd,
+		UpgradeTimezone:     upgradeTZ,
+		UpgradeStatus:       "idle",
 		CreatedAt:           nowStr,
 		UpdatedAt:           nowStr,
 	}
@@ -461,15 +541,21 @@ func (s *Service) CreateServer(ctx context.Context, req CreateServerRequest) (*C
 			dial_stack, ssh_port, ssh_whitelist_enabled,
 			traffic_limit_bytes, traffic_limit_type, traffic_reset_day,
 			billing_price_micros, billing_currency, billing_cycle_days, billing_expired_at,
-			auto_renewal, online, capabilities_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, '{}', ?, ?)
+			auto_renewal, online, capabilities_json,
+			upgrade_mode, upgrade_auto_stage, upgrade_idle_seconds,
+			upgrade_window_start, upgrade_window_end, upgrade_timezone,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 0, '{}', ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		srv.UUID, srv.Name, tokenHash, srv.Tags, srv.Weight, srv.Region, srv.RegionOverride,
 		srv.PublicRemark, srv.PrivateRemark, boolToInt(srv.Hidden), srv.BandwidthText, srv.IPv4, srv.IPv6,
 		srv.DialStack, srv.SSHPort,
 		srv.TrafficLimitBytes, srv.TrafficLimitType, srv.TrafficResetDay,
 		srv.BillingPriceMicros, srv.BillingCurrency, srv.BillingCycleDays, expSQL,
-		boolToInt(srv.AutoRenewal), nowStr, nowStr,
+		boolToInt(srv.AutoRenewal),
+		srv.UpgradeMode, boolToInt(srv.UpgradeAutoStage), srv.UpgradeIdleSeconds,
+		srv.UpgradeWindowStart, srv.UpgradeWindowEnd, srv.UpgradeTimezone,
+		nowStr, nowStr,
 	); err != nil {
 		return nil, fmt.Errorf("insert server: %w", err)
 	}
@@ -544,7 +630,12 @@ func (s *Service) ListServers(ctx context.Context, search, tag, region string) (
 		       traffic_limit_bytes, traffic_limit_type, traffic_reset_day,
 		       billing_price_micros, billing_currency, billing_cycle_days, billing_expired_at,
 		       auto_renewal, online, last_seen_at, previous_token_expires_at,
-		       capabilities_json, created_at, updated_at
+		       capabilities_json,
+		       agent_version, upgrade_mode, upgrade_auto_stage, upgrade_idle_seconds,
+		       upgrade_window_start, upgrade_window_end, upgrade_timezone,
+		       upgrade_status, upgrade_staged_version, upgrade_error,
+		       upgrade_rolled_back_version, has_upgrade_backup,
+		       created_at, updated_at
 		FROM servers
 		ORDER BY weight ASC, name ASC
 	`)
@@ -595,7 +686,12 @@ func (s *Service) GetServer(ctx context.Context, uuid string) (*Server, error) {
 		       traffic_limit_bytes, traffic_limit_type, traffic_reset_day,
 		       billing_price_micros, billing_currency, billing_cycle_days, billing_expired_at,
 		       auto_renewal, online, last_seen_at, previous_token_expires_at,
-		       capabilities_json, created_at, updated_at
+		       capabilities_json,
+		       agent_version, upgrade_mode, upgrade_auto_stage, upgrade_idle_seconds,
+		       upgrade_window_start, upgrade_window_end, upgrade_timezone,
+		       upgrade_status, upgrade_staged_version, upgrade_error,
+		       upgrade_rolled_back_version, has_upgrade_backup,
+		       created_at, updated_at
 		FROM servers
 		WHERE uuid = ?
 	`, uuid)
@@ -744,6 +840,48 @@ func (s *Service) UpdateServer(ctx context.Context, uuid string, req UpdateServe
 	if req.AutoRenewal != nil {
 		cur.AutoRenewal = *req.AutoRenewal
 	}
+	if req.UpgradeMode != nil {
+		m := strings.ToLower(strings.TrimSpace(*req.UpgradeMode))
+		if !IsValidUpgradeMode(m) {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid upgrade_mode").
+				WithField("upgrade_mode").
+				WithAllowedValues(ValidUpgradeModes()...)
+		}
+		cur.UpgradeMode = m
+	}
+	if req.UpgradeAutoStage != nil {
+		cur.UpgradeAutoStage = *req.UpgradeAutoStage
+	}
+	if req.UpgradeIdleSeconds != nil {
+		if *req.UpgradeIdleSeconds < 30 || *req.UpgradeIdleSeconds > 3600 {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "upgrade_idle_seconds must be 30..3600").WithField("upgrade_idle_seconds")
+		}
+		cur.UpgradeIdleSeconds = *req.UpgradeIdleSeconds
+	}
+	if req.UpgradeWindowStart != nil {
+		w := strings.TrimSpace(*req.UpgradeWindowStart)
+		if !isValidHHMM(w) {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "upgrade_window_start must be HH:MM").WithField("upgrade_window_start")
+		}
+		cur.UpgradeWindowStart = w
+	}
+	if req.UpgradeWindowEnd != nil {
+		w := strings.TrimSpace(*req.UpgradeWindowEnd)
+		if !isValidHHMM(w) {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "upgrade_window_end must be HH:MM").WithField("upgrade_window_end")
+		}
+		cur.UpgradeWindowEnd = w
+	}
+	if req.UpgradeTimezone != nil {
+		tz := strings.TrimSpace(*req.UpgradeTimezone)
+		if tz == "" {
+			tz = DefaultUpgradeTimezone
+		}
+		if _, tzErr := time.LoadLocation(tz); tzErr != nil {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid upgrade_timezone (must be valid IANA timezone)").WithField("upgrade_timezone")
+		}
+		cur.UpgradeTimezone = tz
+	}
 
 	cur.UpdatedAt = db.FormatUTC(s.now().UTC())
 	if req.DryRun {
@@ -757,7 +895,10 @@ func (s *Service) UpdateServer(ctx context.Context, uuid string, req UpdateServe
 			ipv4 = ?, ipv6 = ?, dial_stack = ?, ssh_port = ?,
 			traffic_limit_bytes = ?, traffic_limit_type = ?, traffic_reset_day = ?,
 			billing_price_micros = ?, billing_currency = ?, billing_cycle_days = ?, billing_expired_at = ?,
-			auto_renewal = ?, updated_at = ?
+			auto_renewal = ?,
+			upgrade_mode = ?, upgrade_auto_stage = ?, upgrade_idle_seconds = ?,
+			upgrade_window_start = ?, upgrade_window_end = ?, upgrade_timezone = ?,
+			updated_at = ?
 		WHERE uuid = ?
 	`,
 		cur.Name, cur.Tags, cur.Weight, cur.Region, cur.RegionOverride,
@@ -765,7 +906,10 @@ func (s *Service) UpdateServer(ctx context.Context, uuid string, req UpdateServe
 		cur.IPv4, cur.IPv6, cur.DialStack, cur.SSHPort,
 		cur.TrafficLimitBytes, cur.TrafficLimitType, cur.TrafficResetDay,
 		cur.BillingPriceMicros, cur.BillingCurrency, cur.BillingCycleDays, expSQL,
-		boolToInt(cur.AutoRenewal), cur.UpdatedAt, uuid,
+		boolToInt(cur.AutoRenewal),
+		cur.UpgradeMode, boolToInt(cur.UpgradeAutoStage), cur.UpgradeIdleSeconds,
+		cur.UpgradeWindowStart, cur.UpgradeWindowEnd, cur.UpgradeTimezone,
+		cur.UpdatedAt, uuid,
 	); err != nil {
 		return nil, fmt.Errorf("update server: %w", err)
 	}
@@ -1229,9 +1373,17 @@ func (s *Service) generateInstallCommandsWithHost(ctx context.Context, uuid stri
 	if prof.Config.IgnoreCert {
 		dockerExtraEnv = " -e LITE_AGENT_INSECURE_TLS=true"
 	}
+	dockerTag := buildinfo.TagVersion(s.PanelVersion())
+	if dockerTag == "" {
+		dockerTag = "v3.0.0"
+	}
 	dockerCmd := fmt.Sprintf(
-		"docker run -d --name %s --restart unless-stopped --user 10001:10001 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --cap-add NET_BIND_SERVICE -e LITE_AGENT_ENDPOINT=%s -e LITE_AGENT_TOKEN=%s%s -v %s:/opt/lite-plus-agent ghcr.io/xiaoyonghaoe/lite-plus-next-agent:v3.0.0",
-		prof.Config.ServiceName, wssEndpoint, token, dockerExtraEnv, prof.Config.InstallDir,
+		"docker run -d --name %s --restart unless-stopped --user 10001:10001 --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --cap-add NET_BIND_SERVICE -e LITE_AGENT_ENDPOINT=%s -e LITE_AGENT_TOKEN=%s%s -v %s:/opt/lite-plus-agent ghcr.io/xiaoyonghaoe/lite-plus-next-agent:%s",
+		prof.Config.ServiceName, wssEndpoint, token, dockerExtraEnv, prof.Config.InstallDir, dockerTag,
+	)
+	upgradeCmd := fmt.Sprintf(
+		"curl %s %s/install-agent.sh | sudo bash -s -- --upgrade --service %s --dir %s",
+		curlFlags, scriptBase, prof.Config.ServiceName, prof.Config.InstallDir,
 	)
 
 	return &InstallCommandsResult{
@@ -1242,6 +1394,7 @@ func (s *Service) generateInstallCommandsWithHost(ctx context.Context, uuid stri
 			"windows": windowsCmd,
 			"docker":  dockerCmd,
 		},
+		UpgradeCommand: upgradeCmd,
 	}, nil
 }
 
@@ -1403,6 +1556,15 @@ func (s *Service) handleUpdateServer(w http.ResponseWriter, r *http.Request) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid JSON request body"))
 		return
+	}
+	// Security boundary: mutating Agent auto-upgrade policy requires an interactive admin session
+	// (preventing ai:operate API tokens from switching nodes to immediate auto-restart mode).
+	if req.UpgradeMode != nil || req.UpgradeAutoStage != nil || req.UpgradeIdleSeconds != nil ||
+		req.UpgradeWindowStart != nil || req.UpgradeWindowEnd != nil || req.UpgradeTimezone != nil {
+		if p, ok := auth.PrincipalFromContext(r.Context()); !ok || p.AuthMethod != "session" {
+			apierr.WriteError(w, apierr.Forbidden(apierr.CodeAuthSessionOnly, "modifying agent upgrade policy requires an interactive admin session"))
+			return
+		}
 	}
 	if strings.EqualFold(r.URL.Query().Get("dry_run"), "true") {
 		req.DryRun = true
@@ -1569,7 +1731,7 @@ type serverScanner interface {
 
 func scanServer(sc serverScanner) (Server, error) {
 	var srv Server
-	var hiddenInt, sshWLInt, autoRenewInt, onlineInt int
+	var hiddenInt, sshWLInt, autoRenewInt, onlineInt, autoStageInt, hasBackupInt int
 	var expSQL, lastSeenSQL, prevExpSQL sql.NullString
 	var capsJSON string
 	err := sc.Scan(
@@ -1579,7 +1741,12 @@ func scanServer(sc serverScanner) (Server, error) {
 		&srv.TrafficLimitBytes, &srv.TrafficLimitType, &srv.TrafficResetDay,
 		&srv.BillingPriceMicros, &srv.BillingCurrency, &srv.BillingCycleDays, &expSQL,
 		&autoRenewInt, &onlineInt, &lastSeenSQL, &prevExpSQL,
-		&capsJSON, &srv.CreatedAt, &srv.UpdatedAt,
+		&capsJSON,
+		&srv.AgentVersion, &srv.UpgradeMode, &autoStageInt, &srv.UpgradeIdleSeconds,
+		&srv.UpgradeWindowStart, &srv.UpgradeWindowEnd, &srv.UpgradeTimezone,
+		&srv.UpgradeStatus, &srv.UpgradeStagedVersion, &srv.UpgradeError,
+		&srv.UpgradeRolledBackVersion, &hasBackupInt,
+		&srv.CreatedAt, &srv.UpdatedAt,
 	)
 	if err != nil {
 		return Server{}, err
@@ -1588,6 +1755,14 @@ func scanServer(sc serverScanner) (Server, error) {
 	srv.SSHWhitelistEnabled = sshWLInt == 1
 	srv.AutoRenewal = autoRenewInt == 1
 	srv.Online = onlineInt == 1
+	srv.UpgradeAutoStage = autoStageInt == 1
+	srv.HasUpgradeBackup = hasBackupInt == 1
+	if srv.UpgradeMode == "" {
+		srv.UpgradeMode = UpgradeModeManual
+	}
+	if srv.UpgradeStatus == "" {
+		srv.UpgradeStatus = "idle"
+	}
 	srv.EffectiveRegion = effectiveRegion(srv.Region, srv.RegionOverride)
 	if expSQL.Valid && expSQL.String != "" {
 		v := expSQL.String
@@ -1662,7 +1837,22 @@ func (s *Service) enrichServersWithTelemetry(ctx context.Context, servers []Serv
 				srv.TCPConns = m.TCPConns
 				srv.UDPConns = m.UDPConns
 				srv.Processes = m.Processes
-				srv.AgentVersion = m.AgentVersion
+				if m.AgentVersion != "" {
+					srv.AgentVersion = m.AgentVersion
+				}
+				srv.ActiveProxyConns = m.ActiveProxyConns
+				srv.IdleSeconds = m.IdleSeconds
+				if m.UpgradeState != "" {
+					srv.HasUpgradeBackup = m.HasUpgradeBackup
+					// Never let a post-failure/post-rollback idle heartbeat mask an unacknowledged DB rolled_back/failed state.
+					if !((srv.UpgradeStatus == "rolled_back" || srv.UpgradeStatus == "failed") && m.UpgradeState == "idle") {
+						srv.UpgradeStatus = m.UpgradeState
+						srv.UpgradeStagedVersion = m.StagedVersion
+						if m.UpgradeError != "" || m.UpgradeState == "idle" {
+							srv.UpgradeError = m.UpgradeError
+						}
+					}
+				}
 				tsStr := db.FormatUTC(nt.latest.Timestamp)
 				if srv.LastSeenAt == nil || tsStr > *srv.LastSeenAt {
 					srv.LastSeenAt = &tsStr
@@ -1692,6 +1882,12 @@ func (s *Service) enrichServersWithTelemetry(ctx context.Context, servers []Serv
 			}
 		}
 		s.mu.RUnlock()
+
+		// Populate panel version & upgrade availability flag (requires valid SemVer on both sides).
+		srv.PanelVersion = s.PanelVersion()
+		srv.UpgradeAvailable = buildinfo.IsValidSemVer(srv.AgentVersion) &&
+			buildinfo.IsValidSemVer(srv.PanelVersion) &&
+			buildinfo.CompareVersions(srv.AgentVersion, srv.PanelVersion) < 0
 
 		// Populate reset time/tz from deployment profile and compute current billing-cycle effective used bytes.
 		_, resetTime, resetTZ := s.getServerResetScheduleFull(ctx, srv.UUID)

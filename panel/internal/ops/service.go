@@ -21,6 +21,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/ws"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -76,6 +77,18 @@ type Service struct {
 	lastProbeHist      time.Time
 	lastProbeMetaH     string
 	panelShutdown      bool
+
+	// Panel-driven non-root Agent auto-upgrade state & release proxy cache
+	panelVersionFn       func() string
+	upgradeHTTPClient    *http.Client
+	upgradeCustomClient  bool
+	upgradeReleaseRepo   string
+	upgradeMu            sync.Mutex
+	releaseChecksums     map[string]cachedChecksums
+	assetDownloadLocks   map[string]*refMutex
+	serverUpgradeLocks   map[string]*sync.Mutex
+	upgradeNotifyDedup   map[string]time.Time
+	upgradeRetryBackoff  map[string]upgradeBackoffEntry
 }
 
 // Option customizes ops.Service.
@@ -95,6 +108,26 @@ func WithKVClient(kv KVClient) Option {
 	return func(s *Service) {
 		if kv != nil {
 			s.kv = kv
+		}
+	}
+}
+
+// WithPanelVersion overrides the target panel version used for agent auto-upgrade comparisons.
+func WithPanelVersion(v string) Option {
+	return func(s *Service) {
+		if strings.TrimSpace(v) != "" {
+			ver := strings.TrimSpace(v)
+			s.panelVersionFn = func() string { return ver }
+		}
+	}
+}
+
+// WithUpgradeHTTPClient overrides the HTTP client used to fetch GitHub Releases checksums & agent binaries.
+func WithUpgradeHTTPClient(c *http.Client) Option {
+	return func(s *Service) {
+		if c != nil {
+			s.upgradeHTTPClient = c
+			s.upgradeCustomClient = true
 		}
 	}
 }
@@ -230,8 +263,16 @@ func NewService(
 		lastProbeAt:        make(map[string]time.Time),
 		lastPruneAt:        make(map[string]time.Time),
 		sshDedup:           make(map[string]time.Time),
-		pendingGroupLeaves: make(map[string]map[string]int64),
-		activity:           NewActivityTracker(hub, defaultAdminActiveWindow),
+		pendingGroupLeaves:  make(map[string]map[string]int64),
+		activity:            NewActivityTracker(hub, defaultAdminActiveWindow),
+		panelVersionFn:      api.EffectiveVersion,
+		upgradeHTTPClient:   netguard.NewSafeHTTPSClient(120*time.Second, nil),
+		upgradeReleaseRepo:  defaultAgentReleaseRepo,
+		releaseChecksums:    make(map[string]cachedChecksums),
+		assetDownloadLocks:  make(map[string]*refMutex),
+		serverUpgradeLocks:  make(map[string]*sync.Mutex),
+		upgradeNotifyDedup:  make(map[string]time.Time),
+		upgradeRetryBackoff: make(map[string]upgradeBackoffEntry),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -303,6 +344,8 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	mux.HandleFunc("GET /install-agent.sh", s.handleInstallAgentLinuxScript)
 	mux.HandleFunc("GET /install-agent-macos.sh", s.handleInstallAgentMacOSScript)
 	mux.HandleFunc("GET /install-agent.ps1", s.handleInstallAgentWindowsScript)
+	// Agent-authenticated release binary proxy cache (allows firewalled VPS nodes to download via Panel)
+	mux.HandleFunc("GET /api/agent/releases/{version}/{asset}", s.handleAgentReleaseProxyDownload)
 
 	// Dashboard summary
 	mux.Handle("GET /api/v1/dashboard/summary", readScoped(s.handleDashboardSummary))
@@ -316,6 +359,10 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	mux.Handle("PUT /api/v1/servers/{uuid}", operateScoped(s.handleUpdateServer))
 	mux.Handle("DELETE /api/v1/servers/{uuid}", sessionOnly(s.handleDeleteServer))
 	mux.Handle("POST /api/v1/servers/{uuid}/rotate-token", sessionOnly(s.handleRotateServerToken))
+	mux.Handle("POST /api/v1/servers/{uuid}/upgrade", sessionOnly(s.handleTriggerServerUpgrade))
+	mux.Handle("GET /api/v1/servers/{uuid}/upgrade-history", readScoped(s.handleListServerUpgradeHistory))
+	mux.Handle("POST /api/v1/servers/upgrade-batch", sessionOnly(s.handleBatchUpgradeServers))
+	mux.Handle("POST /api/v1/servers/upgrade-cache/clear", sessionOnly(s.handleClearUpgradeCache))
 
 	// Deployment profile & 4-platform install commands
 	mux.Handle("GET /api/v1/servers/{uuid}/deployment", readScoped(s.handleGetDeployment))

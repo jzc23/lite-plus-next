@@ -72,6 +72,11 @@ type nodeTelemetry struct {
 	lastIPv6           string
 	lastRegion         string
 	lastCapsJSON       string
+	lastAgentVersion   string
+	lastUpgradeStatus  string
+	lastStagedVersion  string
+	lastUpgradeError   string
+	lastHasBackup      bool
 	lastOnline         bool
 }
 
@@ -123,6 +128,11 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 			(payload.PublicIPv6 != "" && payload.PublicIPv6 != prevNT.lastIPv6) ||
 			(payload.Region != "" && payload.Region != prevNT.lastRegion) ||
 			(capsBytes != "{}" && capsBytes != prevNT.lastCapsJSON) ||
+			(payload.AgentVersion != "" && payload.AgentVersion != prevNT.lastAgentVersion) ||
+			(payload.UpgradeState != "" && payload.UpgradeState != prevNT.lastUpgradeStatus) ||
+			(payload.StagedVersion != prevNT.lastStagedVersion) ||
+			(payload.UpgradeError != prevNT.lastUpgradeError) ||
+			(payload.UpgradeState != "" && payload.HasUpgradeBackup != prevNT.lastHasBackup) ||
 			!prevNT.lastOnline {
 			metaChanged = true
 		}
@@ -167,12 +177,33 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 				ipv6 = CASE WHEN ? != '' THEN ? ELSE ipv6 END,
 				region = CASE WHEN ? != '' THEN ? ELSE region END,
 				capabilities_json = CASE WHEN ? != '{}' THEN ? ELSE capabilities_json END,
+				agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
+				upgrade_status = CASE
+					WHEN ? != '' AND NOT (upgrade_status IN ('rolled_back', 'failed') AND ? = 'idle') THEN ?
+					ELSE upgrade_status
+				END,
+				upgrade_staged_version = CASE
+					WHEN ? != '' AND NOT (upgrade_status IN ('rolled_back', 'failed') AND ? = 'idle') THEN ?
+					ELSE upgrade_staged_version
+				END,
+				upgrade_error = CASE
+					WHEN ? != '' THEN ?
+					WHEN ? = 'idle' AND upgrade_status NOT IN ('rolled_back', 'failed') THEN ''
+					ELSE upgrade_error
+				END,
+				has_upgrade_backup = CASE WHEN ? != '' THEN ? ELSE has_upgrade_backup END,
 				online = 1,
 				last_seen_at = ?,
 				updated_at = ?
 			WHERE uuid = ?
 		`, payload.PublicIPv4, payload.PublicIPv4, payload.PublicIPv6, payload.PublicIPv6,
-			detectedRegion, detectedRegion, capsBytes, capsBytes, nowStr, nowStr, nodeUUID)
+			detectedRegion, detectedRegion, capsBytes, capsBytes,
+			payload.AgentVersion, payload.AgentVersion,
+			payload.UpgradeState, payload.UpgradeState, payload.UpgradeState,
+			payload.UpgradeState, payload.UpgradeState, payload.StagedVersion,
+			payload.UpgradeError, payload.UpgradeError, payload.UpgradeState,
+			payload.UpgradeState, boolToInt(payload.HasUpgradeBackup),
+			nowStr, nowStr, nodeUUID)
 	}
 	if ipChanged {
 		s.mu.RLock()
@@ -253,6 +284,15 @@ func (s *Service) HandleMetricsSystem(ctx context.Context, nodeUUID string, fram
 		}
 		if capsBytes != "{}" {
 			nt.lastCapsJSON = capsBytes
+		}
+		if payload.AgentVersion != "" {
+			nt.lastAgentVersion = payload.AgentVersion
+		}
+		if payload.UpgradeState != "" {
+			nt.lastUpgradeStatus = payload.UpgradeState
+			nt.lastStagedVersion = payload.StagedVersion
+			nt.lastUpgradeError = payload.UpgradeError
+			nt.lastHasBackup = payload.HasUpgradeBackup
 		}
 	}
 	sample := MetricSample{Timestamp: now, Metrics: payload}
@@ -372,15 +412,78 @@ func (s *Service) HandleEventNotify(ctx context.Context, nodeUUID string, frame 
 				_, _ = s.BroadcastGroupBan(ctx, groupID, nodeUUID, ip, durSec, ev.Message)
 			}
 		}
+	case wsproto.EventAgentUpgradeResult:
+		s.handleAgentUpgradeResultEvent(ctx, nodeUUID, ev)
 	}
 
 	s.recordAudit(nil, "agent.event."+ev.Kind, "server", nodeUUID, audit.StatusOK, map[string]any{
-		"message": ev.Message,
+		"message": truncateString(ev.Message, 512),
 		"ipv4":    ev.PublicIP4,
 		"ipv6":    ev.PublicIP6,
-		"meta":    ev.Meta,
+		"meta":    sanitizeEventMeta(ev.Meta),
 	})
 	return nil, nil
+}
+
+func truncateString(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func isSensitiveMetaKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, needle := range []string{"token", "secret", "password", "authorization", "private_key", "apikey", "api_key"} {
+		if strings.Contains(k, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeEventMeta(meta map[string]any) map[string]any {
+	if len(meta) == 0 {
+		return nil
+	}
+	out := make(map[string]any, min(len(meta), 16))
+	count := 0
+	for k, v := range meta {
+		if count >= 16 {
+			break
+		}
+		key := truncateString(strings.TrimSpace(k), 64)
+		if key == "" {
+			continue
+		}
+		if isSensitiveMetaKey(key) {
+			out[key] = "[REDACTED]"
+			count++
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			out[key] = truncateString(val, 512)
+		case float64, bool, int, int64:
+			out[key] = val
+		default:
+			out[key] = truncateString(strings.TrimSpace(string(mustJSONBytes(val))), 256)
+		}
+		count++
+	}
+	return out
+}
+
+func mustJSONBytes(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // HandleNodeStateChange hooks into ws.Hub.OnNodeState for offline/online grace alerts, auto-renewal on connect, and CF probe sync.

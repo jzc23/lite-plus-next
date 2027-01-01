@@ -46,11 +46,11 @@ And attach WSS handlers via `deps.Hub.RegisterHandler(frameType, handler)` and `
 - **Endpoint**: `wss://<panel>/api/agent/ws` (`Authorization: Bearer <agent_token>` + 24h rotation grace + optional `CF-Access-Client-Id`/`Secret`).
 - **Envelope**: `{ "type", "request_id", "seq", "ts", "payload", "error" }`.
 - **Locked Namespaces**:
-  - Upstream Events & Ack: `metrics.system` (`interval_mode: "fast"|"idle"` + 21 metrics), `metrics.usage` (with `batch_id`, Top-30 root domains, online IPs), `metrics.usage.ack` (`ack(batch_id)`), `event.notify` (`public_ip_changed`, `firewall_tampered`, `cert_reloaded`, `protection_hit`).
+  - Upstream Events & Ack: `metrics.system` (`interval_mode: "fast"|"idle"` + 21 metrics + optional `active_proxy_conns`/`idle_seconds`/`upgrade_state`/`staged_version`/`upgrade_error`/`has_upgrade_backup`), `metrics.usage` (with `batch_id`, Top-30 root domains, online IPs), `metrics.usage.ack` (`ack(batch_id)`), `event.notify` (`public_ip_changed`, `firewall_tampered`, `cert_reloaded`, `protection_hit`, `agent_upgrade_result`).
   - Proxy & Decoy RPCs: `proxy.config.apply` (explicit plaintext `auth_user`/`uuid`/`password`, **zero Agent derivation**), `proxy.cert.apply`, `proxy.cert.csr`, `proxy.user.revoke`, `proxy.user.sync_quota`, `proxy.user.clear_ips`.
   - Instant Diagnostics: `proxy.outbound.probe` (8 standard `error_category` values + `tcp_rtt_ms`/`http_rtt_ms`/`egress_ip`), `proxy.reality.probe`, `net.ping`, `net.traceroute`.
   - Firewall & Protection: `firewall.apply`, `firewall.snapshot`, `firewall.ssh_temp`, `protection.apply`, `protection.ban`, `protection.group_snapshot`.
-  - Agent Config: `agent.config.apply`.
+  - Agent Config & Self-Upgrade: `agent.config.apply`, `agent.upgrade.stage`, `agent.upgrade.apply`, `agent.upgrade.cancel`, `agent.upgrade.rollback` (`capabilities.self_upgrade`).
 - **Queue & Dedup Guarantees**:
   - 4-tier `PriorityQueue` (`Critical > High > Normal > Low`); full-state snapshots coalesce by frame type; `metrics.system` drops stale samples under backpressure.
   - 512-slot `RequestDedupRing` on Agent (`DefaultDedupRingSize = 512`).
@@ -90,7 +90,7 @@ And attach WSS handlers via `deps.Hub.RegisterHandler(frameType, handler)` and `
 - Phase 3: `/api/v1/ai` (MCP Streamable HTTP / SSE)
 
 ### Auth Scope Matrix
-- `session` (HttpOnly Cookie): Full interactive privileges; required for password/2FA/Passkey/token/firewall mutations.
+- `session` (HttpOnly Cookie): Full interactive privileges; required for password/2FA/Passkey/token/firewall/agent-upgrade-policy & upgrade-trigger mutations.
 - `ai:read`: Read-only queries, diagnostics, outbound probes, route testing, audit log reads.
 - `ai:operate`: `ai:read` + proxy/route/user-grant mutations; **forbidden** on server delete, admin auth/2FA, token management, plaintext private key reads, full backups.
 - `ai:admin`: Explicit elevated AI operations (still forbidden on `RequireSessionOnly` endpoints).
