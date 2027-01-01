@@ -666,7 +666,9 @@ func buildInMemoryOutboundDialer(proto string, ob wsproto.ProxyOutboundSpec, tim
 		}, nil, nil
 
 	case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls":
-		if proxy.IsXrayOnlyOutbound(ob) {
+		isReality := strings.EqualFold(strVal(ob.Settings, "security"), "reality") ||
+			strVal(ob.Settings, "reality_public_key") != ""
+		if proxy.IsXrayOnlyOutbound(ob) || ((proto == "vless" || proto == "trojan") && isReality) {
 			return buildXrayInMemoryDialer(proto, ob)
 		}
 		return buildSingBoxInMemoryDialer(proto, ob)

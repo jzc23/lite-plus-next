@@ -2045,6 +2045,9 @@ func compileXrayOutboundStreamSettings(ob wsproto.ProxyOutboundSpec, forceTLS bo
 		ss["security"] = "tls"
 		ss["tlsSettings"] = tlsCfg
 	case "reality":
+		if parts := splitCSV(sni); len(parts) > 0 {
+			sni = parts[0]
+		}
 		if sni == "" {
 			sni = ob.Address
 		}
@@ -2052,12 +2055,16 @@ func compileXrayOutboundStreamSettings(ob wsproto.ProxyOutboundSpec, forceTLS bo
 		if fp == "" {
 			fp = "chrome"
 		}
+		shortID := strSetting(ob.Settings, "reality_short_id")
+		if parts := splitCSV(shortID); len(parts) > 0 {
+			shortID = parts[0]
+		}
 		ss["security"] = "reality"
 		ss["realitySettings"] = map[string]any{
 			"serverName":  sni,
 			"fingerprint": fp,
 			"publicKey":   pubKey,
-			"shortId":     strSetting(ob.Settings, "reality_short_id"),
+			"shortId":     shortID,
 		}
 	default:
 		ss["security"] = "none"
