@@ -6,8 +6,10 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  Copy,
   Eye,
   GitCompareArrows,
+  Loader2,
   MessageCircle,
   MessageSquare,
   Plus,
@@ -19,9 +21,10 @@ import {
   ServerOff,
   ShieldAlert,
   SlidersHorizontal,
+  Square,
   Trash2,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -37,15 +40,19 @@ import { AppSelect } from '@/components/ui/select';
 import { SegmentedTabs } from '@/components/ui/tabs';
 import {
   useAlertEvents,
+  useClearQQBotDiscoverMutation,
   useDeleteNotifyNodeSilenceMutation,
   useNotifyConfig,
   useNotifyNodeSilences,
   useQQBotConfig,
+  useQQBotDiscoverStatus,
   useSaveNotifyConfigMutation,
   useSaveQQBotConfigMutation,
   useSaveServerChanConfigMutation,
   useServerChanConfig,
   useServers,
+  useStartQQBotDiscoverMutation,
+  useStopQQBotDiscoverMutation,
   useTelegramPreview,
   useTestQQBotNotifyMutation,
   useTestServerChanNotifyMutation,
@@ -56,6 +63,7 @@ import type {
   NotifyQQBotConfig,
   NotifyServerChanConfig,
   NotifyTelegramConfig,
+  QQBotDiscoveredTarget,
 } from '../api/types';
 import { EmptyState, FeedbackBanner, LoadingBar, PageTabs } from '../components/ui/Feedback';
 import { Pill } from '../components/ui/Pill';
@@ -272,6 +280,9 @@ export function NotifyPage() {
   const testScMutation = useTestServerChanNotifyMutation();
   const saveQqMutation = useSaveQQBotConfigMutation();
   const testQqMutation = useTestQQBotNotifyMutation();
+  const startQqDiscoverMutation = useStartQQBotDiscoverMutation();
+  const stopQqDiscoverMutation = useStopQQBotDiscoverMutation();
+  const clearQqDiscoverMutation = useClearQQBotDiscoverMutation();
   const upsertSilenceMutation = useUpsertNotifyNodeSilenceMutation();
   const deleteSilenceMutation = useDeleteNotifyNodeSilenceMutation();
 
@@ -292,6 +303,20 @@ export function NotifyPage() {
   const [qqDraft, setQqDraft] = useState<NotifyQQBotConfig | null>(null);
   const [newQqSecret, setNewQqSecret] = useState('');
   const [showQqAdvanced, setShowQqAdvanced] = useState(false);
+  const [qqDiscoverPanelOpen, setQqDiscoverPanelOpen] = useState(false);
+  const [qqDiscoverReplyInQQ, setQqDiscoverReplyInQQ] = useState(true);
+  const [qqCopiedKey, setQqCopiedKey] = useState<string | null>(null);
+  const [qqDiscoverStartError, setQqDiscoverStartError] = useState<string | null>(null);
+  const [qqNowTs, setQqNowTs] = useState(() => Date.now());
+  const qqCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (qqCopyTimerRef.current !== null) {
+        window.clearTimeout(qqCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   // Inline confirmation state for revoking/clearing stored credentials (no native confirm)
   const [confirmClearChannel, setConfirmClearChannel] = useState<ChannelTab | null>(null);
@@ -375,11 +400,46 @@ export function NotifyPage() {
       scCfg.noip,
   );
 
-  const qqHasCredentials = Boolean(
+  const qqHasAuthCredentials = Boolean(
     (qqCfg.app_id ?? '').trim() &&
-      (newQqSecret.trim() || (qqCfg.has_client_secret && !qqCfg.credential_error)) &&
-      (qqCfg.target_id ?? '').trim(),
+      (newQqSecret.trim() || (qqCfg.has_client_secret && !qqCfg.credential_error)),
   );
+  const qqHasCredentials = Boolean(qqHasAuthCredentials && (qqCfg.target_id ?? '').trim());
+  const qqDiscoverQuery = useQQBotDiscoverStatus(channelTab === 'qqbot');
+  const qqDiscover = qqDiscoverQuery.data;
+  const qqDiscoverActive =
+    qqDiscover?.state === 'connecting' || qqDiscover?.state === 'listening';
+
+  // Auto-reopen the discovery panel when returning/refreshing while a server session is still active.
+  useEffect(() => {
+    if (channelTab === 'qqbot' && qqDiscoverActive) {
+      setQqDiscoverPanelOpen(true);
+    }
+  }, [channelTab, qqDiscoverActive]);
+
+  const qqIntentScopeNotice = useMemo(() => {
+    const mask = qqDiscover?.active_intents;
+    if (!mask) return null;
+    const hasC2CGroup = (mask & (1 << 25)) !== 0;
+    const hasGuild = (mask & (1 << 30)) !== 0;
+    if (hasC2CGroup && !hasGuild) return '当前机器人仅订阅单聊 / 群聊事件（未开通频道权限）';
+    if (!hasC2CGroup && hasGuild) return '当前机器人仅订阅频道子频道事件（未开通单聊/群聊权限）';
+    return null;
+  }, [qqDiscover?.active_intents]);
+
+  useEffect(() => {
+    if (!qqDiscoverActive || !qqDiscoverPanelOpen) return;
+    setQqNowTs(Date.now());
+    const timer = window.setInterval(() => setQqNowTs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [qqDiscoverActive, qqDiscoverPanelOpen]);
+
+  const qqDiscoverRemainingSec = useMemo(() => {
+    if (!qqDiscoverActive || !qqDiscover?.expires_at) return null;
+    const ms = Date.parse(qqDiscover.expires_at) - qqNowTs;
+    if (!Number.isFinite(ms)) return null;
+    return Math.max(0, Math.ceil(ms / 1000));
+  }, [qqDiscoverActive, qqDiscover?.expires_at, qqNowTs]);
   const qqHasUnsaved = Boolean(qqDraft !== null || newQqSecret.trim() !== '');
   const qqIsCustomEndpoint =
     (Boolean((qqCfg.api_base_url ?? '').trim()) &&
@@ -749,6 +809,106 @@ export function NotifyPage() {
     }
   };
 
+  const handleStartQQBotDiscover = async () => {
+    setErrorState(null);
+    setNotice(null);
+    setInlineFeedback(null);
+    setQqDiscoverStartError(null);
+    setQqDiscoverPanelOpen(true);
+    const appId = (qqCfg.app_id ?? '').trim();
+    const sec = newQqSecret.trim();
+    try {
+      await startQqDiscoverMutation.mutateAsync({
+        ...(appId ? { app_id: appId } : {}),
+        ...(sec ? { client_secret: sec } : {}),
+        target_type: qqCfg.target_type,
+        api_base_url: (qqCfg.api_base_url ?? '').trim(),
+        token_url: (qqCfg.token_url ?? '').trim(),
+        reply_in_qq: qqDiscoverReplyInQQ,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '启动监听失败，请检查配置后重试';
+      setQqDiscoverStartError(msg);
+      setErrorState(err);
+    }
+  };
+
+  const handleStopQQBotDiscover = async () => {
+    setQqDiscoverStartError(null);
+    try {
+      await stopQqDiscoverMutation.mutateAsync();
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleClearQQBotDiscover = async () => {
+    setQqDiscoverStartError(null);
+    try {
+      await clearQqDiscoverMutation.mutateAsync();
+      setQqDiscoverPanelOpen(false);
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleApplyDiscoveredTarget = (item: QQBotDiscoveredTarget) => {
+    updateQqCfg({
+      target_type: item.target_type,
+      target_id: item.target_id,
+    });
+    if (qqDiscoverActive) {
+      void stopQqDiscoverMutation.mutateAsync().catch(() => undefined);
+    }
+    const label = QQ_TARGET_META[item.target_type]?.label ?? item.target_type;
+    setInlineFeedback(`✓ 已填入 ${label}，请保存`);
+  };
+
+  const handleCopyDiscoveredId = async (itemKey: string, targetId: string) => {
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(targetId);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      // Fallback for non-HTTPS origins where navigator.clipboard is unavailable.
+      const ta = document.createElement('textarea');
+      try {
+        ta.value = targetId;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, targetId.length);
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      } finally {
+        ta.remove();
+      }
+    }
+    if (!copied) {
+      setErrorState(new Error('复制失败（请手动选中 ID 复制）'));
+      return;
+    }
+    setQqCopiedKey(itemKey);
+    setInlineFeedback('✓ 已复制目标 ID');
+    if (qqCopyTimerRef.current !== null) {
+      window.clearTimeout(qqCopyTimerRef.current);
+    }
+    qqCopyTimerRef.current = window.setTimeout(() => {
+      setQqCopiedKey((prev) => (prev === itemKey ? null : prev));
+      qqCopyTimerRef.current = null;
+    }, 2000);
+  };
+
   const handleDiscardActiveDraft = () => {
     setInlineFeedback(null);
     setConfirmClearChannel(null);
@@ -814,10 +974,10 @@ export function NotifyPage() {
 
   const activeChannelSubtitle =
     channelTab === 'telegram'
-      ? 'Token 经 AES-256-GCM 加密存库 · 支持快捷按钮与运维指令'
+      ? 'Token 加密存库 · 支持快捷按钮与运维指令'
       : channelTab === 'serverchan'
-        ? 'SendKey 加密存库 · 自动识别 Max / SC3 / Turbo 官方接口'
-        : 'AppSecret 加密存库 · 自动缓存 OAuth2 AccessToken (QQBot)';
+        ? 'SendKey 加密存库 · 自动识别 Max / SC3 / Turbo'
+        : 'AppSecret 加密存库 · 自动缓存 Token';
 
   return (
     <section className="space-y-4 text-xs">
@@ -904,10 +1064,11 @@ export function NotifyPage() {
 
       {tab === 'config' && !isConfigInitialLoading && (
         <div className="space-y-4">
-          {/* Row 1: Channel Credentials (Left 5) + 4 Core Event Rules (Right 7), items-start avoids stretching */}
+          {/* Stacked 2-column grid (Left 5: Channel + Silence, Right 7: Rules + Preview) stays balanced when discovery expands */}
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-            {/* Left 5 Cols: Multi-Channel Credentials Card */}
-            <Card className="xl:col-span-5 flex flex-col overflow-hidden">
+            {/* Left 5 Cols: Multi-Channel Credentials + Global Silence Control */}
+            <div className="xl:col-span-5 flex flex-col gap-4 min-w-0">
+            <Card className="flex flex-col overflow-hidden">
               <div className="px-4 py-3.5 border-b border-border space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -921,10 +1082,10 @@ export function NotifyPage() {
                       )}
                     </span>
                     <div className="min-w-0">
-                      <div className="font-semibold text-foreground truncate">
+                      <div className="font-semibold text-foreground leading-snug">
                         {activeChannelTitle}
                       </div>
-                      <div className="text-[11px] text-muted-foreground truncate">
+                      <div className="text-[11px] text-muted-foreground leading-snug">
                         {activeChannelSubtitle}
                       </div>
                     </div>
@@ -1580,7 +1741,52 @@ export function NotifyPage() {
 
                     {/* Full-width Target ID so 32-char OpenIDs are never truncated */}
                     <div className="space-y-1.5">
-                      <Label className="text-foreground">{qqTargetMeta.idLabel}</Label>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Label className="text-foreground">{qqTargetMeta.idLabel}</Label>
+                        <button
+                          type="button"
+                          title={
+                            !qqHasAuthCredentials
+                              ? '请先填写 AppID 与 ClientSecret（无需先保存）'
+                              : undefined
+                          }
+                          disabled={
+                            !qqHasAuthCredentials ||
+                            startQqDiscoverMutation.isPending ||
+                            stopQqDiscoverMutation.isPending
+                          }
+                          onClick={() => {
+                            if (qqDiscoverActive) {
+                              void handleStopQQBotDiscover();
+                            } else {
+                              void handleStartQQBotDiscover();
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-50 disabled:no-underline disabled:cursor-not-allowed"
+                        >
+                          {qqDiscoverActive ? (
+                            <>
+                              <Square className="h-3 w-3 fill-current" />
+                              <span>
+                                停止监听
+                                {qqDiscoverRemainingSec !== null
+                                  ? ` (${qqDiscoverRemainingSec}s)`
+                                  : ''}
+                              </span>
+                            </>
+                          ) : startQqDiscoverMutation.isPending ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                              <span>连接网关中...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Radio className="h-3 w-3" />
+                              <span>自动获取聊天 ID</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
                       <Input
                         type="text"
                         value={qqCfg.target_id ?? ''}
@@ -1588,6 +1794,245 @@ export function NotifyPage() {
                         placeholder={qqTargetMeta.placeholder}
                         className="font-mono"
                       />
+
+                      {qqDiscoverPanelOpen && (
+                        <div className="rounded-xl border border-primary/25 bg-primary/[0.03] p-3 space-y-2.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div
+                              className="flex items-center gap-1.5 font-medium text-foreground"
+                              role="status"
+                              aria-live="polite"
+                            >
+                              {startQqDiscoverMutation.isPending || qqDiscoverActive ? (
+                                <Loader2 className="h-3.5 w-3.5 text-primary animate-spin shrink-0" />
+                              ) : qqDiscoverStartError ||
+                                qqDiscoverQuery.isError ||
+                                qqDiscover?.state === 'error' ? (
+                                <AlertTriangle className="h-3.5 w-3.5 text-destructive shrink-0" />
+                              ) : (
+                                <Radio className="h-3.5 w-3.5 text-primary shrink-0" />
+                              )}
+                              <span>
+                                {startQqDiscoverMutation.isPending ||
+                                qqDiscover?.state === 'connecting'
+                                  ? '正在连接 QQ 机器人 WebSocket 网关...'
+                                  : qqDiscoverStartError
+                                    ? '启动监听失败'
+                                    : qqDiscoverQuery.isError
+                                      ? '获取监听状态失败'
+                                      : qqDiscover?.state === 'listening'
+                                        ? `监听中${qqDiscover.bot_name ? `（${qqDiscover.bot_name}）` : ''}，等待接收消息`
+                                        : qqDiscover?.state === 'error'
+                                          ? '监听失败'
+                                          : qqDiscover?.targets?.length
+                                            ? `已捕获 ${qqDiscover.targets.length} 个聊天目标`
+                                            : qqDiscover?.state === 'completed'
+                                              ? '监听已结束'
+                                              : '尚未开始监听'}
+                              </span>
+                              {qqDiscoverRemainingSec !== null && (
+                                <span className="font-mono tabular-nums text-muted-foreground">
+                                  {qqDiscoverRemainingSec}s
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {qqDiscoverQuery.isError && (
+                                <button
+                                  type="button"
+                                  onClick={() => void qqDiscoverQuery.refetch()}
+                                  className="text-primary hover:underline font-medium"
+                                >
+                                  重试查询状态
+                                </button>
+                              )}
+                              {!qqDiscoverActive && (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    !qqHasAuthCredentials || startQqDiscoverMutation.isPending
+                                  }
+                                  onClick={() => void handleStartQQBotDiscover()}
+                                  className="text-primary hover:underline font-medium disabled:opacity-50"
+                                >
+                                  重新监听
+                                </button>
+                              )}
+                              {!qqDiscoverActive &&
+                                qqDiscover &&
+                                qqDiscover.targets.length > 0 && (
+                                  <button
+                                    type="button"
+                                    disabled={clearQqDiscoverMutation.isPending}
+                                    onClick={() => void handleClearQQBotDiscover()}
+                                    className="text-muted-foreground hover:text-destructive"
+                                  >
+                                    清空结果
+                                  </button>
+                                )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (qqDiscoverActive) {
+                                    void handleStopQQBotDiscover();
+                                  }
+                                  setQqDiscoverStartError(null);
+                                  setQqDiscoverPanelOpen(false);
+                                }}
+                                className="text-muted-foreground hover:text-foreground"
+                              >
+                                收起
+                              </button>
+                            </div>
+                          </div>
+
+                          <label className="inline-flex items-center gap-1.5 text-muted-foreground cursor-pointer has-[:disabled]:cursor-not-allowed select-none">
+                            <input
+                              type="checkbox"
+                              checked={qqDiscoverReplyInQQ}
+                              disabled={qqDiscoverActive || startQqDiscoverMutation.isPending}
+                              onChange={(e) => setQqDiscoverReplyInQQ(e.target.checked)}
+                              className="rounded border-border accent-primary"
+                            />
+                            <span>收到消息时在 QQ 内同步回复获取到的 ID（被动回复，不占主动额度）</span>
+                          </label>
+
+                          {qqIntentScopeNotice && (
+                            <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-1.5 text-amber-700 dark:text-amber-300 leading-relaxed">
+                              {qqIntentScopeNotice}
+                            </div>
+                          )}
+
+                          {qqDiscoverActive && (
+                            <div className="rounded-lg bg-background/70 border border-border/70 px-2.5 py-2 text-muted-foreground leading-relaxed">
+                              {qqDiscover?.active_intents === 1 << 30 ? (
+                                <>
+                                  请打开目标 <strong>QQ 频道子频道</strong>，发送{' '}
+                                  <code className="text-foreground">@机器人 你好</code>{' '}
+                                  ，此处将自动显示 <code>channel_id</code>。
+                                </>
+                              ) : qqDiscover?.active_intents === 1 << 25 ? (
+                                qqCfg.target_type === 'group' ? (
+                                  <>
+                                    请打开目标 <strong>QQ 群聊</strong>，发送{' '}
+                                    <code className="text-foreground">@机器人 你好</code>{' '}
+                                    （或将机器人拉入群聊），此处将自动显示 <code>group_openid</code>。
+                                  </>
+                                ) : (
+                                  <>
+                                    请打开 QQ 给该机器人<strong>私聊发送任意消息</strong>{' '}
+                                    （如「测试」），此处将自动显示 <code>user_openid</code>。
+                                  </>
+                                )
+                              ) : qqCfg.target_type === 'group' ? (
+                                <>
+                                  请打开目标 <strong>QQ 群聊</strong>，发送{' '}
+                                  <code className="text-foreground">@机器人 你好</code>{' '}
+                                  （或将机器人拉入群聊），此处将自动显示 <code>group_openid</code>。
+                                </>
+                              ) : qqCfg.target_type === 'channel' ? (
+                                <>
+                                  请打开目标 <strong>QQ 频道子频道</strong>，发送{' '}
+                                  <code className="text-foreground">@机器人 你好</code>{' '}
+                                  ，此处将自动显示 <code>channel_id</code>。
+                                </>
+                              ) : (
+                                <>
+                                  请打开 QQ 给该机器人<strong>私聊发送任意消息</strong>{' '}
+                                  （如「测试」），此处将自动显示 <code>user_openid</code>。
+                                </>
+                              )}
+                            </div>
+                          )}
+
+                          {(qqDiscoverStartError ||
+                            (qqDiscoverQuery.isError && qqDiscoverQuery.error instanceof Error) ||
+                            (qqDiscover?.state === 'error' && qqDiscover.error)) && (
+                            <div
+                              role="alert"
+                              className="rounded-lg bg-destructive/10 border border-destructive/25 px-2.5 py-2 text-destructive leading-relaxed break-words"
+                            >
+                              {qqDiscoverStartError ||
+                                (qqDiscoverQuery.isError && qqDiscoverQuery.error instanceof Error
+                                  ? `状态轮询失败：${qqDiscoverQuery.error.message}（请点击「重试查询状态」恢复）`
+                                  : qqDiscover?.error)}
+                            </div>
+                          )}
+
+                          {qqDiscover && qqDiscover.targets.length > 0 && (
+                            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                              {qqDiscover.targets.map((item) => {
+                                const itemKey = `${item.target_type}:${item.target_id}`;
+                                const typeLabel =
+                                  QQ_TARGET_META[item.target_type]?.label ?? item.target_type;
+                                const isSelected =
+                                  qqCfg.target_type === item.target_type &&
+                                  (qqCfg.target_id ?? '').trim() === item.target_id;
+                                return (
+                                  <div
+                                    key={itemKey}
+                                    className="rounded-lg bg-card border border-border/80 px-2.5 py-2 flex flex-col gap-1.5"
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <Pill variant="primary" className="text-[10px] shrink-0">
+                                          {typeLabel}
+                                        </Pill>
+                                        {item.replied && (
+                                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400 shrink-0">
+                                            已在 QQ 回复
+                                          </span>
+                                        )}
+                                      </div>
+                                      <span className="text-[10px] text-muted-foreground font-mono shrink-0">
+                                        {formatDateTime(item.seen_at)}
+                                      </span>
+                                    </div>
+                                    <div className="font-mono text-[11px] text-foreground break-all select-all">
+                                      {item.target_id}
+                                    </div>
+                                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                      <div className="text-[10px] text-muted-foreground truncate min-w-0 flex-1">
+                                        {item.sender_name ? `${item.sender_name}: ` : ''}
+                                        {item.message_preview || item.event_type}
+                                      </div>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <Button
+                                          variant="ghost"
+                                          size="xs"
+                                          onClick={() =>
+                                            void handleCopyDiscoveredId(itemKey, item.target_id)
+                                          }
+                                        >
+                                          {qqCopiedKey === itemKey ? (
+                                            <>
+                                              <Check className="h-3 w-3" />
+                                              <span>已复制</span>
+                                            </>
+                                          ) : (
+                                            <>
+                                              <Copy className="h-3 w-3" />
+                                              <span>复制</span>
+                                            </>
+                                          )}
+                                        </Button>
+                                        <Button
+                                          variant={isSelected ? 'outline' : 'default'}
+                                          size="xs"
+                                          onClick={() => handleApplyDiscoveredTarget(item)}
+                                        >
+                                          <Check className="h-3 w-3" />
+                                          <span>{isSelected ? '已填入' : '填入此 ID'}</span>
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="rounded-xl bg-muted/35 border border-border/70 px-3 py-2 text-[11px] text-muted-foreground leading-relaxed space-y-1">
@@ -1595,7 +2040,7 @@ export function NotifyPage() {
                         调用接口：<code className="text-foreground">{qqTargetMeta.endpointHint}</code>
                       </div>
                       <div>
-                        提示：请在 QQ 开放平台后台配置主控服务器出站 IP 白名单，并确保目标用户/群组允许接收机器人主动消息。
+                        提示：填写 AppID 与 ClientSecret 后（无需先保存）可点上方「自动获取聊天 ID」，给机器人发一条消息即可一键填入；主控需直连 QQ OpenAPI / WSS 网关（不支持 HTTP 代理），并请在 QQ 开放平台配置出站 IP 白名单。
                       </div>
                     </div>
 
@@ -1639,9 +2084,12 @@ export function NotifyPage() {
                               type="text"
                               value={qqCfg.token_url ?? ''}
                               onChange={(e) => updateQqCfg({ token_url: e.target.value })}
-                              placeholder="留空自动使用 {api_base_url}/app/getAppAccessToken"
+                              placeholder="https://api.bot.qq.com/app/getAppAccessToken"
                               className="font-mono"
                             />
+                            <div className="text-[11px] text-muted-foreground break-all">
+                              留空自动使用 <code>{'{api_base_url}'}/app/getAppAccessToken</code>
+                            </div>
                           </div>
                         </div>
                       )}
@@ -1686,8 +2134,73 @@ export function NotifyPage() {
               )}
             </Card>
 
-            {/* Right 7 Cols: 4 Core Event Rules (Global across all enabled channels) */}
-            <Card className="xl:col-span-7 flex flex-col overflow-hidden">
+            {/* Left Column Card 2: 5-Tier Silence Control */}
+            <Card className="p-4 flex flex-col justify-between gap-4">
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`w-8 h-8 rounded-lg inline-flex items-center justify-center shrink-0 ${
+                        persistedTgCfg.silence_mode === 'off'
+                          ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
+                      }`}
+                    >
+                      {persistedTgCfg.silence_mode === 'off' ? (
+                        <BellRing className="h-4 w-4" />
+                      ) : (
+                        <BellOff className="h-4 w-4" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-foreground">全局静默窗口</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        临时屏蔽所有渠道的普通异常告警，防止维护期间刷屏
+                      </div>
+                    </div>
+                  </div>
+                  <Pill
+                    variant={persistedTgCfg.silence_mode === 'off' ? 'muted' : 'warning'}
+                    className="shrink-0"
+                  >
+                    {persistedTgCfg.silence_mode === 'off' ? '未静默' : currentSilenceLabel}
+                  </Pill>
+                </div>
+
+                <SegmentedTabs
+                  value={persistedTgCfg.silence_mode}
+                  onValueChange={(nextMode) => {
+                    const found = SILENCE_TIERS.find((t) => t.mode === nextMode);
+                    void applyGlobalPolicyPatch(
+                      { silence_mode: nextMode },
+                      `静默模式（${found?.label ?? nextMode}）`,
+                    );
+                  }}
+                  className="w-full"
+                  listClassName="grid grid-cols-5 w-full"
+                  triggerClassName="px-1.5 sm:px-2 text-[11px] sm:text-xs"
+                  tabs={SILENCE_TIERS.map((tier) => ({ key: tier.mode, label: tier.label }))}
+                />
+              </div>
+
+              <div className="rounded-xl bg-muted/40 border border-border/70 px-3.5 py-3 space-y-1.5 text-[11px] text-muted-foreground leading-relaxed">
+                <div className="font-medium text-foreground">静默放行策略</div>
+                <div>
+                  {persistedTgCfg.silence_mode === 'off'
+                    ? '当前未开启静默，所有已启用的告警与恢复通知均正常推送至已开启渠道。'
+                    : persistedTgCfg.silence_mode === 'forever'
+                      ? '当前处于永久静默状态：普通异常告警已屏蔽，仅放行管理员登录安全与故障恢复通知。'
+                      : persistedTgCfg.silence_until
+                        ? `静默生效至 ${formatDateTime(persistedTgCfg.silence_until)}（到期后自动恢复）；静默期间仍强制放行登录安全与故障恢复通知。`
+                        : '静默生效中，仅放行管理员登录安全与故障恢复通知。'}
+                </div>
+              </div>
+            </Card>
+            </div>
+
+            {/* Right 7 Cols: 4 Core Event Rules + Channel-Aware Live Message Preview */}
+            <div className="xl:col-span-7 flex flex-col gap-4 min-w-0">
+            <Card className="flex flex-col overflow-hidden">
               <div className="px-4 py-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div className="font-semibold text-foreground">推送事件规则（全局多渠道生效）</div>
@@ -1789,75 +2302,9 @@ export function NotifyPage() {
                 })}
               </div>
             </Card>
-          </div>
 
-          {/* Row 2: Global Silence Control (Left 5) + Live Message Preview (Right 7) */}
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
-            {/* Left 5 Cols: 5-Tier Silence Control */}
-            <Card className="xl:col-span-5 p-4 flex flex-col justify-between gap-4">
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span
-                      className={`w-8 h-8 rounded-lg inline-flex items-center justify-center shrink-0 ${
-                        persistedTgCfg.silence_mode === 'off'
-                          ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-400'
-                          : 'bg-amber-500/12 text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      {persistedTgCfg.silence_mode === 'off' ? (
-                        <BellRing className="h-4 w-4" />
-                      ) : (
-                        <BellOff className="h-4 w-4" />
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="font-semibold text-foreground">全局静默窗口</div>
-                      <div className="text-[11px] text-muted-foreground">
-                        临时屏蔽所有渠道的普通异常告警，防止维护期间刷屏
-                      </div>
-                    </div>
-                  </div>
-                  <Pill
-                    variant={persistedTgCfg.silence_mode === 'off' ? 'muted' : 'warning'}
-                    className="shrink-0"
-                  >
-                    {persistedTgCfg.silence_mode === 'off' ? '未静默' : currentSilenceLabel}
-                  </Pill>
-                </div>
-
-                <SegmentedTabs
-                  value={persistedTgCfg.silence_mode}
-                  onValueChange={(nextMode) => {
-                    const found = SILENCE_TIERS.find((t) => t.mode === nextMode);
-                    void applyGlobalPolicyPatch(
-                      { silence_mode: nextMode },
-                      `静默模式（${found?.label ?? nextMode}）`,
-                    );
-                  }}
-                  className="w-full"
-                  listClassName="grid grid-cols-5 w-full"
-                  triggerClassName="px-1.5 sm:px-2 text-[11px] sm:text-xs"
-                  tabs={SILENCE_TIERS.map((tier) => ({ key: tier.mode, label: tier.label }))}
-                />
-              </div>
-
-              <div className="rounded-xl bg-muted/40 border border-border/70 px-3.5 py-3 space-y-1.5 text-[11px] text-muted-foreground leading-relaxed">
-                <div className="font-medium text-foreground">静默放行策略</div>
-                <div>
-                  {persistedTgCfg.silence_mode === 'off'
-                    ? '当前未开启静默，所有已启用的告警与恢复通知均正常推送至已开启渠道。'
-                    : persistedTgCfg.silence_mode === 'forever'
-                      ? '当前处于永久静默状态：普通异常告警已屏蔽，仅放行管理员登录安全与故障恢复通知。'
-                      : persistedTgCfg.silence_until
-                        ? `静默生效至 ${formatDateTime(persistedTgCfg.silence_until)}（到期后自动恢复）；静默期间仍强制放行登录安全与故障恢复通知。`
-                        : '静默生效中，仅放行管理员登录安全与故障恢复通知。'}
-                </div>
-              </div>
-            </Card>
-
-            {/* Right 7 Cols: Channel-Aware Live Message Preview */}
-            <Card className="xl:col-span-7 flex flex-col overflow-hidden">
+            {/* Right Column Card 2: Channel-Aware Live Message Preview */}
+            <Card className="flex flex-col overflow-hidden">
               <div className="px-4 py-3 border-b border-border flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <MessageSquare className="h-4 w-4 text-muted-foreground shrink-0" />
@@ -1974,6 +2421,7 @@ export function NotifyPage() {
                 </div>
               </div>
             </Card>
+            </div>
           </div>
 
           {/* Row 3: Per-Node Targeted Silence Rules (Synced across all channels & Telegram Inline Buttons) */}

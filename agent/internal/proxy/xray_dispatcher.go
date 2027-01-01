@@ -84,7 +84,9 @@ func (d *interceptingXrayDispatcher) Dispatch(ctx context.Context, dest xnet.Des
 	// Disable kernel splice so all bytes flow cleanly through our single-layer accounting wrapper.
 	disableXraySplice(ctx)
 
-	lc := &xrayLinkCloser{conn: inboundConnFromContext(ctx)}
+	// Never store/close in.Conn for Dispatch(): mux/XUDP sub-sessions share the outer
+	// mux TCP connection, and closing the pipe pair tears down only this sub-session.
+	lc := &xrayLinkCloser{}
 	sess, err := d.interceptor.InterceptSession(lc, meta)
 	if err != nil {
 		return nil, err
@@ -116,7 +118,6 @@ func (d *interceptingXrayDispatcher) Dispatch(ctx context.Context, dest xnet.Des
 		if stopAfter != nil {
 			stopAfter()
 		}
-		lc.detachConn()
 		_ = sess.Close()
 	}
 	if !session.TimeoutOnlyFromContext(ctx) {
@@ -127,7 +128,6 @@ func (d *interceptingXrayDispatcher) Dispatch(ctx context.Context, dest xnet.Des
 		// GlobalID; their pipe lifetime is owned by mux.XUDPManager (which calls x.Interrupt()
 		// on expiry), so ctx1 cancellation must not tear down a migrated session.
 		stopAfter = context.AfterFunc(ctx, func() {
-			lc.detachConn()
 			_ = sess.Close()
 		})
 	}
@@ -238,25 +238,21 @@ func (c *xrayLinkCloser) attach(r buf.Reader, w buf.Writer) {
 	c.mu.Unlock()
 }
 
-func (c *xrayLinkCloser) detachConn() {
-	c.mu.Lock()
-	c.conn = nil
-	c.mu.Unlock()
-}
-
 func (c *xrayLinkCloser) Close() error {
 	c.mu.Lock()
 	r, w, conn := c.reader, c.writer, c.conn
 	c.mu.Unlock()
+	// Close conn FIRST so any blocked BufferedWriter.WriteMultiBuffer holding
+	// BufferedWriter.Mutex unblocks immediately before common.Close(w) calls Flush().
+	if conn != nil {
+		_ = conn.Close()
+	}
 	if w != nil {
 		_ = common.Close(w)
 		common.Interrupt(w)
 	}
 	if r != nil {
 		common.Interrupt(r)
-	}
-	if conn != nil {
-		_ = conn.Close()
 	}
 	return nil
 }

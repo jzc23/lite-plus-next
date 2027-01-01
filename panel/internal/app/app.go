@@ -350,6 +350,7 @@ func (i *Instance) Start(ctx context.Context) {
 		i.Ops.StartSSHQueuePoller(bgCtx)
 		i.Ops.StartMonitorProbeLoop(bgCtx)
 		i.Ops.StartTrafficReportScheduler(bgCtx)
+		i.Ops.StartAgentUpgradeScheduler(bgCtx)
 		i.NodeMgt.StartCertRenewScheduler(bgCtx)
 		i.NodeMgt.StartGeoManifestScheduler(bgCtx)
 		i.NodeMgt.StartSNICatalogScheduler(bgCtx)
@@ -386,6 +387,9 @@ func (i *Instance) Shutdown() {
 	if i.Ops != nil {
 		i.Ops.SetPanelShuttingDown(true)
 		i.Ops.FlushPendingTraffic(context.Background(), "")
+	}
+	if i.Notify != nil {
+		i.Notify.StopQQBotDiscover()
 	}
 	if i.cancelBg != nil {
 		i.cancelBg()

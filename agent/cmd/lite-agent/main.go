@@ -24,13 +24,16 @@ import (
 	"github.com/lite-plus/lite-plus-next/agent/internal/protection"
 	"github.com/lite-plus/lite-plus-next/agent/internal/proxy"
 	agentrt "github.com/lite-plus/lite-plus-next/agent/internal/runtime"
-	agentupgrade "github.com/lite-plus/lite-plus-next/agent/internal/upgrade"
+	"github.com/lite-plus/lite-plus-next/agent/internal/upgrade"
 	"github.com/lite-plus/lite-plus-next/agent/internal/wsclient"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
+	"github.com/lite-plus/lite-plus-next/shared/buildinfo"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
-var agentVersion = "dev"
+func currentAgentVersion() string {
+	return buildinfo.Version
+}
 
 // AgentRuntime wires all Lite-Plus Next Agent subsystems onto a single multiplexed WSS Client.
 type AgentRuntime struct {
@@ -43,6 +46,7 @@ type AgentRuntime struct {
 	LogWatcher *protection.LogWatcher
 	Collector            *probe.Collector
 	Ledger               *probe.TrafficLedger
+	Upgrade              *upgrade.Manager
 	Logger               *slog.Logger
 	DisablePublicIPProbe bool
 	metricsWake          chan struct{}
@@ -151,8 +155,38 @@ func NewAgentRuntime(cfg wsclient.Config, dataDir string) (*AgentRuntime, error)
 		ledger, _ = probe.NewTrafficLedger("", probe.ResetSchedule{})
 	}
 
+	upgradePanelHTTPClient := &http.Client{
+		Timeout: 120 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: tlsCfg.Clone(),
+		},
+	}
+	// External fallback downloads (e.g. GitHub Releases) MUST NEVER inherit --insecure-tls.
+	upgradeExternalHTTPClient := &http.Client{
+		Timeout: 120 * time.Second,
+	}
+	upgradeMgr := upgrade.NewManager(upgrade.Config{
+		Layout:             layout,
+		CurrentVersion:     currentAgentVersion(),
+		AgentToken:         cfg.BearerToken,
+		PanelEndpointURL:   panelBaseURL,
+		PanelHTTPClient:    upgradePanelHTTPClient,
+		ExternalHTTPClient: upgradeExternalHTTPClient,
+		Logger:             cfg.Logger,
+		ActiveConnsFn:      proxyMgr.ActiveBusinessConns,
+		IdleSecondsFn:      proxyMgr.IdleSeconds,
+		OnResult: func(ev upgrade.ResultEvent) error {
+			return client.SendEvent(wsproto.EventAgentUpgradeResult, ev.Detail, map[string]any{
+				"outcome":      ev.Outcome,
+				"from_version": ev.FromVersion,
+				"to_version":   ev.ToVersion,
+				"detail":       ev.Detail,
+			})
+		},
+	})
+
 	collector = probe.NewCollector(probe.Config{
-		AgentVersion:  agentVersion,
+		AgentVersion:  currentAgentVersion(),
 		Ledger:        ledger,
 		XrayVersionFn: proxyMgr.XrayVersion,
 		SingVersionFn: proxyMgr.SingVersion,
@@ -165,7 +199,12 @@ func NewAgentRuntime(cfg wsclient.Config, dataDir string) (*AgentRuntime, error)
 				FirewallGeoIP:   fwMgr.GeoIPSupported(ctx),
 				Protection:      protMgr.Available(),
 				DualStackListen: proxyMgr.DualStackOverlap(),
+				SelfUpgrade:     upgradeMgr.CanSelfUpgrade(),
 			}
+		},
+		UpgradeStatusFn: func() (int, int, string, string, string, bool) {
+			st := upgradeMgr.Status()
+			return st.ActiveProxyConns, st.IdleSeconds, st.State, st.StagedVersion, st.LastError, st.HasBackup
 		},
 		OnPublicIPChanged: func(ip4, ip6 string) {
 			_ = client.Enqueue(wsproto.TypeEventNotify, wsproto.EventNotifyPayload{
@@ -187,6 +226,7 @@ func NewAgentRuntime(cfg wsclient.Config, dataDir string) (*AgentRuntime, error)
 		LogWatcher:  logWatcher,
 		Collector:   collector,
 		Ledger:      ledger,
+		Upgrade:     upgradeMgr,
 		Logger:      cfg.Logger,
 		metricsWake: make(chan struct{}, 1),
 	}
@@ -476,7 +516,7 @@ func (a *AgentRuntime) registerHandlers() {
 		if err := f.DecodePayload(&req); err != nil {
 			return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade payload")
 		}
-		res, err := agentupgrade.StageAgentUpgrade(ctx, a.Layout.Root, agentVersion, req)
+		res, err := upgrade.StageAgentUpgrade(ctx, a.Layout.Root, currentAgentVersion(), req)
 		if err != nil {
 			return nil, err
 		}
@@ -522,6 +562,55 @@ func (a *AgentRuntime) registerHandlers() {
 		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, wsproto.GenericAckResponse{OK: true, Detail: "agent config applied"})
 		return &rep, err
 	})
+
+	// Non-Root Agent Self-Upgrade RPCs (2-phase Stage -> Apply + Cancel)
+	a.Client.RegisterHandler(wsproto.TypeAgentUpgradeStage, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
+		var p wsproto.AgentUpgradeStagePayload
+		if err := f.DecodePayload(&p); err != nil {
+			return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade.stage payload")
+		}
+		ack, _ := a.Upgrade.Stage(ctx, p)
+		a.wakeMetricsLoop()
+		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, ack)
+		return &rep, err
+	})
+
+	a.Client.RegisterHandler(wsproto.TypeAgentUpgradeApply, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
+		var p wsproto.AgentUpgradeApplyPayload
+		if err := f.DecodePayload(&p); err != nil {
+			return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade.apply payload")
+		}
+		ack, _ := a.Upgrade.Apply(ctx, p)
+		a.wakeMetricsLoop()
+		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, ack)
+		return &rep, err
+	})
+
+	a.Client.RegisterHandler(wsproto.TypeAgentUpgradeCancel, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
+		var p wsproto.AgentUpgradeCancelPayload
+		if len(f.Payload) > 0 {
+			if err := f.DecodePayload(&p); err != nil {
+				return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade.cancel payload")
+			}
+		}
+		ack := a.Upgrade.Cancel(p.Reason)
+		a.wakeMetricsLoop()
+		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, ack)
+		return &rep, err
+	})
+
+	a.Client.RegisterHandler(wsproto.TypeAgentUpgradeRollback, func(ctx context.Context, f wsproto.Frame) (*wsproto.Frame, error) {
+		var p wsproto.AgentUpgradeRollbackPayload
+		if len(f.Payload) > 0 {
+			if err := f.DecodePayload(&p); err != nil {
+				return nil, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid agent.upgrade.rollback payload")
+			}
+		}
+		ack, _ := a.Upgrade.Rollback(ctx, p)
+		a.wakeMetricsLoop()
+		rep, err := wsproto.NewReply(f.Type, f.RequestID, 0, ack)
+		return &rep, err
+	})
 }
 
 func (a *AgentRuntime) wakeMetricsLoop() {
@@ -537,6 +626,11 @@ func (a *AgentRuntime) wakeMetricsLoop() {
 // StartBackgroundLoops starts all periodic collectors, expiry kicks, cert watch,
 // firewall tamper self-heal, traffic ledger sampling, and GC free-memory loops.
 func (a *AgentRuntime) StartBackgroundLoops(ctx context.Context) {
+	// Layer-2 post-upgrade boot watchdog (reverts .bak if WSS cannot connect in 30s).
+	if a.Upgrade != nil {
+		a.Upgrade.StartBootVerifier(ctx)
+	}
+
 	// Restore last known good proxy snapshot on boot if available.
 	_ = a.Proxy.RestoreLastGoodSnapshot(ctx)
 
@@ -574,6 +668,9 @@ func (a *AgentRuntime) StartBackgroundLoops(ctx context.Context) {
 	// Send an immediate metrics.system heartbeat as soon as WSS connects/reconnects.
 	a.Client.OnConnect(func(connCtx context.Context) {
 		a.Logger.Info("agent wss connected to panel")
+		if a.Upgrade != nil {
+			a.Upgrade.NotifyPanelConnected()
+		}
 		metrics := a.Collector.Collect(connCtx)
 		_ = a.Client.Enqueue(wsproto.TypeMetricsSystem, metrics)
 	})
@@ -708,7 +805,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("lite-agent %s\n", agentVersion)
+		fmt.Printf("lite-agent %s\n", currentAgentVersion())
 		return
 	}
 	if *printSystemd {
@@ -732,7 +829,7 @@ func main() {
 	}
 
 	// Apply low-memory GC=50 and Linux PR_SET_THP_DISABLE immediately on startup.
-	probeInit := probe.NewCollector(probe.Config{AgentVersion: agentVersion})
+	probeInit := probe.NewCollector(probe.Config{AgentVersion: currentAgentVersion()})
 	initSnap := probeInit.Collect(context.Background())
 	agentrt.ApplyMemoryGuard(agentrt.MemGuardConfig{
 		GOGC:      agentrt.DefaultGOGC,
@@ -761,7 +858,7 @@ func main() {
 	defer stop()
 
 	logger.Info("lite-agent starting (non-root sandbox ready)",
-		"version", agentVersion,
+		"version", currentAgentVersion(),
 		"data_dir", rt.Layout.Root,
 		"sing_box", rt.Proxy.SingVersion(),
 		"xray", rt.Proxy.XrayVersion(),

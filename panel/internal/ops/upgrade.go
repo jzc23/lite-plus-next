@@ -45,7 +45,6 @@ type cachedReleaseEntry struct {
 var (
 	releaseRepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 	releaseTagRe  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-	sha256HexRe   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // ReleaseAssetInfo holds the download URL and SHA256 digest of a single release asset.

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -79,7 +80,11 @@ func dialThroughSingBoxClient(t *testing.T, outboundCfg map[string]any, targetUR
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
-				return out.DialContext(dctx, N.NetworkTCP, M.ParseSocksaddr(addr))
+				conn, err := out.DialContext(dctx, N.NetworkTCP, M.ParseSocksaddr(addr))
+				if err != nil {
+					return nil, err
+				}
+				return wrapTestEarlyHandshakeConn(conn), nil
 			},
 		},
 	}
@@ -90,6 +95,45 @@ func dialThroughSingBoxClient(t *testing.T, outboundCfg map[string]any, targetUR
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(body)
+}
+
+// wrapTestEarlyHandshakeConn guards TCP connections that defer their handshake until the first Write
+// (e.g. sing-shadowsocks2 DialEarlyConn, where a concurrent net/http Read loop can race ahead of
+// requestSalt initialization and fail with "bad request salt" on loopback).
+func wrapTestEarlyHandshakeConn(conn net.Conn) net.Conn {
+	if nh, ok := conn.(interface{ NeedHandshake() bool }); ok && nh.NeedHandshake() {
+		return &testFirstWriteGuardConn{
+			Conn:  conn,
+			ready: make(chan struct{}),
+		}
+	}
+	return conn
+}
+
+type testFirstWriteGuardConn struct {
+	net.Conn
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (c *testFirstWriteGuardConn) markWritten() {
+	c.once.Do(func() { close(c.ready) })
+}
+
+func (c *testFirstWriteGuardConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.markWritten()
+	return n, err
+}
+
+func (c *testFirstWriteGuardConn) Read(p []byte) (int, error) {
+	<-c.ready
+	return c.Conn.Read(p)
+}
+
+func (c *testFirstWriteGuardConn) Close() error {
+	c.markWritten()
+	return c.Conn.Close()
 }
 
 func writeSelfSignedLocalhostCert(t *testing.T, certPath, keyPath string) {

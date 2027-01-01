@@ -201,7 +201,24 @@ func TestXrayXUDPCloseNoPanicAndMetersBothDirections(t *testing.T) {
 	}
 	writeXUDPEndFrame(t, conn1, 1)
 	_ = conn1.Close()
-	time.Sleep(100 * time.Millisecond)
+
+	// Wait deterministically until Round 1's Session.Close(false) finishes its
+	// ReturnAnError(io.EOF) -> Gosched -> Recover -> Status=Expiring transition,
+	// avoiding races with Round 2 reusing the same GlobalID under CI load.
+	expireDeadline := time.Now().Add(3 * time.Second)
+	for {
+		mux.XUDPManager.Lock()
+		x := mux.XUDPManager.Map[globalID]
+		expiring := x != nil && x.Status == mux.Expiring
+		mux.XUDPManager.Unlock()
+		if expiring {
+			break
+		}
+		if time.Now().After(expireDeadline) {
+			t.Fatal("timed out waiting for round 1 XUDP session to enter Expiring state")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	// Round 2: Second mux connection reuses the SAME GlobalID after conn1 is already dead.
 	// This exercises x.Mux.Close(false) detach AND verifies conn1's ctx cancellation did NOT
@@ -219,20 +236,25 @@ func TestXrayXUDPCloseNoPanicAndMetersBothDirections(t *testing.T) {
 	}
 	_ = conn2.Close()
 
-	// Allow server-side XUDP session close flush to complete.
-	time.Sleep(150 * time.Millisecond)
-
-	batch := mgr.Interceptor().FlushUsageBatch()
-	var totalUp, totalDown int64
-	for _, rec := range batch.Records {
-		if rec.UserID == "u-xudp" && rec.InboundID == "xudp-inb" {
-			totalUp += rec.UploadBytes
-			totalDown += rec.DownloadBytes
-		}
-	}
+	// Poll until server-side XUDP session close flush lands.
 	wantMin := int64(len(msg1) + len(msg2))
+	var totalUp, totalDown int64
+	flushDeadline := time.Now().Add(2 * time.Second)
+	for {
+		batch := mgr.Interceptor().FlushUsageBatch()
+		for _, rec := range batch.Records {
+			if rec.UserID == "u-xudp" && rec.InboundID == "xudp-inb" {
+				totalUp += rec.UploadBytes
+				totalDown += rec.DownloadBytes
+			}
+		}
+		if (totalUp >= wantMin && totalDown >= wantMin) || time.Now().After(flushDeadline) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if totalUp < wantMin || totalDown < wantMin {
-		t.Fatalf("expected XUDP upload & download >= %d bytes, got up=%d down=%d records=%+v",
-			wantMin, totalUp, totalDown, batch.Records)
+		t.Fatalf("expected XUDP upload & download >= %d bytes, got up=%d down=%d",
+			wantMin, totalUp, totalDown)
 	}
 }

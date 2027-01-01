@@ -4,8 +4,11 @@ import { apiRequest, apiRequestText } from './client';
 import { formatStatsBucketLabel } from '../lib/statsFormat';
 import type { components } from './generated/schema';
 import type {
+  AgentUpgradeHistoryItem,
   AiToolDefinition,
   AlertEventItem,
+  BatchUpgradeServersRequest,
+  BatchUpgradeServersResponse,
   BillingRecordItem,
   CertItem,
   CfCredentialItem,
@@ -28,6 +31,7 @@ import type {
   MonitorTargetItem,
   NotifyNodeSilence,
   NotifyQQBotConfig,
+  QQBotDiscoverStatus,
   NotifyServerChanConfig,
   NotifyTelegramConfig,
   OnlineIpEntry,
@@ -64,6 +68,8 @@ import type {
   TopologyLayout,
   TopologyOperation,
   TracerouteProbeResult,
+  TriggerServerUpgradeRequest,
+  TriggerServerUpgradeResponse,
   VirtualInboundItem,
 } from './types';
 
@@ -131,6 +137,7 @@ interface BackendCreateServerResult {
 interface BackendInstallCommandsResult {
   server_uuid: string;
   commands: Record<string, string>;
+  upgrade_command?: string;
 }
 
 interface BackendRotateServerTokenResult {
@@ -575,6 +582,7 @@ export function useServerInstallCommand(uuid: string | null, rawToken?: string |
         docker_cmd: res.commands['docker'] ?? '',
         macos_cmd: res.commands['macos'] ?? '',
         windows_cmd: res.commands['windows'] ?? '',
+        upgrade_cmd: res.upgrade_command ?? res.commands['upgrade'] ?? '',
       };
     },
     retry: false,
@@ -590,6 +598,58 @@ export function useDetectServerRegionsMutation() {
         { method: 'POST' },
       ),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+  });
+}
+
+export function useTriggerServerUpgradeMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ uuid, ...body }: TriggerServerUpgradeRequest) =>
+      apiRequest<TriggerServerUpgradeResponse>(
+        `/api/v1/servers/${encodeURIComponent(uuid)}/upgrade`,
+        {
+          method: 'POST',
+          body,
+        },
+      ),
+    onSettled: (_data, _err, vars) => {
+      void qc.invalidateQueries({ queryKey: ['servers'] });
+      void qc.invalidateQueries({ queryKey: ['servers', vars.uuid, 'upgrade-history'] });
+    },
+  });
+}
+
+export function useBatchUpgradeServersMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: BatchUpgradeServersRequest) =>
+      apiRequest<BatchUpgradeServersResponse>('/api/v1/servers/upgrade-batch', {
+        method: 'POST',
+        body,
+      }),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ['servers'] }),
+  });
+}
+
+export function useServerUpgradeHistory(uuid: string | null | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ['servers', uuid ?? '', 'upgrade-history'],
+    enabled: Boolean(uuid) && enabled,
+    queryFn: async () => {
+      const res = await apiRequest<ListWrap<AgentUpgradeHistoryItem>>(
+        `/api/v1/servers/${encodeURIComponent(uuid ?? '')}/upgrade-history?limit=20`,
+      );
+      return unwrapList(res);
+    },
+  });
+}
+
+export function useClearUpgradeCacheMutation() {
+  return useMutation({
+    mutationFn: () =>
+      apiRequest<{ ok: boolean }>('/api/v1/servers/upgrade-cache/clear', {
+        method: 'POST',
+      }),
   });
 }
 
@@ -619,6 +679,7 @@ export function useRotateAgentTokenMutation() {
         docker_cmd: cmds.commands['docker'] ?? '',
         macos_cmd: cmds.commands['macos'] ?? '',
         windows_cmd: cmds.commands['windows'] ?? '',
+        upgrade_cmd: cmds.upgrade_command ?? '',
       };
     },
     onSuccess: (data, input) => {
@@ -1935,6 +1996,7 @@ export function useSaveQQBotConfigMutation() {
     onSuccess: (data) => {
       qc.setQueryData(['notify', 'qqbot'], data);
       void qc.invalidateQueries({ queryKey: ['notify', 'qqbot'] });
+      void qc.invalidateQueries({ queryKey: ['notify', 'qqbot', 'discover'] });
     },
   });
 }
@@ -1954,6 +2016,67 @@ export function useTestQQBotNotifyMutation() {
         method: 'POST',
         ...(payload ? { body: payload } : {}),
       }),
+  });
+}
+
+export function useQQBotDiscoverStatus(enabled: boolean) {
+  return useQuery({
+    queryKey: ['notify', 'qqbot', 'discover'],
+    queryFn: () => apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover'),
+    enabled,
+    retry: false,
+    refetchInterval: (query) => {
+      if (query.state.errorUpdateCount >= 3) return false;
+      const st = query.state.data?.state;
+      return st === 'connecting' || st === 'listening' ? 1500 : false;
+    },
+  });
+}
+
+export function useStartQQBotDiscoverMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload?: {
+      app_id?: string;
+      client_secret?: string;
+      target_type?: 'c2c' | 'group' | 'channel';
+      api_base_url?: string;
+      token_url?: string;
+      reply_in_qq?: boolean;
+    }) =>
+      apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover/start', {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'qqbot', 'discover'], data);
+    },
+  });
+}
+
+export function useStopQQBotDiscoverMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover/stop', {
+        method: 'POST',
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'qqbot', 'discover'], data);
+    },
+  });
+}
+
+export function useClearQQBotDiscoverMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiRequest<QQBotDiscoverStatus>('/api/v1/notify/qqbot/discover', {
+        method: 'DELETE',
+      }),
+    onSuccess: (data) => {
+      qc.setQueryData(['notify', 'qqbot', 'discover'], data);
+    },
   });
 }
 
