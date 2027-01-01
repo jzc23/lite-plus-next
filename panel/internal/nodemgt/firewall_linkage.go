@@ -682,13 +682,14 @@ func (s *Service) buildFirewallApplyPayload(ctx context.Context, nodeUUID string
 	if err != nil {
 		return p, err
 	}
-	defer rows.Close()
 
 	geoRefsSeen := make(map[string]struct{})
+	var geoCodes []string
 	for rows.Next() {
 		var r wsproto.FirewallRuleSpec
 		var en int
 		if err := rows.Scan(&r.ID, &r.Action, &r.Protocol, &r.Port, &r.Source, &r.SourceKind, &r.SourceRef, &r.Stack, &r.Priority, &en, &r.Origin, &r.Comment); err != nil {
+			_ = rows.Close()
 			return p, err
 		}
 		r.Enabled = en == 1
@@ -697,14 +698,20 @@ func (s *Service) buildFirewallApplyPayload(ctx context.Context, nodeUUID string
 			code := strings.ToLower(strings.TrimSpace(r.SourceRef))
 			if _, dup := geoRefsSeen[code]; !dup {
 				geoRefsSeen[code] = struct{}{}
-				if asset, ok := s.findManifestAsset(ctx, "geoip_srs", code); ok {
-					p.GeoAssets = append(p.GeoAssets, asset)
-				}
+				geoCodes = append(geoCodes, code)
 			}
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return p, err
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	if rowsErr != nil {
+		return p, rowsErr
+	}
+
+	for _, code := range geoCodes {
+		if asset, ok := s.findManifestAsset(ctx, "geoip_srs", code); ok {
+			p.GeoAssets = append(p.GeoAssets, asset)
+		}
 	}
 	if extra := s.PanelLockdownFirewallRules(ctx, nodeUUID); len(extra) > 0 {
 		p.Rules = append(p.Rules, extra...)
