@@ -873,7 +873,7 @@ export function DecoyPage() {
                                       key={inb.id}
                                       href={url}
                                       target="_blank"
-                                      rel="noreferrer"
+                                      rel="noopener noreferrer"
                                       title={`经入站「${inb.name}」(:${port}) 内部回落至本机 127.0.0.1:${inb.security === 'reality' ? '8443' : '8080'}（公网不可直连回环端口）`}
                                       className="inline-flex items-center gap-1 font-mono text-primary hover:underline"
                                     >
@@ -1044,7 +1044,7 @@ export function DecoyPage() {
                                     key={inb.id}
                                     href={url}
                                     target="_blank"
-                                    rel="noreferrer"
+                                    rel="noopener noreferrer"
                                     className="inline-flex items-center gap-1 font-mono text-primary hover:underline truncate"
                                   >
                                     <span className="truncate">{url}</span>

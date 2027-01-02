@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # Lite-Plus Next Non-Root Agent Installer / Upgrader / Uninstaller (Linux)
-# Repo: https://github.com/xiaoyonghaoe/lite-plus-next
+# Repo: https://github.com/jzc23/lite-plus-next
 # ==============================================================================
 
 REPO="${LITE_REPO:-jzc23/lite-plus-next}"
@@ -73,12 +73,12 @@ Lite-Plus Next 节点探针（非 root Agent）一键安装脚本 (Linux amd64 /
 
 示例:
   # 安装并接入主控面板
-  curl -fsSL https://raw.githubusercontent.com/xiaoyonghaoe/lite-plus-next/main/scripts/install-agent.sh | sudo bash -s -- \
+  curl -fsSL https://raw.githubusercontent.com/jzc23/lite-plus-next/main/scripts/install-agent.sh | sudo bash -s -- \
     --panel https://panel.example.com:27902 \
     --token <YOUR_AGENT_TOKEN>
 
   # 原地升级到最新版
-  curl -fsSL https://raw.githubusercontent.com/xiaoyonghaoe/lite-plus-next/main/scripts/install-agent.sh | sudo bash -s -- --upgrade
+  curl -fsSL https://raw.githubusercontent.com/jzc23/lite-plus-next/main/scripts/install-agent.sh | sudo bash -s -- --upgrade
 EOF
 }
 
@@ -343,6 +343,11 @@ if [ "$ACTION" = "upgrade" ]; then
     fi
     if ! grep -q "^AmbientCapabilities=" "$UNIT_FILE"; then
       sed -i "/^ExecStartPre=/i AmbientCapabilities=${CAPS}" "$UNIT_FILE"
+    fi
+    if grep -q "^Restart=" "$UNIT_FILE"; then
+      sed -i "s|^Restart=.*|Restart=always|g" "$UNIT_FILE"
+    else
+      sed -i "/^ExecStart=/a Restart=always" "$UNIT_FILE"
     fi
     if ! systemctl daemon-reload || ! systemctl restart "${SERVICE_NAME}.service"; then
       log_err "systemd daemon-reload 或服务重启失败，正在回滚 unit 备份 ${UNIT_BAK}"

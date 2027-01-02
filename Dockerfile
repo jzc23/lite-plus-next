@@ -56,7 +56,7 @@ COPY shared/ ./shared/
 COPY agent/ ./agent/
 
 RUN mkdir -p /out \
-    && PANEL_LDFLAGS="-s -w -X github.com/lite-plus/lite-plus-next/panel/internal/api.Version=${APP_VERSION} -X github.com/lite-plus/lite-plus-next/panel/internal/api.Commit=${APP_COMMIT}" \
+    && PANEL_LDFLAGS="-s -w -X github.com/lite-plus/lite-plus-next/panel/internal/api.Version=${APP_VERSION} -X github.com/lite-plus/lite-plus-next/panel/internal/api.Commit=${APP_COMMIT} -X github.com/lite-plus/lite-plus-next/shared/buildinfo.Version=${APP_VERSION} -X github.com/lite-plus/lite-plus-next/shared/buildinfo.Commit=${APP_COMMIT}" \
     && GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="${PANEL_LDFLAGS}" -o /out/lite-panel ./panel/cmd/lite-panel \
     && GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/lite-ctl ./cmd/lite-ctl
 

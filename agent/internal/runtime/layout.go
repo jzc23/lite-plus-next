@@ -34,21 +34,17 @@ func (l *Layout) AgentBackupBinaryPath() string {
 	return filepath.Join(l.BinDir(), "lite-agent.bak")
 }
 func (l *Layout) UpgradeStatePath() string { return filepath.Join(l.UpgradeDir(), "state.json") }
-func (l *Layout) PreStartGuardPath() string {
-	return filepath.Join(l.BinDir(), "prestart-guard.sh")
-}
 func (l *Layout) PendingUsagePath() string { return filepath.Join(l.Root, "pending-usage.json") }
 func (l *Layout) NetStaticPath() string    { return filepath.Join(l.Root, "net_static.json") }
 func (l *Layout) FirewallBootPath() string { return filepath.Join(l.Root, "firewall-boot.nft") }
 func (l *Layout) FirewallSnapshotPath() string {
 	return filepath.Join(l.Root, "firewall-snapshot.json")
 }
-func (l *Layout) ProxySnapshotPath() string   { return filepath.Join(l.Root, "proxy-snapshot.json") }
-func (l *Layout) DeniedPath() string          { return filepath.Join(l.Root, "denied.json") }
-func (l *Layout) ExpiredPath() string         { return filepath.Join(l.Root, "expired.json") }
-func (l *Layout) QuotaDeniedPath() string     { return filepath.Join(l.Root, "quota-denied.json") }
-func (l *Layout) LogCursorPath() string       { return filepath.Join(l.Root, "log-cursors.json") }
-func (l *Layout) ProtectionStatePath() string { return filepath.Join(l.Root, "protection-state.json") }
+func (l *Layout) ProxySnapshotPath() string { return filepath.Join(l.Root, "proxy-snapshot.json") }
+func (l *Layout) DeniedPath() string        { return filepath.Join(l.Root, "denied.json") }
+func (l *Layout) ExpiredPath() string       { return filepath.Join(l.Root, "expired.json") }
+func (l *Layout) QuotaDeniedPath() string   { return filepath.Join(l.Root, "quota-denied.json") }
+func (l *Layout) LogCursorPath() string     { return filepath.Join(l.Root, "log-cursors.json") }
 
 // EnsureDirs creates the root directory and required subdirectories with non-root safe permissions.
 func (l *Layout) EnsureDirs() error {

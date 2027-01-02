@@ -230,7 +230,7 @@ func isNewerVersion(current, latest string) bool {
 func (s *Service) fetchReleaseInfo(ctx context.Context, repo, version, ghProxy string) (*UpdateCheckResult, error) {
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
 	if v := strings.TrimSpace(version); v != "" && !strings.EqualFold(v, "latest") {
-		if !releaseTagRe.MatchString(v) {
+		if !releaseTagRe.MatchString(v) || strings.Contains(v, "..") {
 			return nil, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid version tag %q", v))
 		}
 		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repo, v)

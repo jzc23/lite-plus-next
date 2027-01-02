@@ -108,7 +108,7 @@ func TestAppendixA3TuningAndMultiPlatformInstallers(t *testing.T) {
 		t.Fatal("windows script missing sc.exe service creation")
 	}
 	docker := RenderDockerCompose(p)
-	for _, want := range []string{"cap_drop:", "NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "no-new-privileges:true", "XRAY_LOCATION_ASSET=/opt/lite-plus-agent/geodata"} {
+	for _, want := range []string{"ghcr.io/jzc23/lite-plus-next-agent:latest", `user: "10002:10002"`, "cap_drop:", "NET_ADMIN", "NET_RAW", "NET_BIND_SERVICE", "XRAY_LOCATION_ASSET=/opt/lite-plus-agent/geodata"} {
 		if !strings.Contains(docker, want) {
 			t.Fatalf("docker compose missing %q", want)
 		}

@@ -31,8 +31,24 @@ type Params struct {
 	InsecureTLS      bool
 }
 
+func sanitizeSingleLine(s string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(s))
+}
+
 func (p Params) withDefaults() Params {
-	out := p
+	out := Params{
+		Endpoint:         sanitizeSingleLine(p.Endpoint),
+		Token:            sanitizeSingleLine(p.Token),
+		DataDir:          sanitizeSingleLine(p.DataDir),
+		BinaryPath:       sanitizeSingleLine(p.BinaryPath),
+		ServiceName:      sanitizeSingleLine(p.ServiceName),
+		DownloadURL:      sanitizeSingleLine(p.DownloadURL),
+		GitHubProxy:      sanitizeSingleLine(p.GitHubProxy),
+		CFAccessClientID: sanitizeSingleLine(p.CFAccessClientID),
+		CFAccessSecret:   sanitizeSingleLine(p.CFAccessSecret),
+		EnableL7Logs:     p.EnableL7Logs,
+		InsecureTLS:      p.InsecureTLS,
+	}
 	if out.DataDir == "" {
 		out.DataDir = DefaultDataDir
 	}
@@ -52,7 +68,7 @@ func (p Params) withDefaults() Params {
 // RenderPreStartGuardScript renders the Layer-3 non-root POSIX shell crash-loop rollback guard
 // installed as root:root 0755 (read-only inside ProtectSystem=strict) and executed by systemd ExecStartPre.
 func RenderPreStartGuardScript(dataDir string) string {
-	dir := strings.TrimRight(strings.TrimSpace(dataDir), "/")
+	dir := strings.TrimRight(sanitizeSingleLine(dataDir), "/")
 	if dir == "" {
 		dir = DefaultDataDir
 	}
@@ -417,18 +433,16 @@ func RenderDockerCompose(raw Params) string {
 	p := raw.withDefaults()
 	return fmt.Sprintf(`services:
   %s:
-    image: ghcr.io/xiaoyonghaoe/lite-plus-next-agent:v3.0.0
+    image: ghcr.io/jzc23/lite-plus-next-agent:latest
     restart: unless-stopped
     network_mode: host
-    user: "10001:10001"
+    user: "10002:10002"
     cap_drop:
       - ALL
     cap_add:
       - NET_ADMIN
       - NET_RAW
       - NET_BIND_SERVICE
-    security_opt:
-      - no-new-privileges:true
     environment:
       - GODEBUG=disablethp=1,multipathtcp=0
       - GOGC=50

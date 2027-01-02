@@ -68,7 +68,7 @@ import type {
 import { EmptyState, FeedbackBanner, LoadingBar, PageTabs } from '../components/ui/Feedback';
 import { Pill } from '../components/ui/Pill';
 import { Switch } from '../components/ui/Switch';
-import { formatDateTime } from '../lib/format';
+import { copyText, formatDateTime } from '../lib/format';
 
 type NotifyTab = 'config' | 'history';
 type ChannelTab = 'telegram' | 'serverchan' | 'qqbot';
@@ -865,35 +865,7 @@ export function NotifyPage() {
   };
 
   const handleCopyDiscoveredId = async (itemKey: string, targetId: string) => {
-    let copied = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(targetId);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied) {
-      // Fallback for non-HTTPS origins where navigator.clipboard is unavailable.
-      const ta = document.createElement('textarea');
-      try {
-        ta.value = targetId;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        ta.style.opacity = '0';
-        ta.style.pointerEvents = 'none';
-        document.body.appendChild(ta);
-        ta.select();
-        ta.setSelectionRange(0, targetId.length);
-        copied = document.execCommand('copy');
-      } catch {
-        copied = false;
-      } finally {
-        ta.remove();
-      }
-    }
+    const copied = await copyText(targetId);
     if (!copied) {
       setErrorState(new Error('复制失败（请手动选中 ID 复制）'));
       return;

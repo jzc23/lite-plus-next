@@ -137,7 +137,9 @@ func (n *masqueradeNaiveInbound) Start(stage adapter.StartStage, scope *adapter.
 		}
 		n.httpServer = &http.Server{
 			//nolint:staticcheck
-			Handler: h2c.NewHandler(n, &http2.Server{}),
+			Handler:           h2c.NewHandler(n, &http2.Server{}),
+			ReadHeaderTimeout: 5 * time.Second,
+			MaxHeaderBytes:    8192,
 			BaseContext: func(net.Listener) context.Context {
 				return n.ctx
 			},

@@ -402,7 +402,10 @@ func (s *Service) CompleteTOTPLogin(ctx context.Context, challengeToken, code, i
 		return nil, err
 	}
 
-	s.deleteTOTPChallenge(challengeToken)
+	if !s.consumeTOTPChallenge(challengeToken) {
+		return nil, apierr.Unauthorized(apierr.CodeAuthTOTPInvalid, "login TOTP challenge already used or expired").
+			WithSuggestion("restart login with username and password")
+	}
 	s.limiter.ResetLoginFailures(ip, ch.Username)
 
 	rawTok, sess, err := s.CreateSession(ctx, ch.AdminID, ch.IP, ch.UserAgent, true)
@@ -712,10 +715,15 @@ func (s *Service) peekTOTPChallenge(token string) (pendingTOTPChallenge, bool) {
 	return ch, true
 }
 
-func (s *Service) deleteTOTPChallenge(token string) {
+func (s *Service) consumeTOTPChallenge(token string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ch, ok := s.totpChallenges[token]
+	if !ok {
+		return false
+	}
 	delete(s.totpChallenges, token)
+	return ch.ExpiresAt.After(s.now())
 }
 
 func (s *Service) clearChallengesForAdmin(adminID string) {

@@ -69,11 +69,19 @@ jobs:
 
       - name: Compute build version metadata
         id: buildver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "version=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_TAG" ]; then
+            if ! [[ "$INPUT_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$INPUT_TAG" == *".."* ]]; then
+              echo "Invalid tag: $INPUT_TAG" >&2
+              exit 1
+            fi
+            echo "version=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+            echo "version=$GITHUB_REF_NAME_VAL" >> "$GITHUB_OUTPUT"
           else
             echo "version=dev" >> "$GITHUB_OUTPUT"
           fi

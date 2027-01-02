@@ -12,6 +12,7 @@ import (
 
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/georule"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 )
 
 // Allowed 11 inbound protocols (wireguard explicitly excluded).
@@ -854,6 +855,28 @@ func validateDualLoopbackFallback(protocol, core, security string, st *InboundSe
 				fmt.Sprintf("%s masquerade must target plaintext http://127.0.0.1:8080, not 127.0.0.1:8443", protocol)).
 				WithField("settings.masquerade").
 				WithSuggestion("set masquerade to http://127.0.0.1:8080")
+		}
+		if !strings.HasPrefix(strings.ToLower(masq), "file://") {
+			u, uerr := netguard.ValidateURLSyntax(masq, false)
+			if uerr != nil {
+				return apierr.BadRequest(apierr.CodeValidationFailed, "masquerade must be a valid http/https URL: "+uerr.Error()).
+					WithField("settings.masquerade")
+			}
+			host := strings.ToLower(u.Hostname())
+			port := u.Port()
+			isLocalDecoy := (host == "127.0.0.1" || host == "localhost") && port == "8080" && strings.EqualFold(u.Scheme, "http")
+			if !isLocalDecoy {
+				if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+					return apierr.BadRequest(apierr.CodeValidationFailed, "masquerade loopback/internal target may only point to http://127.0.0.1:8080").
+						WithField("settings.masquerade")
+				}
+				if addr, perr := netip.ParseAddr(host); perr == nil {
+					if cerr := netguard.CheckAddr(addr); cerr != nil {
+						return apierr.BadRequest(apierr.CodeValidationFailed, "masquerade cannot target private/metadata IP: "+cerr.Error()).
+							WithField("settings.masquerade")
+					}
+				}
+			}
 		}
 	}
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # Lite-Plus Next Panel Installer / Upgrader / Uninstaller (Linux amd64 / arm64)
-# Repo: https://github.com/xiaoyonghaoe/lite-plus-next
+# Repo: https://github.com/jzc23/lite-plus-next
 # ==============================================================================
 
 REPO="${LITE_REPO:-jzc23/lite-plus-next}"
@@ -61,16 +61,16 @@ Lite-Plus Next 主控面板一键安装脚本 (Linux amd64 / arm64)
 
 示例:
   # 默认安装（内置 HTTPS + 随机高位端口）
-  curl -fsSL https://raw.githubusercontent.com/xiaoyonghaoe/lite-plus-next/main/scripts/install-panel.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/jzc23/lite-plus-next/main/scripts/install-panel.sh | sudo bash
 
   # 指定端口与域名安装
-  curl -fsSL https://raw.githubusercontent.com/xiaoyonghaoe/lite-plus-next/main/scripts/install-panel.sh | sudo bash -s -- --port 27902 --domain panel.example.com
+  curl -fsSL https://raw.githubusercontent.com/jzc23/lite-plus-next/main/scripts/install-panel.sh | sudo bash -s -- --port 27902 --domain panel.example.com
 
   # 原地升级到最新版本
-  curl -fsSL https://raw.githubusercontent.com/xiaoyonghaoe/lite-plus-next/main/scripts/install-panel.sh | sudo bash -s -- --upgrade
+  curl -fsSL https://raw.githubusercontent.com/jzc23/lite-plus-next/main/scripts/install-panel.sh | sudo bash -s -- --upgrade
 
   # 卸载（保留数据）
-  curl -fsSL https://raw.githubusercontent.com/xiaoyonghaoe/lite-plus-next/main/scripts/install-panel.sh | sudo bash -s -- --uninstall
+  curl -fsSL https://raw.githubusercontent.com/jzc23/lite-plus-next/main/scripts/install-panel.sh | sudo bash -s -- --uninstall
 EOF
 }
 
@@ -342,12 +342,11 @@ set -euo pipefail
 PENDING="${pending_dir}"
 TRIGGER="\${PENDING}/trigger.json"
 PROC="\${PENDING}/trigger.processing.json"
-[ -f "\$TRIGGER" ] || exit 0
+[ -f "\$TRIGGER" ] && [ ! -L "\$TRIGGER" ] || exit 0
 mv -f "\$TRIGGER" "\$PROC"
 
 PANEL_SHA="\$(awk -F'"' '/"panel_sha256"/{print \$4; exit}' "\$PROC" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
-CTL_SHA="\$(awk -F'"' '/"ctl_sha256"/{print \$4; exit}' "\$PROC" | tr 'A-F' 'a-f' | tr -d '[:space:]')"
-[ -n "\$PANEL_SHA" ] && [ -f "\${PENDING}/lite-panel.new" ] || { rm -f "\$PROC"; exit 1; }
+[ -n "\$PANEL_SHA" ] && [ -f "\${PENDING}/lite-panel.new" ] && [ ! -L "\${PENDING}/lite-panel.new" ] || { rm -f "\$PROC"; exit 1; }
 
 ACTUAL="\$(sha256sum "\${PENDING}/lite-panel.new" | awk '{print \$1}')"
 if [ "\$ACTUAL" != "\$PANEL_SHA" ]; then
@@ -357,23 +356,19 @@ if [ "\$ACTUAL" != "\$PANEL_SHA" ]; then
 fi
 
 cp -a "${PANEL_BIN}" "${PANEL_BIN}.bak" 2>/dev/null || true
-[ -d "${INSTALL_DIR}/web" ] && { rm -rf "${INSTALL_DIR}/web.bak"; cp -a "${INSTALL_DIR}/web" "${INSTALL_DIR}/web.bak"; } || true
+[ -d "${INSTALL_DIR}/web" ] && [ ! -L "${INSTALL_DIR}/web" ] && { rm -rf "${INSTALL_DIR}/web.bak"; cp -a "${INSTALL_DIR}/web" "${INSTALL_DIR}/web.bak"; } || true
 
-chown root:root "\${PENDING}/lite-panel.new"
-chmod 0755 "\${PENDING}/lite-panel.new"
-mv -f "\${PENDING}/lite-panel.new" "${PANEL_BIN}"
+# Copy into a root-owned staging path instead of chown/chmod in-place inside a non-root directory (prevents symlink TOCTOU).
+install -m 0755 -o root -g root -- "\${PENDING}/lite-panel.new" "${PANEL_BIN}.stage"
+mv -f "${PANEL_BIN}.stage" "${PANEL_BIN}"
+rm -f "\${PENDING}/lite-panel.new"
 command -v setcap >/dev/null 2>&1 && setcap cap_net_bind_service=ep "${PANEL_BIN}" || true
 
-if [ -n "\$CTL_SHA" ] && [ -f "\${PENDING}/lite-ctl.new" ]; then
-  CTL_ACT="\$(sha256sum "\${PENDING}/lite-ctl.new" | awk '{print \$1}')"
-  if [ "\$CTL_ACT" = "\$CTL_SHA" ]; then
-    chown root:root "\${PENDING}/lite-ctl.new"
-    chmod 0755 "\${PENDING}/lite-ctl.new"
-    mv -f "\${PENDING}/lite-ctl.new" "${CTL_BIN}"
-  fi
-fi
+# Security: never overwrite root-run /usr/local/bin/lite-ctl from unprivileged pending-upgrade;
+# admins upgrade lite-ctl via install-panel.sh --upgrade.
+rm -f "\${PENDING}/lite-ctl.new"
 
-if [ -d "\${PENDING}/web" ]; then
+if [ -d "\${PENDING}/web" ] && [ ! -L "\${PENDING}/web" ]; then
   rm -rf "${INSTALL_DIR}/web"
   mv -f "\${PENDING}/web" "${INSTALL_DIR}/web"
   chown -R "${RUN_USER}:${RUN_USER}" "${INSTALL_DIR}/web"

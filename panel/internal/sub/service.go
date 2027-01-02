@@ -600,7 +600,9 @@ func parseExtraURI(raw, remarkOverride, prefix string) (SubNode, bool) {
 		}
 		str := func(k string) string {
 			if v, ok := m[k]; ok && v != nil {
-				return strings.TrimSpace(fmt.Sprintf("%v", v))
+				val := strings.TrimSpace(fmt.Sprintf("%v", v))
+				val = strings.NewReplacer("\r", "", "\n", "", ",", " ").Replace(val)
+				return strings.TrimSpace(val)
 			}
 			return ""
 		}

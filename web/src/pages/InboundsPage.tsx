@@ -234,7 +234,7 @@ interface InboundDraft {
   obfs_password: string;
   port_hopping_ports: string;
   hop_interval_sec: string;
-  congestion_control: TuicCongestionControl;
+  congestion_control: TuicCongestionControl | 'reno';
   zero_rtt_handshake: boolean;
   heartbeat: string;
   allow_transparent: boolean;
@@ -333,8 +333,8 @@ function inboundToDraft(item: InboundItem): InboundDraft {
     item.settings.fallback || item.settings.masquerade || item.settings.fallback_enabled,
   );
   const cc = item.settings.congestion_control;
-  const congestionControl: TuicCongestionControl =
-    cc === 'cubic' || cc === 'new_reno' ? cc : 'bbr';
+  const congestionControl: TuicCongestionControl | 'reno' =
+    cc === 'cubic' || cc === 'new_reno' || cc === 'reno' ? cc : 'bbr';
   const obfsType: Hysteria2ObfsType =
     item.settings.obfs_type === 'salamander' || Boolean(item.settings.obfs_password)
       ? 'salamander'
@@ -1485,11 +1485,31 @@ export function InboundsPage() {
         return;
       }
     }
-    if (draft.enabled && draft.firewall_allow && firewallUnsupported && selectedServer) {
+    const effectiveFwAllow =
+      draft.firewall_public ||
+      draft.firewall_geo_rules.length > 0 ||
+      draft.firewall_allow_external_inbounds.length > 0 ||
+      draft.firewall_allow_nodes.length > 0 ||
+      draft.firewall_linked_outbounds.some((o) => o.enabled);
+    if (draft.enabled && effectiveFwAllow && firewallUnsupported && selectedServer) {
       setActiveTab('basic');
       setModalError(
         new Error(
           `所选在线节点「${selectedServer.name}」未上报防火墙能力，请先关闭「防火墙联动」或升级节点 Agent`,
+        ),
+      );
+      return;
+    }
+    if (
+      draft.enabled &&
+      draft.firewall_geo_rules.length > 0 &&
+      selectedServer?.capabilities &&
+      !selectedServer.capabilities.firewall_geoip
+    ) {
+      setActiveTab('basic');
+      setModalError(
+        new Error(
+          `所选在线节点「${selectedServer.name}」的 Agent 暂不支持 GeoIP 防火墙集合，请先清空 GeoIP 规则或升级节点 Agent`,
         ),
       );
       return;
@@ -1635,7 +1655,9 @@ export function InboundsPage() {
           port_hopping_ports: isHysteria2 ? hopPorts : undefined,
           hop_interval_sec: isHysteria2 ? hopIntervalSec : undefined,
           congestion_control: isTuic
-            ? draft.congestion_control
+            ? draft.congestion_control === 'reno'
+              ? 'new_reno'
+              : draft.congestion_control
             : isNaive && draft.transport === 'quic'
               ? draft.congestion_control === 'new_reno'
                 ? 'reno'
@@ -3470,31 +3492,30 @@ export function InboundsPage() {
                   )}
                 </div>
                 <div className="text-[11px] text-muted-foreground">
-                  关闭上方「公开端口」后生效，与拓扑画布 GeoIP 连线互通；支持仅放行（如{' '}
-                  <code className="font-mono">geoip:cn</code>）或排除（如{' '}
-                  <code className="font-mono">!geoip:cn</code>）多个地区。
+                  与拓扑画布 GeoIP 连线互通：支持仅放行（如{' '}
+                  <code className="font-mono">geoip:cn</code>，需关闭上方「公开端口」生效）或排除（如{' '}
+                  <code className="font-mono">!geoip:cn</code>，公开端口开启时仍生效）。
                 </div>
                 <MultiCombobox
                   values={draft.firewall_geo_rules.map((r) =>
                     r.mode === 'exclude' ? `!geoip:${r.code}` : `geoip:${r.code}`,
                   )}
                   onChange={(nextTokens) => {
-                    const dedup = new Set<string>();
-                    const nextRules: FirewallGeoRule[] = [];
+                    // Deduplicate by country code (latest selection wins) to avoid contradictory geoip:xx + !geoip:xx pairs.
+                    const byCode = new Map<string, FirewallGeoRule>();
                     for (const tok of nextTokens) {
                       const parsed = parseFirewallSourceToken(tok);
                       if (!parsed) continue;
                       if (parsed.kind === 'geoip' || parsed.kind === 'geoip_not') {
                         const mode: FirewallGeoRule['mode'] =
                           parsed.kind === 'geoip_not' ? 'exclude' : 'include';
-                        const key = `${mode}:${parsed.code}`;
-                        if (!dedup.has(key)) {
-                          dedup.add(key);
-                          nextRules.push({ mode, code: parsed.code });
-                        }
+                        byCode.set(parsed.code, { mode, code: parsed.code });
                       }
                     }
-                    setDraft((prev) => ({ ...prev, firewall_geo_rules: nextRules }));
+                    setDraft((prev) => ({
+                      ...prev,
+                      firewall_geo_rules: Array.from(byCode.values()),
+                    }));
                   }}
                   options={geoFirewallOptions}
                   openOnFocus

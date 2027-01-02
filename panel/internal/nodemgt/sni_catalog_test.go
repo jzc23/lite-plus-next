@@ -86,6 +86,7 @@ REGIONAL = {
 `))
 	}))
 	defer ts.Close()
+	svc.SetHTTPClient(ts.Client())
 
 	cat, err := svc.refreshRealitySNICatalogFromURLs(ctx, ts.URL, "")
 	if err != nil {

@@ -1,5 +1,7 @@
 name: Notify Official Site Sync
 
+permissions: {}
+
 on:
   push:
     branches:

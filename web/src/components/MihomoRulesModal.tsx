@@ -1,5 +1,5 @@
 import { ArrowDown, ArrowUp, Layers, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   useMihomoMetaCatalog,
   useMihomoSubConfig,
@@ -106,9 +106,15 @@ export function MihomoRulesModal({
   const [pickerName, setPickerName] = useState('');
   const [pickerTarget, setPickerTarget] = useState('DIRECT');
   const [localError, setLocalError] = useState<unknown>(null);
+  const hydratedRef = useRef(false);
 
   useEffect(() => {
-    if (!open || !cfgQuery.data) return;
+    if (!open) {
+      hydratedRef.current = false;
+      return;
+    }
+    if (hydratedRef.current || !cfgQuery.data) return;
+    hydratedRef.current = true;
     const loaded: MihomoSubConfig = {
       ...EMPTY_CONFIG,
       ...cfgQuery.data,
@@ -180,6 +186,7 @@ export function MihomoRulesModal({
     }
     setLocalError(null);
     setDraft((prev) => {
+      const wasEmpty = prev.proxy_groups.length === 0;
       const nextGroups: MihomoProxyGroup[] = [
         ...prev.proxy_groups,
         {
@@ -192,38 +199,61 @@ export function MihomoRulesModal({
           tolerance: 50,
         },
       ];
+      const validCustomNames = new Set([...nextGroups.map((g) => g.name), 'DIRECT', 'REJECT']);
+      const nextMatch =
+        wasEmpty || !prev.match_target || !validCustomNames.has(prev.match_target)
+          ? name
+          : prev.match_target;
+      const nextRules = wasEmpty
+        ? prev.meta_rules.map((r) =>
+            r.target === 'DIRECT' || r.target === 'REJECT' ? r : { ...r, target: name },
+          )
+        : prev.meta_rules;
       return {
         ...prev,
         enabled: true,
         mode: 'replace',
         proxy_groups: nextGroups,
-        match_target: prev.match_target || name,
+        match_target: nextMatch,
+        meta_rules: nextRules,
       };
     });
     setPickerTarget(name);
     setNewGroupName('');
   };
 
-  const handleRenameProxyGroup = (idx: number, nextName: string) => {
+  const handleRenameProxyGroup = (idx: number, rawNextName: string) => {
+    const nextName = rawNextName.trim();
+    const oldName = draft.proxy_groups[idx]?.name ?? '';
+    if (!nextName || nextName === oldName) return;
+    const low = nextName.toLowerCase();
+    if (low === 'direct' || low === 'reject') {
+      setLocalError(new Error('策略组名称不能为 DIRECT 或 REJECT'));
+      return;
+    }
+    if (draft.proxy_groups.some((g, i) => i !== idx && g.name.trim().toLowerCase() === low)) {
+      setLocalError(new Error(`策略组「${nextName}」已存在`));
+      return;
+    }
+    setLocalError(null);
     setDraft((prev) => {
-      const oldName = prev.proxy_groups[idx]?.name ?? '';
+      const prevOld = prev.proxy_groups[idx]?.name ?? '';
       const nextGroups = prev.proxy_groups.map((g, i) => {
         if (i === idx) {
           return { ...g, name: nextName };
         }
-        // Propagate rename to other groups' referenced proxies
-        if (oldName && g.proxies?.includes(oldName)) {
+        if (prevOld && g.proxies?.includes(prevOld)) {
           return {
             ...g,
-            proxies: g.proxies.map((p) => (p === oldName ? nextName : p)),
+            proxies: g.proxies.map((p) => (p === prevOld ? nextName : p)),
           };
         }
         return g;
       });
-      const nextRules = oldName
-        ? prev.meta_rules.map((r) => (r.target === oldName ? { ...r, target: nextName } : r))
+      const nextRules = prevOld
+        ? prev.meta_rules.map((r) => (r.target === prevOld ? { ...r, target: nextName } : r))
         : prev.meta_rules;
-      const nextMatch = prev.match_target === oldName ? nextName : prev.match_target;
+      const nextMatch = prevOld && prev.match_target === prevOld ? nextName : prev.match_target;
       return {
         ...prev,
         proxy_groups: nextGroups,
@@ -276,9 +306,11 @@ export function MihomoRulesModal({
           ...g,
           proxies: (g.proxies ?? []).filter((p) => p !== removedName),
         }));
-      const fallbackTarget = nextGroups[0]?.name ?? 'DIRECT';
+      const revertingToBuiltin = nextGroups.length === 0;
+      const fallbackTarget = revertingToBuiltin ? 'Proxy' : (nextGroups[0]?.name ?? 'DIRECT');
       return {
         ...prev,
+        mode: revertingToBuiltin ? 'prepend' : prev.mode,
         proxy_groups: nextGroups,
         match_target: prev.match_target === removedName ? (nextGroups[0]?.name ?? '') : prev.match_target,
         meta_rules: prev.meta_rules.map((r) =>
@@ -350,14 +382,29 @@ export function MihomoRulesModal({
     setPickerTarget('🚀 节点选择');
   };
 
+  const cat = catalogQuery.data;
+  const effectiveMatchTarget =
+    draft.match_target ||
+    (hasCustomGroups
+      ? (customGroupNames.includes('🐟 漏网之鱼') ? '🐟 漏网之鱼' : (customGroupNames[0] ?? 'DIRECT'))
+      : '🐟 漏网之鱼');
+
   const handleSave = async () => {
     setLocalError(null);
+    for (const grp of draft.proxy_groups) {
+      if (grp.include_all_proxies === false && (grp.proxies?.length ?? 0) === 0) {
+        setLocalError(new Error(`策略组「${grp.name}」必须勾选「包含订阅节点」或至少选择一个前置引用策略`));
+        return;
+      }
+    }
     try {
+      const usingCustom = draft.proxy_groups.length > 0;
       await saveMut.mutateAsync({
         ...draft,
         // When custom proxy_groups are used, clear legacy extra_groups and use replace mode.
-        mode: draft.proxy_groups.length > 0 ? 'replace' : draft.mode,
-        extra_groups: draft.proxy_groups.length > 0 ? [] : (draft.extra_groups ?? []),
+        mode: usingCustom ? 'replace' : draft.mode,
+        match_target: usingCustom || draft.mode === 'replace' ? effectiveMatchTarget : draft.match_target,
+        extra_groups: usingCustom ? [] : (draft.extra_groups ?? []),
       });
       onSaved?.('Mihomo 订阅规则、策略组与测速配置已保存（若开启了 CF 订阅将自动同步）');
       onClose();
@@ -365,13 +412,6 @@ export function MihomoRulesModal({
       setLocalError(err);
     }
   };
-
-  const cat = catalogQuery.data;
-  const effectiveMatchTarget =
-    draft.match_target ||
-    (hasCustomGroups
-      ? (customGroupNames.includes('🐟 漏网之鱼') ? '🐟 漏网之鱼' : (customGroupNames[0] ?? 'DIRECT'))
-      : '🐟 漏网之鱼');
 
   return (
     <Modal
@@ -494,8 +534,14 @@ export function MihomoRulesModal({
                   onClick={() =>
                     setDraft((prev) => ({
                       ...prev,
+                      mode: 'prepend',
                       proxy_groups: [],
                       match_target: '',
+                      meta_rules: prev.meta_rules.map((r) =>
+                        (BUILTIN_TARGETS as readonly string[]).includes(r.target)
+                          ? r
+                          : { ...r, target: 'Proxy' },
+                      ),
                     }))
                   }
                   className="text-muted-foreground hover:text-rose-500"
@@ -558,16 +604,30 @@ export function MihomoRulesModal({
                   const includeNodes = grp.include_all_proxies !== false;
                   return (
                     <div
-                      key={idx}
+                      key={`${grp.name}-${idx}`}
                       className="rounded-md border border-border bg-card p-2.5 space-y-2"
                     >
                       <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                         <div className="flex-1 min-w-[140px]">
                           <Input
+                            key={`name-${grp.name}`}
                             type="text"
-                            value={grp.name}
-                            onChange={(e) => handleRenameProxyGroup(idx, e.target.value)}
-                            placeholder="策略组名称"
+                            defaultValue={grp.name}
+                            onBlur={(e) => {
+                              const nextVal = e.target.value.trim();
+                              if (!nextVal) {
+                                e.target.value = grp.name;
+                                return;
+                              }
+                              handleRenameProxyGroup(idx, nextVal);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
+                            placeholder="策略组名称（回车或失焦生效）"
                             className="h-8 text-xs font-medium"
                           />
                         </div>

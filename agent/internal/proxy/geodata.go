@@ -67,12 +67,20 @@ func (g *GeoManager) LocalPath(ref wsproto.GeoAssetRef) string {
 
 func sanitizeCode(s string) string {
 	s = strings.TrimSpace(strings.ToLower(s))
-	s = strings.ReplaceAll(s, "/", "_")
-	s = strings.ReplaceAll(s, "..", "_")
-	if s == "" {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
 		return "default"
 	}
-	return s
+	return out
 }
 
 // SyncAssets ensures all referenced GeoAssets exist locally and match their expected SHA256.

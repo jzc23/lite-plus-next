@@ -11,6 +11,7 @@ export interface AgentCapabilities {
   remote_protocol?: number;
   firewall?: boolean;
   firewall_version?: number;
+  firewall_geoip?: boolean;
   protection?: boolean;
   dual_stack_listen?: boolean;
   self_upgrade?: boolean;

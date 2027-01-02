@@ -29,6 +29,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/auth"
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 )
 
 //go:embed all:cfsm_luminaplus
@@ -65,7 +66,8 @@ var (
 	cfsmCommitSHARe     = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	cfsmFlagCodeRe      = regexp.MustCompile(`^[a-z]{2}(?:-[a-z]{2,3})?$`)
 	cfsmSlotOrderKeys   = []string{"ct", "cu", "cm", "bd", "node_1", "node_2", "node_3", "node_4"}
-	cfsmThemeHTTPClient = &http.Client{Timeout: 15 * time.Second}
+	cfsmThemeHTTPClient = netguard.NewSafeHTTPClient(15*time.Second, nil)
+	cfsmWSSem           = make(chan struct{}, 256)
 )
 
 // CFSMMarketTheme represents one theme entry from CFSM-Theme-Store/themes.json.
@@ -253,9 +255,8 @@ func (s *Service) SetProbeThemeMarketURL(ctx context.Context, rawURL string) (st
 	if rawURL == "" {
 		rawURL = defaultCFSMThemeStoreURL
 	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-		return "", apierr.BadRequest(apierr.CodeValidationFailed, "主题商店地址必须是合法的 http/https URL").WithField("url")
+	if _, err := netguard.ValidateURLSyntax(rawURL, false); err != nil {
+		return "", apierr.BadRequest(apierr.CodeValidationFailed, "主题商店地址必须是合法的 http/https URL: "+err.Error()).WithField("url")
 	}
 	if err := s.putSystemSetting(ctx, settingCFSMThemeStoreURL, rawURL); err != nil {
 		return "", err
@@ -269,11 +270,10 @@ func (s *Service) FetchCFSMThemeMarket(ctx context.Context, overrideURL string) 
 	if src == "" {
 		src = s.GetProbeThemeMarketURL(ctx)
 	}
-	parsed, err := url.Parse(src)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
-		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "主题商店地址无效")
+	if _, err := netguard.ValidateURLSyntax(src, false); err != nil {
+		return nil, apierr.BadRequest(apierr.CodeValidationFailed, "主题商店地址无效: "+err.Error())
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := netguard.NewSafeHTTPClient(20*time.Second, nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
 	if err != nil {
 		return nil, err
@@ -395,7 +395,7 @@ func (s *Service) FetchCFSMThemeCommits(ctx context.Context, rawRepoURL, branch 
 
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/commits?sha=%s&per_page=10",
 		url.PathEscape(owner), url.PathEscape(repo), url.QueryEscape(branch))
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := netguard.NewSafeHTTPSClient(15*time.Second, nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
@@ -1551,6 +1551,14 @@ func (s *Service) handleCFSMWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	select {
+	case cfsmWSSem <- struct{}{}:
+		defer func() { <-cfsmWSSem }()
+	default:
+		apierr.WriteJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many WebSocket connections", "code": 429})
+		return
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true,
 	})
@@ -1562,7 +1570,13 @@ func (s *Service) handleCFSMWebSocket(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	canViewHidden := s.hasValidSession(r)
+	sameOrigin := true
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if u, uerr := url.Parse(origin); uerr != nil || !strings.EqualFold(u.Host, r.Host) {
+			sameOrigin = false
+		}
+	}
+	canViewHidden := sameOrigin && s.hasValidSession(r)
 
 	writeJSON := func(msg any) error {
 		b, merr := json.Marshal(msg)

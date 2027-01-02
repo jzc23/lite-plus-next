@@ -19,6 +19,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/georule"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -169,6 +170,10 @@ func (s *Service) UpdateGeoDataConfig(ctx context.Context, in GeoDataConfig) (Ge
 	in.MirrorBaseURL = strings.TrimSpace(in.MirrorBaseURL)
 	if in.MirrorBaseURL == "" {
 		in.MirrorBaseURL = "https://cdn.jsdelivr.net/gh/{repo}@{branch}/{path}"
+	}
+	if _, err := netguard.ValidateURLSyntax(in.BuildGeoAssetURL("manifest.json"), false); err != nil {
+		return GeoDataConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, "mirror_base_url is invalid: "+err.Error()).
+			WithField("mirror_base_url")
 	}
 	if in.RefreshIntervalHours < 0 || in.RefreshIntervalHours > 720 {
 		return GeoDataConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, "refresh_interval_hours must be 0..720").

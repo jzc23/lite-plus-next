@@ -192,9 +192,6 @@ func runOutboundProbe(ctx context.Context, req wsproto.ProxyOutboundProbeRequest
 			ErrorDetail:   err.Error(),
 		}
 	}
-	if !allowLoopbackForTest && (proto == "freedom" || proto == "direct") {
-		dialFn = netguard.DialValidatedContext(&net.Dialer{Timeout: timeout}, nil)
-	}
 	httpVal := round2(float64(time.Since(tHTTP).Microseconds()) / 1000.0)
 	httpRTT := &httpVal
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -645,6 +642,9 @@ func buildInMemoryOutboundDialer(proto string, ob wsproto.ProxyOutboundSpec, tim
 				return nil, fmt.Errorf("http connect rejected: %s", resp.Status)
 			}
 			_ = conn.SetDeadline(time.Time{})
+			if br.Buffered() > 0 {
+				return &bufferedConn{Conn: conn, r: br}, nil
+			}
 			return conn, nil
 		}, nil, nil
 
@@ -1193,3 +1193,13 @@ func splitProbeCSV(raw string) []string {
 	}
 	return out
 }
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 )
 
 const (
@@ -340,7 +341,10 @@ func (s *Service) RefreshRealitySNICatalog(ctx context.Context) (RealitySNICatal
 }
 
 func (s *Service) refreshRealitySNICatalogFromURLs(ctx context.Context, scriptURL, statusURL string) (RealitySNICatalog, error) {
-	httpClient := &http.Client{Timeout: 12 * time.Second}
+	httpClient := s.httpClient
+	if httpClient == nil {
+		httpClient = netguard.NewSafeHTTPSClient(12*time.Second, nil)
+	}
 	fetchBody := func(targetURL string) (string, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {

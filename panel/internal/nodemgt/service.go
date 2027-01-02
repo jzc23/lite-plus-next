@@ -21,6 +21,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
 	"github.com/lite-plus/lite-plus-next/shared/georule"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -100,7 +101,7 @@ func NewService(sqlDB *sql.DB, keys *crypto.KeyRing, hub HubClient, cfSvc *cf.Se
 		keys:           keys,
 		hub:            hub,
 		cfSvc:          cfSvc,
-		httpClient:     &http.Client{Timeout: 15 * time.Second},
+		httpClient:     netguard.NewSafeHTTPClient(15*time.Second, nil),
 		now:            db.NowUTC,
 		srsCache:       make(map[string]*cachedSRS),
 		geoIPCache:     make(map[string]string),

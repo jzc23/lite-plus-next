@@ -3129,7 +3129,7 @@ export function useUpsertRouteGroupMutation() {
   return useMutation({
     mutationFn: ({ id, input }: { id?: string; input: RouteGroupInput }) =>
       id
-        ? apiRequest<RouteGroup>(`/api/v1/route-groups/${id}`, { method: 'PUT', body: input })
+        ? apiRequest<RouteGroup>(`/api/v1/route-groups/${encodeURIComponent(id)}`, { method: 'PUT', body: input })
         : apiRequest<RouteGroup>('/api/v1/route-groups', { method: 'POST', body: input }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['route-groups'] });
@@ -3143,7 +3143,7 @@ export function useDeleteRouteGroupMutation() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) =>
-      apiRequest<{ ok: boolean }>(`/api/v1/route-groups/${id}`, { method: 'DELETE' }),
+      apiRequest<{ ok: boolean }>(`/api/v1/route-groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['route-groups'] });
       void qc.invalidateQueries({ queryKey: ['topology'] });

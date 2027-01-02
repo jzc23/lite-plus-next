@@ -448,19 +448,31 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 	hasExplicitMatch := false
 	if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled {
 		customLines := parseMihomoCustomRuleLines(mihomoCfg.CustomRules)
-		if len(customLines) > 0 {
+		var nonMatchCustom []string
+		var customMatchLines []string
+		for _, line := range customLines {
+			if strings.HasPrefix(strings.ToUpper(line), "MATCH,") {
+				customMatchLines = append(customMatchLines, line)
+				hasExplicitMatch = true
+			} else {
+				nonMatchCustom = append(nonMatchCustom, line)
+			}
+		}
+		if len(nonMatchCustom) > 0 {
 			sb.WriteString("  # Custom Mihomo Rules\n")
-			for _, line := range customLines {
-				sb.WriteString("  - " + line + "\n")
-				if strings.HasPrefix(strings.ToUpper(line), "MATCH,") {
-					hasExplicitMatch = true
-				}
+			for _, line := range nonMatchCustom {
+				sb.WriteString("  - " + yamlQuote(line) + "\n")
 			}
 		}
 		if len(metaRuleLines) > 0 {
 			sb.WriteString("  # MetaCubeX/meta-rules-dat Rule Sets\n")
 			for _, line := range metaRuleLines {
-				sb.WriteString("  - " + line + "\n")
+				sb.WriteString("  - " + yamlQuote(line) + "\n")
+			}
+		}
+		if len(customMatchLines) > 0 {
+			for _, line := range customMatchLines {
+				sb.WriteString("  - " + yamlQuote(line) + "\n")
 			}
 		}
 		if mihomoCfg.Mode == MihomoRulesModeReplace || useCustomGroups {
@@ -482,7 +494,7 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 						matchTarget = "🐟 漏网之鱼"
 					}
 				}
-				sb.WriteString("  - MATCH," + matchTarget + "\n")
+				sb.WriteString("  - " + yamlQuote("MATCH,"+matchTarget) + "\n")
 			}
 		}
 	}

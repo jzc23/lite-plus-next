@@ -763,41 +763,49 @@ func (s *Service) ApplyTopologyBatch(ctx context.Context, req TopologyApplyReque
 					}
 				}
 				// 2. Routes (in route groups or legacy flat routes) targeting or failing over to ob.Tag
+				// Buffer rows and close the cursor before any nested query to avoid deadlocking SQLite's MaxOpenConns(1) pool.
+				type routeRef struct {
+					gid       sql.NullString
+					nodesJSON string
+				}
+				var routeRefs []routeRef
 				if rows, rerr := s.db.QueryContext(ctx, `
 					SELECT r.group_id, r.node_uuids_json
 					FROM routes r
 					WHERE LOWER(r.target_outbound_tag) = LOWER(?) OR LOWER(r.backup_outbound_tag) = LOWER(?)
 				`, ob.Tag, ob.Tag); rerr == nil {
-					defer rows.Close()
 					for rows.Next() {
-						var gid sql.NullString
-						var nodesJSON string
-						if rows.Scan(&gid, &nodesJSON) == nil {
-							if nodeUUID == "" {
+						var ref routeRef
+						if rows.Scan(&ref.gid, &ref.nodesJSON) == nil {
+							routeRefs = append(routeRefs, ref)
+						}
+					}
+					_ = rows.Close()
+				}
+				for _, ref := range routeRefs {
+					if nodeUUID == "" {
+						return true
+					}
+					if ref.gid.Valid && ref.gid.String != "" {
+						// Check if any bound inbound of this group belongs to nodeUUID
+						var cnt int
+						_ = s.db.QueryRowContext(ctx, `
+							SELECT COUNT(1) FROM route_group_bindings b
+							JOIN inbounds i ON i.id = b.inbound_id
+							WHERE b.group_id = ? AND i.node_uuid = ?
+						`, ref.gid.String, nodeUUID).Scan(&cnt)
+						if cnt > 0 {
+							return true
+						}
+					} else {
+						var nlist []string
+						_ = json.Unmarshal([]byte(ref.nodesJSON), &nlist)
+						if len(nlist) == 0 {
+							return true
+						}
+						for _, u := range nlist {
+							if u == nodeUUID {
 								return true
-							}
-							if gid.Valid && gid.String != "" {
-								// Check if any bound inbound of this group belongs to nodeUUID
-								var cnt int
-								_ = s.db.QueryRowContext(ctx, `
-									SELECT COUNT(1) FROM route_group_bindings b
-									JOIN inbounds i ON i.id = b.inbound_id
-									WHERE b.group_id = ? AND i.node_uuid = ?
-								`, gid.String, nodeUUID).Scan(&cnt)
-								if cnt > 0 {
-									return true
-								}
-							} else {
-								var nlist []string
-								_ = json.Unmarshal([]byte(nodesJSON), &nlist)
-								if len(nlist) == 0 {
-									return true
-								}
-								for _, u := range nlist {
-									if u == nodeUUID {
-										return true
-									}
-								}
 							}
 						}
 					}

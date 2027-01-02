@@ -322,7 +322,7 @@ func NormalizeAndValidateMihomoSubConfig(in MihomoSubConfig) (MihomoSubConfig, e
 				WithField("meta_rules")
 		}
 		target := strings.TrimSpace(r.Target)
-		if target == "" || strings.ContainsAny(target, "\r\n,\"'") || len(target) > 64 {
+		if target == "" || strings.ContainsAny(target, "\r\n,\"'\\") || len(target) > 64 {
 			return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("meta_rules[%d].target %q is invalid", idx, r.Target)).
 				WithField("meta_rules")
 		}
@@ -343,6 +343,11 @@ func NormalizeAndValidateMihomoSubConfig(in MihomoSubConfig) (MihomoSubConfig, e
 		})
 	}
 	out.MetaRules = cleanMeta
+
+	if len(out.ProxyGroups) > 0 {
+		out.Mode = MihomoRulesModeReplace
+		out.ExtraGroups = []string{}
+	}
 
 	if len(out.CustomRules) > maxMihomoCustomBytes {
 		return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, "custom_rules exceeds 128 KiB limit").
@@ -366,7 +371,7 @@ func NormalizeAndValidateMihomoSubConfig(in MihomoSubConfig) (MihomoSubConfig, e
 	return out, nil
 }
 
-// mihomoProviderKey returns a deterministic, YAML-safe provider identifier for a MetaCubeX rule set.
+// mihomoProviderKey returns a deterministic, collision-free, YAML-safe provider identifier for a MetaCubeX rule set.
 func mihomoProviderKey(kind, name string) string {
 	var b strings.Builder
 	b.WriteString("meta_")
@@ -378,6 +383,12 @@ func mihomoProviderKey(kind, name string) string {
 			b.WriteRune(r)
 		case r == '!':
 			b.WriteString("not_")
+		case r == '@':
+			b.WriteString("_at_")
+		case r == '.':
+			b.WriteString("_dot_")
+		case r == '_':
+			b.WriteString("__")
 		default:
 			b.WriteByte('_')
 		}

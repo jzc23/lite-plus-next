@@ -486,7 +486,8 @@ func (m *Manager) NotifyPanelConnected() {
 		if m.healthCheckFn != nil {
 			if herr := m.healthCheckFn(); herr != nil {
 				m.mu.Unlock()
-				m.logger.Warn("post-upgrade local health check not ready yet; keeping boot watchdog armed", "err", herr)
+				m.logger.Warn("post-upgrade local health check not ready yet; scheduling retry while boot watchdog stays armed", "err", herr)
+				time.AfterFunc(2*time.Second, m.NotifyPanelConnected)
 				return
 			}
 		}

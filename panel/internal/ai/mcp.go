@@ -550,16 +550,35 @@ func redactArgsSummary(raw json.RawMessage) map[string]any {
 	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
 		return map[string]any{}
 	}
+	return redactMapRecursive(m)
+}
+
+func redactMapRecursive(m map[string]any) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {
 		lk := strings.ToLower(k)
-		if strings.Contains(lk, "secret") || strings.Contains(lk, "password") || strings.Contains(lk, "token") || strings.Contains(lk, "key_pem") {
+		if strings.Contains(lk, "secret") || strings.Contains(lk, "password") || strings.Contains(lk, "token") || strings.Contains(lk, "key_pem") || strings.Contains(lk, "private_key") {
 			out[k] = "***REDACTED***"
 			continue
 		}
-		out[k] = v
+		out[k] = redactValueRecursive(v)
 	}
 	return out
+}
+
+func redactValueRecursive(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return redactMapRecursive(tv)
+	case []any:
+		cp := make([]any, len(tv))
+		for i, item := range tv {
+			cp[i] = redactValueRecursive(item)
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 func toAPIError(err error) *apierr.Error {

@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -446,14 +447,7 @@ func (m *Manager) RedirectHandler() http.Handler {
 			return
 		}
 		site := m.matchSite(r.Host)
-		targetDomain := site.Domain
-		if targetDomain == "" {
-			host := r.Host
-			if h, _, err := net.SplitHostPort(host); err == nil {
-				host = h
-			}
-			targetDomain = host
-		}
+		targetDomain := strings.TrimSpace(site.Domain)
 		if targetDomain == "" {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -538,26 +532,59 @@ func (m *Manager) ensureCustomTemplateBundle(ctx context.Context, templateID, bu
 	}
 
 	downloadURL := strings.TrimSpace(bundleURL)
+	panelBase := strings.TrimRight(strings.TrimSpace(m.cfg.PanelBaseURL), "/")
 	if strings.HasPrefix(downloadURL, "/") {
-		base := strings.TrimRight(strings.TrimSpace(m.cfg.PanelBaseURL), "/")
-		if base == "" {
+		if panelBase == "" {
 			return fmt.Errorf("panel base URL not configured for relative bundle URL %s", downloadURL)
 		}
-		downloadURL = base + downloadURL
+		downloadURL = panelBase + downloadURL
+	}
+	dlParsed, err := url.Parse(downloadURL)
+	if err != nil || (dlParsed.Scheme != "http" && dlParsed.Scheme != "https") || dlParsed.Host == "" {
+		return fmt.Errorf("invalid decoy template bundle URL")
+	}
+	trustedPanel := false
+	if panelBase != "" {
+		if pbParsed, perr := url.Parse(panelBase); perr == nil &&
+			strings.EqualFold(pbParsed.Scheme, dlParsed.Scheme) &&
+			strings.EqualFold(pbParsed.Host, dlParsed.Host) {
+			trustedPanel = true
+		}
+	}
+	if !trustedPanel && !strings.EqualFold(dlParsed.Scheme, "https") {
+		return fmt.Errorf("external decoy template bundle URL must use https")
 	}
 
-	client := m.cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+	baseClient := m.cfg.HTTPClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 30 * time.Second}
 	}
+	safeClient := *baseClient
+	origHost := dlParsed.Host
+	origScheme := dlParsed.Scheme
+	safeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("stopped after 5 redirects")
+		}
+		if strings.EqualFold(origScheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("refusing redirect downgrade from https to %s", req.URL.Scheme)
+		}
+		if !strings.EqualFold(req.URL.Host, origHost) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return err
 	}
-	if tok := strings.TrimSpace(m.cfg.BearerToken); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if trustedPanel {
+		if tok := strings.TrimSpace(m.cfg.BearerToken); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
 	}
-	resp, err := client.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
 		return err
 	}

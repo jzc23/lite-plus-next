@@ -181,6 +181,7 @@ func RenderNFTablesScript(enabled bool, wl []netip.Prefix, bans map[string]banEn
 		if mode == "enforce" {
 			verdict = "counter drop"
 		}
+		safePolID := strings.NewReplacer("\"", "", "\\", "", "\r", "", "\n", "").Replace(strings.TrimSpace(pol.ID))
 		// SYN rate limit with 60s dynamic meter.
 		if pol.SynRate > 0 {
 			burst := pol.SynBurst
@@ -188,16 +189,16 @@ func RenderNFTablesScript(enabled bool, wl []netip.Prefix, bans map[string]banEn
 				burst = pol.SynRate * 2
 			}
 			b.WriteString(fmt.Sprintf("        tcp dport %d tcp flags syn meter syn4_%d size 65535 { ip saddr timeout 60s limit rate over %d/second burst %d packets } %s comment \"pol:%s:syn\"\n",
-				pol.Port, idx, pol.SynRate, burst, verdict, pol.ID))
+				pol.Port, idx, pol.SynRate, burst, verdict, safePolID))
 			b.WriteString(fmt.Sprintf("        tcp dport %d tcp flags syn meter syn6_%d size 65535 { ip6 saddr timeout 60s limit rate over %d/second burst %d packets } %s comment \"pol:%s:syn6\"\n",
-				pol.Port, idx, pol.SynRate, burst, verdict, pol.ID))
+				pol.Port, idx, pol.SynRate, burst, verdict, safePolID))
 		}
 		// Single-IP concurrent TCP connection limit (ct count over N).
 		if pol.ConnLimit > 0 {
 			b.WriteString(fmt.Sprintf("        tcp dport %d ct state new meter conn4_%d size 65535 { ip saddr ct count over %d } %s comment \"pol:%s:conn\"\n",
-				pol.Port, idx, pol.ConnLimit, verdict, pol.ID))
+				pol.Port, idx, pol.ConnLimit, verdict, safePolID))
 			b.WriteString(fmt.Sprintf("        tcp dport %d ct state new meter conn6_%d size 65535 { ip6 saddr ct count over %d } %s comment \"pol:%s:conn6\"\n",
-				pol.Port, idx, pol.ConnLimit, verdict, pol.ID))
+				pol.Port, idx, pol.ConnLimit, verdict, safePolID))
 		}
 	}
 

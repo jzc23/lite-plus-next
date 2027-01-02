@@ -104,11 +104,11 @@ func TestMihomoMetaRulesProvidersPrependAndReplace(t *testing.T) {
 		`meta_geoip_telegram:`,
 		`behavior: ipcidr`,
 		`url: "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs"`,
-		`- DOMAIN-SUFFIX,emby.example.com,Emby`,
-		`- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve`,
-		`- RULE-SET,meta_geosite_category_ads_all,REJECT`,
-		`- RULE-SET,meta_geosite_geolocation_not_cn,Proxy`,
-		`- RULE-SET,meta_geoip_telegram,Telegram,no-resolve`,
+		`- "DOMAIN-SUFFIX,emby.example.com,Emby"`,
+		`- "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"`,
+		`- "RULE-SET,meta_geosite_category_ads_all,REJECT"`,
+		`- "RULE-SET,meta_geosite_geolocation_not_cn,Proxy"`,
+		`- "RULE-SET,meta_geoip_telegram,Telegram,no-resolve"`,
 		`# Built-in Zero-Template Presets`,
 		`- GEOIP,CN,DIRECT,no-resolve`,
 	} {
@@ -129,8 +129,8 @@ func TestMihomoMetaRulesProvidersPrependAndReplace(t *testing.T) {
 	if !strings.Contains(replaceOut.Body, `- name: "🐟 漏网之鱼"`) {
 		t.Errorf("mihomo default groups should include selectable 🐟 漏网之鱼 group")
 	}
-	if !strings.Contains(replaceOut.Body, "  - MATCH,🐟 漏网之鱼\n") {
-		t.Errorf("replace mode should ensure fallback MATCH,🐟 漏网之鱼")
+	if !strings.Contains(replaceOut.Body, "  - \"MATCH,🐟 漏网之鱼\"\n") {
+		t.Errorf("replace mode should ensure fallback MATCH,🐟 漏网之鱼, got:\n%s", replaceOut.Body)
 	}
 }
 
@@ -234,9 +234,9 @@ func TestMihomoCustomProxyGroupsAndMatchTarget(t *testing.T) {
 		`tolerance: 40`,
 		`- name: "🇯🇵 日本节点"`,
 		`- name: "🤖 我的AI"`,
-		`- RULE-SET,meta_geosite_openai,🤖 我的AI`,
-		`- RULE-SET,meta_geoip_cn,DIRECT,no-resolve`,
-		`- MATCH,🚀 节点选择`,
+		`- "RULE-SET,meta_geosite_openai,🤖 我的AI"`,
+		`- "RULE-SET,meta_geoip_cn,DIRECT,no-resolve"`,
+		`- "MATCH,🚀 节点选择"`,
 	} {
 		if !strings.Contains(out.Body, want) {
 			t.Errorf("custom proxy groups output missing %q\n%s", want, out.Body)

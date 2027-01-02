@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/db"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -1244,6 +1246,16 @@ func (s *Service) ProbeOutbound(ctx context.Context, req OutboundProbeRequest) (
 	testURL := strings.TrimSpace(req.TestURL)
 	if testURL == "" {
 		testURL = "https://www.gstatic.com/generate_204"
+	} else {
+		u, err := netguard.ValidateURLSyntax(testURL, false)
+		if err != nil {
+			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "invalid test_url: "+err.Error()).WithField("test_url")
+		}
+		if addr, perr := netip.ParseAddr(strings.TrimSuffix(u.Hostname(), ".")); perr == nil {
+			if cerr := netguard.CheckAddr(addr); cerr != nil {
+				return nil, apierr.Forbidden(apierr.CodeSSRFBlocked, "test_url cannot target private/loopback IP: "+cerr.Error()).WithField("test_url")
+			}
+		}
 	}
 	timeoutSec := req.TimeoutSec
 	if timeoutSec <= 0 || timeoutSec > 30 {

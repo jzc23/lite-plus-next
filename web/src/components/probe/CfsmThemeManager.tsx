@@ -705,7 +705,17 @@ export function CfsmThemeManager() {
                         variant="outline"
                         size="sm"
                         className="h-8 px-2 text-xs"
-                        onClick={() => window.open(theme.url, '_blank', 'noopener,noreferrer')}
+                        disabled={!theme.url || !/^https?:\/\//i.test(theme.url)}
+                        onClick={() => {
+                          try {
+                            const parsed = new URL(theme.url);
+                            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                              window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+                            }
+                          } catch {
+                            // ignore invalid URL
+                          }
+                        }}
                       >
                         <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                         <span>查看</span>

@@ -962,6 +962,12 @@ func (s *Service) executeTool(ctx context.Context, r *http.Request, name string,
 		if nodeUUID == "" {
 			return nil, apierr.BadRequest(apierr.CodeValidationFailed, "node_uuid is required").WithField("node_uuid")
 		}
+		if strings.EqualFold(strings.TrimSpace(in.Scope), "all") {
+			if p, ok := auth.PrincipalFromContext(ctx); !ok || p.Scope != auth.ScopeSession {
+				return nil, apierr.Forbidden(apierr.CodeAuthForbiddenScope, "toggle_ssh_access with scope='all' requires an interactive admin session; AI tokens may only open SSH for scope='my_ip'").
+					WithField("scope")
+			}
+		}
 		if strings.TrimSpace(in.ClientIP) == "" && r != nil {
 			in.ClientIP = auth.ClientIP(r)
 		}

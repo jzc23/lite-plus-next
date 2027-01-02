@@ -25,6 +25,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/notify"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 	"github.com/lite-plus/lite-plus-next/shared/crypto"
+	"github.com/lite-plus/lite-plus-next/shared/netguard"
 	"github.com/lite-plus/lite-plus-next/shared/wsproto"
 )
 
@@ -2180,10 +2181,7 @@ func DefaultReturnRouteClassifier() *ReturnRouteClassifier {
 	asnFlight := newIPFlightGroup()
 	rdapFlight := newIPFlightGroup()
 
-	rdapClient := &http.Client{
-		Timeout:       returnRouteRDAPTimeout,
-		CheckRedirect: rdapCheckRedirect,
-	}
+	rdapClient := netguard.NewSafeHTTPSClient(returnRouteRDAPTimeout, nil)
 
 	tier3Ctx := func(ctx context.Context, ipStr string) string {
 		addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))

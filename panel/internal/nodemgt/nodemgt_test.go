@@ -822,6 +822,7 @@ func TestCertsDecoysOutboundsCrossCoreRoutesAndSRSTest(t *testing.T) {
 		}
 	}))
 	defer geoSrv.Close()
+	svc.SetHTTPClient(geoSrv.Client())
 
 	_, err = svc.UpdateGeoDataConfig(ctx, nodemgt.GeoDataConfig{
 		OwnerRepo: "lite-plus/geo-rules", Branch: "release", MirrorBaseURL: geoSrv.URL + "/{path}", RefreshIntervalHours: 24,

@@ -62,7 +62,7 @@ func ReservedSSRFPrefixCount() int {
 
 // IsBlockedSSRFIP checks whether addr hits any of the 25 reserved IPv4/IPv6 ranges.
 func IsBlockedSSRFIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	// Check both raw (catches ::ffff:0:0/96) and unmapped IPv4 form.
@@ -100,6 +100,9 @@ func ValidateUpstreamURL(ctx context.Context, rawURL string, resolver HostResolv
 	if err != nil {
 		return nil, nil, apierr.BadRequest(apierr.CodeSSRFBlocked, "invalid upstream URL: "+err.Error())
 	}
+	if u.User != nil {
+		return nil, nil, apierr.BadRequest(apierr.CodeSSRFBlocked, "upstream URL must not contain userinfo")
+	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return nil, nil, apierr.BadRequest(apierr.CodeSSRFBlocked,
@@ -107,8 +110,8 @@ func ValidateUpstreamURL(ctx context.Context, rawURL string, resolver HostResolv
 			WithAllowedValues("http", "https")
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "" {
-		return nil, nil, apierr.BadRequest(apierr.CodeSSRFBlocked, "upstream URL missing host")
+	if host == "" || strings.Contains(host, "%") {
+		return nil, nil, apierr.BadRequest(apierr.CodeSSRFBlocked, "upstream URL missing or invalid host")
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return nil, nil, apierr.Forbidden(apierr.CodeSSRFBlocked, fmt.Sprintf("upstream host %q is blocked by SSRF policy", host))

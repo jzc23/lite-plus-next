@@ -215,6 +215,14 @@ func (m *Manager) ApplyConfig(ctx context.Context, payload wsproto.ProxyConfigAp
 		_ = m.mtprotoRunner.Stop(ctx)
 	}
 
+	// Reconcile built-in decoy web server sites before reloading proxy cores so
+	// 127.0.0.1:8080 / 127.0.0.1:8443 are already listening for NaiveProxy / Hysteria2 / REALITY.
+	if m.onDecoyApply != nil {
+		if err := m.onDecoyApply(ctx, payload.Decoys); err != nil {
+			m.logger.Warn("decoy reconcile warning", "err", err)
+		}
+	}
+
 	// Apply sing-box core.
 	var applyErr error
 	if hasSing {
@@ -253,13 +261,6 @@ func (m *Manager) ApplyConfig(ctx context.Context, payload wsproto.ProxyConfigAp
 			DrainedAnyTLS: drainedAnyTLS,
 			RolledBack:    rolledBack,
 		}, fmt.Errorf("apply proxy config failed (rolled_back=%v): %w", rolledBack, applyErr)
-	}
-
-	// Reconcile built-in decoy web server sites if wired.
-	if m.onDecoyApply != nil {
-		if err := m.onDecoyApply(ctx, payload.Decoys); err != nil {
-			m.logger.Warn("decoy reconcile warning", "err", err)
-		}
 	}
 
 	// Commit as last known good snapshot and persist to disk.

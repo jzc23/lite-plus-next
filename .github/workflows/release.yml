@@ -43,10 +43,16 @@ jobs:
       - name: Build cross-platform Go binaries
         env:
           CGO_ENABLED: '0'
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           mkdir -p release-dist
           LDFLAGS="-s -w"
-          PANEL_VERSION="${{ inputs.tag || github.ref_name }}"
+          PANEL_VERSION="${INPUT_TAG:-$REF_NAME}"
+          if ! [[ "$PANEL_VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$PANEL_VERSION" == *".."* ]]; then
+            echo "Invalid release tag: $PANEL_VERSION" >&2
+            exit 1
+          fi
           PANEL_COMMIT="$(git rev-parse --short=7 HEAD)"
           PANEL_LDFLAGS="-s -w -X github.com/lite-plus/lite-plus-next/panel/internal/api.Version=${PANEL_VERSION} -X github.com/lite-plus/lite-plus-next/panel/internal/api.Commit=${PANEL_COMMIT} -X github.com/lite-plus/lite-plus-next/shared/buildinfo.Version=${PANEL_VERSION} -X github.com/lite-plus/lite-plus-next/shared/buildinfo.Commit=${PANEL_COMMIT}"
           AGENT_TAGS="with_utls,with_quic,with_gvisor"

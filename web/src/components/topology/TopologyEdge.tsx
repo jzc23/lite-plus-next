@@ -5,7 +5,7 @@ import {
   useReactFlow,
   type EdgeProps,
 } from '@xyflow/react';
-import { useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { cn } from '@/lib/utils';
 import type { TopologyEdgeData } from './graphBuilder';
 
@@ -90,11 +90,15 @@ export function TopologyEdge({
     return '点击延迟数字重新测试（选中线条可点击删除或按 Delete）';
   })();
 
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragCleanupRef.current?.(), []);
+
   const startWireInteraction = (
     e: ReactPointerEvent<HTMLElement | SVGPathElement>,
     clickAction: 'select' | 'probe',
   ) => {
     e.stopPropagation();
+    dragCleanupRef.current?.();
     const startX = e.clientX;
     const startY = e.clientY;
     const dragThreshold = e.pointerType === 'touch' ? 8 : 4;
@@ -109,6 +113,9 @@ export function TopologyEdge({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -140,6 +147,7 @@ export function TopologyEdge({
       setDraggingOffset(null);
     };
 
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);

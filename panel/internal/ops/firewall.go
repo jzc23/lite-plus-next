@@ -440,7 +440,7 @@ func (s *Service) CreateFirewallRule(ctx context.Context, nodeUUID string, req U
 			return nil, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, nodeUUID); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, nodeUUID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -509,7 +509,7 @@ func (s *Service) UpdateFirewallRule(ctx context.Context, nodeUUID, ruleID strin
 		updated.Priority, boolToInt(updated.Enabled), updated.Comment, nowStr, ruleID, nodeUUID); err != nil {
 		return nil, err
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, nodeUUID)
+	_, _ = s.db.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, nodeUUID)
 	_, _ = s.PushFirewallApply(ctx, nodeUUID)
 	return updated, nil
 }
@@ -530,7 +530,7 @@ func (s *Service) DeleteFirewallRule(ctx context.Context, nodeUUID, ruleID strin
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM firewall_rules WHERE id = ? AND node_uuid = ?`, ruleID, nodeUUID); err != nil {
 		return err
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, db.FormatUTC(s.now().UTC()), nodeUUID)
+	_, _ = s.db.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, db.FormatUTC(s.now().UTC()), nodeUUID)
 	_, _ = s.PushFirewallApply(ctx, nodeUUID)
 	return nil
 }
@@ -617,7 +617,7 @@ func (s *Service) AdoptFirewallRules(ctx context.Context, nodeUUID string, hostR
 		}
 		imported = append(imported, r)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, nodeUUID); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, nodeUUID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -861,7 +861,7 @@ func (s *Service) CreateSSHWhitelistEntry(ctx context.Context, req CreateSSHWhit
 
 	// Push updated SSH whitelist to affected nodes (Spec 7.4.A: global changes push to all SSH-tightened nodes).
 	if scope == "node" && nodePtr != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, *nodePtr)
+		_, _ = s.db.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, *nodePtr)
 		_, _ = s.PushFirewallApply(ctx, *nodePtr)
 	} else if scope == "global" {
 		s.pushFirewallToSSHEnabledNodes(ctx, nowStr)
@@ -931,7 +931,7 @@ func (s *Service) DeleteSSHWhitelistEntry(ctx context.Context, id string) error 
 	}
 	nowStr := db.FormatUTC(s.now().UTC())
 	if scope == "node" && nodeSQL.Valid && nodeSQL.String != "" {
-		_, _ = s.db.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, nodeSQL.String)
+		_, _ = s.db.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, nodeSQL.String)
 		_, _ = s.PushFirewallApply(ctx, nodeSQL.String)
 	} else if scope == "global" {
 		s.pushFirewallToSSHEnabledNodes(ctx, nowStr)
@@ -954,7 +954,7 @@ func (s *Service) pushFirewallToSSHEnabledNodes(ctx context.Context, nowStr stri
 	_ = rows.Close()
 
 	for _, u := range uuids {
-		_, _ = s.db.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, u)
+		_, _ = s.db.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, u)
 		_, _ = s.PushFirewallApply(ctx, u)
 	}
 }
@@ -1033,7 +1033,7 @@ func (s *Service) UpdateSSHNode(ctx context.Context, nodeUUID string, req Update
 	`, newPort, boolToInt(newEnabled), nowStr, nodeUUID); err != nil {
 		return nil, err
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, nodeUUID)
+	_, _ = s.db.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, nodeUUID)
 	_, _ = s.PushFirewallApply(ctx, nodeUUID)
 
 	grants, _ := s.ListActiveSSHTempGrants(ctx, nodeUUID)
@@ -1069,7 +1069,7 @@ func (s *Service) SetNodeSSHPublicFromBot(ctx context.Context, nodeUUID string, 
 			UPDATE ssh_temp_grants SET revoked_at = ? WHERE node_uuid = ? AND revoked_at IS NULL
 		`, nowStr, nodeUUID)
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE firewall_node_policies SET revision = revision + 1, updated_at = ? WHERE node_uuid = ?`, nowStr, nodeUUID)
+	_, _ = s.db.ExecContext(ctx, `INSERT INTO firewall_node_policies(node_uuid, updated_at, revision) VALUES(?2, ?1, 2) ON CONFLICT(node_uuid) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at`, nowStr, nodeUUID)
 	_, _ = s.PushFirewallApply(ctx, nodeUUID)
 	if s.audit != nil {
 		act := "firewall.ssh.bot_open"
@@ -1283,7 +1283,7 @@ func validateFirewallRuleRequest(req UpsertFirewallRuleRequest, sshPort int) ([]
 		return nil, nil, "", "", "", 0, false, apierr.BadRequest(apierr.CodeValidationFailed, err.Error()).WithField("port")
 	}
 	// Hard Red Line: SSH port rules MUST be managed exclusively under Tab 2 (/api/v1/firewall/ssh).
-	if port == strconv.Itoa(sshPort) && containsString(protos, "tcp") {
+	if containsString(protos, "tcp") && (port == strconv.Itoa(sshPort) || (strings.EqualFold(strings.TrimSpace(req.Action), "deny") && portExprCoversPort(port, sshPort))) {
 		return nil, nil, "", "", "", 0, false, apierr.BadRequest(apierr.CodeValidationFailed, "SSH port rules must be managed exclusively under Tab 2 (/api/v1/firewall/ssh)").
 			WithField("port")
 	}
@@ -1363,6 +1363,24 @@ func validateFirewallRuleRequest(req UpsertFirewallRuleRequest, sshPort int) ([]
 
 func validatePortExpr(port string) error {
 	return georule.ValidatePortExpr(port)
+}
+
+func portExprCoversPort(expr string, target int) bool {
+	expr = strings.TrimSpace(expr)
+	if expr == "*" {
+		return true
+	}
+	if strings.Contains(expr, "-") {
+		parts := strings.SplitN(expr, "-", 2)
+		lo, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+		hi, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err1 == nil && err2 == nil && target >= lo && target <= hi {
+			return true
+		}
+		return false
+	}
+	p, err := strconv.Atoi(expr)
+	return err == nil && p == target
 }
 
 func (s *Service) isNodeConnected(nodeUUID string) bool {

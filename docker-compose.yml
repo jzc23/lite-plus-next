@@ -42,6 +42,7 @@ services:
         condition: service_healthy
     environment:
       LITE_AGENT_ENDPOINT: "ws://panel:8080/api/agent/ws"
+      LITE_AGENT_ALLOW_INSECURE_WS: "true"
       LITE_AGENT_TOKEN: "${LITE_AGENT_1_TOKEN:?set LITE_AGENT_1_TOKEN in .env}"
       LITE_AGENT_DATA_DIR: "/opt/lite-plus-agent"
       LITE_AGENT_DISABLE_PUBLIC_IP_PROBE: "${LITE_AGENT_DISABLE_PUBLIC_IP_PROBE:-true}"
@@ -68,6 +69,7 @@ services:
         condition: service_healthy
     environment:
       LITE_AGENT_ENDPOINT: "ws://panel:8080/api/agent/ws"
+      LITE_AGENT_ALLOW_INSECURE_WS: "true"
       LITE_AGENT_TOKEN: "${LITE_AGENT_2_TOKEN:?set LITE_AGENT_2_TOKEN in .env}"
       LITE_AGENT_DATA_DIR: "/opt/lite-plus-agent"
       LITE_AGENT_DISABLE_PUBLIC_IP_PROBE: "${LITE_AGENT_DISABLE_PUBLIC_IP_PROBE:-true}"
