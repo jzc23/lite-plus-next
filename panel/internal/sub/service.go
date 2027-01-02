@@ -54,6 +54,11 @@ type Service struct {
 	kvUsageThreshold  int64
 	kvUsageMaxStale   time.Duration
 	kvSweepInterval   time.Duration
+
+	// Cached MetaCubeX/meta-rules-dat catalog
+	metaCatMu    sync.RWMutex
+	metaCatCache *MihomoMetaCatalog
+	metaCatAt    time.Time
 }
 
 // NewService creates a sub.Service with default SSRF-hardened UpstreamFetcher and KV throttle parameters.

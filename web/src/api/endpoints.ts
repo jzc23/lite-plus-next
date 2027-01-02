@@ -27,6 +27,8 @@ import type {
   CFSMThemeCommit,
   CFSMThemeMarketResponse,
   McpJsonRpcResponse,
+  MihomoMetaCatalog,
+  MihomoSubConfig,
   MonitorNodeReading,
   MonitorTargetItem,
   NotifyNodeSilence,
@@ -3184,5 +3186,47 @@ export function useTriggerPanelUpgradeMutation() {
         method: 'POST',
         body: payload ?? {},
       }),
+  });
+}
+
+export function useMihomoSubConfig(enabled = true) {
+  return useQuery({
+    queryKey: ['sub', 'mihomo-rules'],
+    queryFn: () => apiRequest<MihomoSubConfig>('/api/v1/sub/mihomo-rules'),
+    enabled,
+  });
+}
+
+export function useSaveMihomoSubConfigMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: MihomoSubConfig) =>
+      apiRequest<MihomoSubConfig>('/api/v1/sub/mihomo-rules', {
+        method: 'PUT',
+        body: payload,
+      }),
+    onSuccess: (saved) => {
+      qc.setQueryData(['sub', 'mihomo-rules'], saved);
+      void qc.invalidateQueries({ queryKey: ['sub'] });
+    },
+  });
+}
+
+export function useMihomoMetaCatalog(enabled = true) {
+  return useQuery({
+    queryKey: ['sub', 'mihomo-meta-catalog'],
+    queryFn: () => apiRequest<MihomoMetaCatalog>('/api/v1/sub/mihomo-meta-catalog'),
+    enabled,
+    staleTime: 10 * 60 * 1000,
+  });
+}
+
+export function useRefreshMihomoMetaCatalogMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiRequest<MihomoMetaCatalog>('/api/v1/sub/mihomo-meta-catalog?refresh=1'),
+    onSuccess: (cat) => {
+      qc.setQueryData(['sub', 'mihomo-meta-catalog'], cat);
+    },
   });
 }

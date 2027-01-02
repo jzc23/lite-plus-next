@@ -37,6 +37,9 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux, deps api.RouteDeps) {
 	}
 
 	mux.Handle("GET /api/v1/sub/preview/{user_id}", readScoped(s.handlePreviewUserSubscription))
+	mux.Handle("GET /api/v1/sub/mihomo-rules", readScoped(s.handleGetMihomoRules))
+	mux.Handle("PUT /api/v1/sub/mihomo-rules", operateScoped(s.handleSaveMihomoRules(deps.Audit)))
+	mux.Handle("GET /api/v1/sub/mihomo-meta-catalog", readScoped(s.handleGetMihomoMetaCatalog))
 	mux.Handle("POST /api/v1/sub/sync-kv", operateScoped(s.handleSyncKV(deps.Audit)))
 	mux.Handle("POST /api/v1/sub/migrate-legacy", sessionOnly(s.handleMigrateLegacy(deps.Audit)))
 }
@@ -103,7 +106,7 @@ func (s *Service) ServeSubscription(w http.ResponseWriter, r *http.Request, rawT
 		return
 	}
 
-	compiled := CompileTarget(target, uCtx.Nodes, uCtx.Username)
+	compiled := CompileTargetWithOptions(target, uCtx.Nodes, uCtx.Username, s.compileOptions(r.Context()))
 	w.Header().Set("Content-Type", compiled.ContentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s-%s"`, sanitizeFilename(uCtx.Username), compiled.Target))
 	w.WriteHeader(http.StatusOK)
@@ -179,7 +182,7 @@ func (s *Service) handlePreviewUserSubscription(w http.ResponseWriter, r *http.R
 	if target == "" {
 		target = TargetMihomo
 	}
-	compiled := CompileTarget(target, uCtx.Nodes, uCtx.Username)
+	compiled := CompileTargetWithOptions(target, uCtx.Nodes, uCtx.Username, s.compileOptions(r.Context()))
 	apierr.WriteJSON(w, http.StatusOK, map[string]any{
 		"user_id":       uCtx.UserID,
 		"username":      uCtx.Username,
@@ -190,6 +193,45 @@ func (s *Service) handlePreviewUserSubscription(w http.ResponseWriter, r *http.R
 		"warnings":      compiled.Warnings,
 		"body":          compiled.Body,
 	})
+}
+
+func (s *Service) handleGetMihomoRules(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.GetMihomoSubConfig(r.Context())
+	if err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	apierr.WriteJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Service) handleSaveMihomoRules(auditSvc *audit.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in MihomoSubConfig
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			apierr.WriteError(w, apierr.BadRequest(apierr.CodeInvalidArgument, "invalid json payload"))
+			return
+		}
+		saved, err := s.SaveMihomoSubConfig(r.Context(), in)
+		if err != nil {
+			apierr.WriteError(w, err)
+			return
+		}
+		recordSubAudit(r, auditSvc, "sub.mihomo_rules.save", "system_settings", settingKeyMihomoSubConfig, map[string]any{
+			"enabled":       saved.Enabled,
+			"unified_delay": saved.UnifiedDelay,
+			"test_url":      saved.TestURL,
+			"mode":          saved.Mode,
+			"meta_rules":    len(saved.MetaRules),
+			"extra_groups":  len(saved.ExtraGroups),
+		})
+		apierr.WriteJSON(w, http.StatusOK, saved)
+	}
+}
+
+func (s *Service) handleGetMihomoMetaCatalog(w http.ResponseWriter, r *http.Request) {
+	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	cat := s.GetMihomoMetaCatalog(r.Context(), refresh)
+	apierr.WriteJSON(w, http.StatusOK, cat)
 }
 
 func (s *Service) handleSyncKV(auditSvc *audit.Service) http.HandlerFunc {

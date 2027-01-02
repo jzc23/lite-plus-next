@@ -50,8 +50,9 @@ type kvPushRecord struct {
 func (s *Service) BuildKVPayload(u *UserSubContext) KVSubPayload {
 	targets := make(map[string]string, len(AllTargets))
 	h := sha256.New()
+	opts := s.compileOptions(context.Background())
 	for _, t := range AllTargets {
-		ct := CompileTarget(t, u.Nodes, u.Username)
+		ct := CompileTargetWithOptions(t, u.Nodes, u.Username, opts)
 		targets[t] = ct.Body
 		_, _ = h.Write([]byte(t))
 		_, _ = h.Write([]byte{0})

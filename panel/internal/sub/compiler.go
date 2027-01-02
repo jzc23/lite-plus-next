@@ -62,18 +62,29 @@ type CompiledTarget struct {
 // CompileTarget renders all nodes into the requested zero-template client configuration with built-in rule presets
 // (CN Direct / AI / Streaming / Crypto non-US / Advertising block) and per-node compatibility filtering.
 func CompileTarget(target string, nodes []SubNode, profileName string) CompiledTarget {
+	return CompileTargetWithOptions(target, nodes, profileName, nil)
+}
+
+// CompileTargetWithOptions renders all nodes into the requested client configuration with optional
+// target-specific overrides (such as Mihomo unified-delay, custom test_url, and MetaCubeX rules).
+func CompileTargetWithOptions(target string, nodes []SubNode, profileName string, opts *CompileOptions) CompiledTarget {
 	norm, ok := NormalizeTarget(target)
 	if !ok {
 		norm = TargetV2Ray
 	}
 	filtered, warnings := filterNodesForTarget(norm, nodes)
 
+	var mihomoCfg *MihomoSubConfig
+	if opts != nil && norm == TargetMihomo {
+		mihomoCfg = opts.Mihomo
+	}
+
 	switch norm {
 	case TargetMihomo, TargetClash, TargetStash:
 		return CompiledTarget{
 			Target:      norm,
 			ContentType: "text/yaml; charset=utf-8",
-			Body:        compileClashFamilyYAML(norm, filtered),
+			Body:        compileClashFamilyYAML(norm, filtered, mihomoCfg),
 			NodeCount:   len(filtered),
 			Warnings:    warnings,
 		}
@@ -229,11 +240,14 @@ func nodeIncompatibleReason(target string, n SubNode) string {
 // 1. Clash / Mihomo / Stash YAML Compiler
 // ============================================================================
 
-func compileClashFamilyYAML(target string, nodes []SubNode) string {
+func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSubConfig) string {
 	var sb strings.Builder
 	sb.WriteString("# Lite-Plus Next · Zero-Template " + strings.ToUpper(target) + " Configuration\n")
-	sb.WriteString("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: warning\nipv6: true\n\n")
-	sb.WriteString("proxies:\n")
+	sb.WriteString("mixed-port: 7890\nallow-lan: false\nmode: rule\nlog-level: warning\nipv6: true\n")
+	if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.UnifiedDelay {
+		sb.WriteString("unified-delay: true\n")
+	}
+	sb.WriteString("\nproxies:\n")
 
 	proxyNames := make([]string, 0, len(nodes))
 	for _, n := range nodes {
@@ -281,10 +295,15 @@ func compileClashFamilyYAML(target string, nodes []SubNode) string {
 		return b.String()
 	}
 
+	testURL := DefaultMihomoTestURL
+	if target == TargetMihomo && mihomoCfg != nil && strings.TrimSpace(mihomoCfg.TestURL) != "" {
+		testURL = strings.TrimSpace(mihomoCfg.TestURL)
+	}
+
 	sb.WriteString("\nproxy-groups:\n")
 	sb.WriteString("  - name: \"Proxy\"\n    type: select\n    proxies:\n")
 	sb.WriteString(groupMembers("Auto"))
-	sb.WriteString("  - name: \"Auto\"\n    type: url-test\n    url: \"https://www.gstatic.com/generate_204\"\n    interval: 300\n    proxies:\n")
+	sb.WriteString("  - name: \"Auto\"\n    type: url-test\n    url: " + yamlQuote(testURL) + "\n    interval: 300\n    proxies:\n")
 	sb.WriteString(groupMembers())
 	sb.WriteString("  - name: \"AI\"\n    type: select\n    proxies:\n")
 	sb.WriteString(groupMembers("Proxy"))
@@ -293,28 +312,113 @@ func compileClashFamilyYAML(target string, nodes []SubNode) string {
 	sb.WriteString("  - name: \"Crypto\"\n    type: select\n    proxies:\n")
 	sb.WriteString(cryptoMembers())
 
+	if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled && len(mihomoCfg.ExtraGroups) > 0 {
+		for _, grp := range mihomoCfg.ExtraGroups {
+			sb.WriteString("  - name: " + yamlQuote(grp) + "\n    type: select\n    proxies:\n")
+			sb.WriteString(groupMembers("Proxy"))
+		}
+	}
+
+	// Render MetaCubeX/meta-rules-dat rule-providers for enabled Mihomo meta_rules.
+	var metaRuleLines []string
+	if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled {
+		cdnBase := strings.TrimRight(strings.TrimSpace(mihomoCfg.RulesCDNBase), "/")
+		if cdnBase == "" {
+			cdnBase = DefaultMihomoRulesCDNBase
+		}
+		type providerSpec struct {
+			key      string
+			behavior string
+			url      string
+		}
+		seenProviders := make(map[string]struct{})
+		providers := make([]providerSpec, 0, len(mihomoCfg.MetaRules))
+		for _, r := range mihomoCfg.MetaRules {
+			if !r.Enabled {
+				continue
+			}
+			key := mihomoProviderKey(r.Kind, r.Name)
+			if _, dup := seenProviders[key]; !dup {
+				seenProviders[key] = struct{}{}
+				behavior := "domain"
+				if r.Kind == "geoip" {
+					behavior = "ipcidr"
+				}
+				providers = append(providers, providerSpec{
+					key:      key,
+					behavior: behavior,
+					url:      fmt.Sprintf("%s/geo/%s/%s.mrs", cdnBase, r.Kind, r.Name),
+				})
+			}
+			ruleLine := fmt.Sprintf("RULE-SET,%s,%s", key, r.Target)
+			if r.Kind == "geoip" && r.NoResolve {
+				ruleLine += ",no-resolve"
+			}
+			metaRuleLines = append(metaRuleLines, ruleLine)
+		}
+		if len(providers) > 0 {
+			sb.WriteString("\nrule-providers:\n")
+			for _, p := range providers {
+				sb.WriteString("  " + p.key + ":\n")
+				sb.WriteString("    type: http\n")
+				sb.WriteString("    behavior: " + p.behavior + "\n")
+				sb.WriteString("    format: mrs\n")
+				sb.WriteString("    url: " + yamlQuote(p.url) + "\n")
+				sb.WriteString("    interval: 86400\n")
+			}
+		}
+	}
+
 	sb.WriteString("\nrules:\n")
-	sb.WriteString("  # Built-in Zero-Template Presets: Advertising / AI / Streaming / Crypto / CN Direct\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,doubleclick.net,REJECT\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,googlesyndication.com,REJECT\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,openai.com,AI\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,chatgpt.com,AI\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,anthropic.com,AI\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,claude.ai,AI\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,gemini.google.com,AI\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,githubcopilot.com,AI\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,youtube.com,Streaming\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,googlevideo.com,Streaming\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,netflix.com,Streaming\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,disneyplus.com,Streaming\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,binance.com,Crypto\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,okx.com,Crypto\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,cn,DIRECT\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,baidu.com,DIRECT\n")
-	sb.WriteString("  - DOMAIN-SUFFIX,qq.com,DIRECT\n")
-	sb.WriteString("  - GEOIP,PRIVATE,DIRECT,no-resolve\n")
-	sb.WriteString("  - GEOIP,CN,DIRECT\n")
-	sb.WriteString("  - MATCH,Proxy\n")
+	writeBuiltInRules := true
+	hasExplicitMatch := false
+	if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled {
+		customLines := parseMihomoCustomRuleLines(mihomoCfg.CustomRules)
+		if len(customLines) > 0 {
+			sb.WriteString("  # Custom Mihomo Rules\n")
+			for _, line := range customLines {
+				sb.WriteString("  - " + line + "\n")
+				if strings.HasPrefix(strings.ToUpper(line), "MATCH,") {
+					hasExplicitMatch = true
+				}
+			}
+		}
+		if len(metaRuleLines) > 0 {
+			sb.WriteString("  # MetaCubeX/meta-rules-dat Rule Sets\n")
+			for _, line := range metaRuleLines {
+				sb.WriteString("  - " + line + "\n")
+			}
+		}
+		if mihomoCfg.Mode == MihomoRulesModeReplace {
+			writeBuiltInRules = false
+			if !hasExplicitMatch {
+				sb.WriteString("  - MATCH,Proxy\n")
+			}
+		}
+	}
+	if writeBuiltInRules {
+		sb.WriteString("  # Built-in Zero-Template Presets: Advertising / AI / Streaming / Crypto / CN Direct\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,doubleclick.net,REJECT\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,googlesyndication.com,REJECT\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,openai.com,AI\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,chatgpt.com,AI\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,anthropic.com,AI\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,claude.ai,AI\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,gemini.google.com,AI\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,githubcopilot.com,AI\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,youtube.com,Streaming\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,googlevideo.com,Streaming\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,netflix.com,Streaming\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,disneyplus.com,Streaming\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,binance.com,Crypto\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,okx.com,Crypto\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,cn,DIRECT\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,baidu.com,DIRECT\n")
+		sb.WriteString("  - DOMAIN-SUFFIX,qq.com,DIRECT\n")
+		sb.WriteString("  - GEOIP,PRIVATE,DIRECT,no-resolve\n")
+		sb.WriteString("  - GEOIP,CN,DIRECT\n")
+		sb.WriteString("  - MATCH,Proxy\n")
+	}
 	return sb.String()
 }
 

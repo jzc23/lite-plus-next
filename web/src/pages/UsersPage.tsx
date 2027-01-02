@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  SlidersHorizontal,
   Trash2,
   UserX,
   Wifi,
@@ -29,6 +30,7 @@ import {
   useUserOnlineIps,
 } from '@/api/endpoints';
 import type { ProxyUserItem, UserExtraLinkItem, UserGrantRef } from '@/api/types';
+import { MihomoRulesModal } from '@/components/MihomoRulesModal';
 import { Button } from '@/components/ui/button';
 import {
   Card,
@@ -158,6 +160,7 @@ export function UsersPage() {
   const [subCopiedKey, setSubCopiedKey] = useState<string | null>(null);
   const [subModalNotice, setSubModalNotice] = useState<string | null>(null);
   const [subModalError, setSubModalError] = useState<unknown>(null);
+  const [mihomoRulesOpen, setMihomoRulesOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorState, setErrorState] = useState<unknown>(null);
 
@@ -593,6 +596,14 @@ export function UsersPage() {
                 { value: 'expired', label: '已过期' },
               ]}
             />
+            <Button
+              variant="outline"
+              onClick={() => setMihomoRulesOpen(true)}
+              className="flex-1 sm:flex-none"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Mihomo 规则</span>
+            </Button>
             <Button onClick={openNew} className="flex-1 sm:flex-none">
               <Plus className="h-3.5 w-3.5" />
               <span>新建用户</span>
@@ -1897,6 +1908,12 @@ export function UsersPage() {
           </div>
         )}
       </Modal>
+
+      <MihomoRulesModal
+        open={mihomoRulesOpen}
+        onClose={() => setMihomoRulesOpen(false)}
+        onSaved={(msg) => setNotice(msg)}
+      />
     </section>
   );
 }

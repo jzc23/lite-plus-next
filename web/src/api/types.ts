@@ -1339,3 +1339,31 @@ export interface TopologyApplyResult {
   affected_nodes: string[];
   warnings?: string[];
 }
+
+export interface MihomoMetaRuleItem {
+  kind: 'geosite' | 'geoip';
+  name: string;
+  target: string;
+  no_resolve?: boolean;
+  enabled: boolean;
+}
+
+export interface MihomoSubConfig {
+  enabled: boolean;
+  unified_delay: boolean;
+  test_url: string;
+  rules_cdn_base: string;
+  mode: 'prepend' | 'replace';
+  extra_groups: string[];
+  meta_rules: MihomoMetaRuleItem[];
+  custom_rules: string;
+  updated_at?: string;
+}
+
+export interface MihomoMetaCatalog {
+  source: 'github' | 'builtin';
+  ref: string;
+  fetched_at?: string;
+  geosite: string[];
+  geoip: string[];
+}
