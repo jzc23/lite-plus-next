@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -300,22 +301,90 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 		testURL = strings.TrimSpace(mihomoCfg.TestURL)
 	}
 
-	sb.WriteString("\nproxy-groups:\n")
-	sb.WriteString("  - name: \"Proxy\"\n    type: select\n    proxies:\n")
-	sb.WriteString(groupMembers("Auto"))
-	sb.WriteString("  - name: \"Auto\"\n    type: url-test\n    url: " + yamlQuote(testURL) + "\n    interval: 300\n    proxies:\n")
-	sb.WriteString(groupMembers())
-	sb.WriteString("  - name: \"AI\"\n    type: select\n    proxies:\n")
-	sb.WriteString(groupMembers("Proxy"))
-	sb.WriteString("  - name: \"Streaming\"\n    type: select\n    proxies:\n")
-	sb.WriteString(groupMembers("Proxy"))
-	sb.WriteString("  - name: \"Crypto\"\n    type: select\n    proxies:\n")
-	sb.WriteString(cryptoMembers())
+	useCustomGroups := target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled && len(mihomoCfg.ProxyGroups) > 0
 
-	if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled && len(mihomoCfg.ExtraGroups) > 0 {
-		for _, grp := range mihomoCfg.ExtraGroups {
-			sb.WriteString("  - name: " + yamlQuote(grp) + "\n    type: select\n    proxies:\n")
-			sb.WriteString(groupMembers("Proxy"))
+	sb.WriteString("\nproxy-groups:\n")
+	if useCustomGroups {
+		for _, grp := range mihomoCfg.ProxyGroups {
+			gType := strings.ToLower(strings.TrimSpace(grp.Type))
+			if gType == "" {
+				gType = "select"
+			}
+			sb.WriteString("  - name: " + yamlQuote(grp.Name) + "\n")
+			sb.WriteString("    type: " + gType + "\n")
+			if gType == "url-test" || gType == "fallback" || gType == "load-balance" {
+				interval := grp.Interval
+				if interval <= 0 {
+					interval = 300
+				}
+				sb.WriteString("    url: " + yamlQuote(testURL) + "\n")
+				sb.WriteString(fmt.Sprintf("    interval: %d\n", interval))
+				if gType == "url-test" && grp.Tolerance > 0 {
+					sb.WriteString(fmt.Sprintf("    tolerance: %d\n", grp.Tolerance))
+				}
+			}
+
+			members := make([]string, 0, len(grp.Proxies)+len(proxyNames))
+			seenMember := make(map[string]struct{}, len(grp.Proxies)+len(proxyNames))
+			addMember := func(m string) {
+				if m == "" {
+					return
+				}
+				if _, dup := seenMember[m]; dup {
+					return
+				}
+				seenMember[m] = struct{}{}
+				members = append(members, m)
+			}
+			for _, ref := range grp.Proxies {
+				addMember(ref)
+			}
+			if grp.IncludeAllProxies == nil || *grp.IncludeAllProxies {
+				var filterRe *regexp.Regexp
+				if strings.TrimSpace(grp.Filter) != "" {
+					filterRe, _ = regexp.Compile(strings.TrimSpace(grp.Filter))
+				}
+				matched := 0
+				for _, pn := range proxyNames {
+					if filterRe != nil && !filterRe.MatchString(pn) {
+						continue
+					}
+					addMember(pn)
+					matched++
+				}
+				// If regex matched 0 nodes and there are no referenced groups, fall back to all nodes
+				// so Mihomo never rejects an empty proxy-group.
+				if matched == 0 && len(members) == 0 {
+					for _, pn := range proxyNames {
+						addMember(pn)
+					}
+				}
+			}
+			if len(members) == 0 {
+				addMember("DIRECT")
+			}
+			sb.WriteString("    proxies:\n")
+			for _, m := range members {
+				sb.WriteString("      - " + yamlQuote(m) + "\n")
+			}
+		}
+	} else {
+		sb.WriteString("  - name: \"Proxy\"\n    type: select\n    proxies:\n")
+		sb.WriteString(groupMembers("Auto"))
+		sb.WriteString("  - name: \"Auto\"\n    type: url-test\n    url: " + yamlQuote(testURL) + "\n    interval: 300\n    proxies:\n")
+		sb.WriteString(groupMembers())
+		sb.WriteString("  - name: \"AI\"\n    type: select\n    proxies:\n")
+		sb.WriteString(groupMembers("Proxy"))
+		sb.WriteString("  - name: \"Streaming\"\n    type: select\n    proxies:\n")
+		sb.WriteString(groupMembers("Proxy"))
+		sb.WriteString("  - name: \"Crypto\"\n    type: select\n    proxies:\n")
+		sb.WriteString(cryptoMembers())
+
+		if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled && len(mihomoCfg.ExtraGroups) > 0 {
+			for _, grp := range mihomoCfg.ExtraGroups {
+				sb.WriteString("  - name: " + yamlQuote(grp) + "\n    type: select\n    proxies:\n")
+				sb.WriteString(groupMembers("Proxy"))
+			}
 		}
 	}
 
@@ -389,10 +458,18 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 				sb.WriteString("  - " + line + "\n")
 			}
 		}
-		if mihomoCfg.Mode == MihomoRulesModeReplace {
+		if mihomoCfg.Mode == MihomoRulesModeReplace || useCustomGroups {
 			writeBuiltInRules = false
 			if !hasExplicitMatch {
-				sb.WriteString("  - MATCH,Proxy\n")
+				matchTarget := strings.TrimSpace(mihomoCfg.MatchTarget)
+				if matchTarget == "" {
+					if useCustomGroups {
+						matchTarget = mihomoCfg.ProxyGroups[0].Name
+					} else {
+						matchTarget = "Proxy"
+					}
+				}
+				sb.WriteString("  - MATCH," + matchTarget + "\n")
 			}
 		}
 	}

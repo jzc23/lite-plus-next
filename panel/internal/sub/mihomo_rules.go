@@ -28,10 +28,11 @@ const (
 	MihomoRulesModePrepend = "prepend"
 	MihomoRulesModeReplace = "replace"
 
-	mihomoMetaCatalogTTL  = 6 * time.Hour
-	maxMihomoCustomBytes  = 128 * 1024
-	maxMihomoMetaRules    = 200
-	maxMihomoExtraGroups  = 24
+	mihomoMetaCatalogTTL   = 6 * time.Hour
+	maxMihomoCustomBytes   = 128 * 1024
+	maxMihomoMetaRules     = 200
+	maxMihomoExtraGroups   = 24
+	maxMihomoProxyGroups   = 32
 	metaRulesGitHubTreeAPI = "https://api.github.com/repos/MetaCubeX/meta-rules-dat/git/trees/meta?recursive=1"
 )
 
@@ -46,13 +47,30 @@ var (
 		"direct":    {},
 		"reject":    {},
 	}
+	validProxyGroupTypes = map[string]struct{}{
+		"select":       {},
+		"url-test":     {},
+		"fallback":     {},
+		"load-balance": {},
+	}
 )
+
+// MihomoProxyGroup defines a user-customizable Mihomo proxy-group entry.
+type MihomoProxyGroup struct {
+	Name              string   `json:"name"`                          // Custom group name (Chinese/emoji/English)
+	Type              string   `json:"type"`                          // "select" | "url-test" | "fallback" | "load-balance"
+	Proxies           []string `json:"proxies,omitempty"`             // Optional referenced group names or DIRECT/REJECT placed before nodes
+	IncludeAllProxies *bool    `json:"include_all_proxies,omitempty"` // Whether to include subscription nodes (default true)
+	Filter            string   `json:"filter,omitempty"`              // Optional regex filter on node names (e.g. "HK|香港")
+	Interval          int      `json:"interval,omitempty"`            // Health-check interval in seconds (default 300)
+	Tolerance         int      `json:"tolerance,omitempty"`           // Latency tolerance in ms for url-test (default 50)
+}
 
 // MihomoMetaRuleItem represents one selected rule set from MetaCubeX/meta-rules-dat@meta.
 type MihomoMetaRuleItem struct {
 	Kind      string `json:"kind"`                 // "geosite" | "geoip"
 	Name      string `json:"name"`                 // e.g. "openai", "cn", "category-ads-all"
-	Target    string `json:"target"`               // e.g. "AI", "DIRECT", "REJECT", "Proxy", or custom group
+	Target    string `json:"target"`               // e.g. custom group name, "DIRECT", "REJECT"
 	NoResolve *bool  `json:"no_resolve,omitempty"` // defaults to true when kind == "geoip" to prevent DNS leaks
 	Enabled   bool   `json:"enabled"`
 }
@@ -64,6 +82,8 @@ type MihomoSubConfig struct {
 	TestURL      string               `json:"test_url"`
 	RulesCDNBase string               `json:"rules_cdn_base"`
 	Mode         string               `json:"mode"` // "prepend" | "replace"
+	ProxyGroups  []MihomoProxyGroup   `json:"proxy_groups"`
+	MatchTarget  string               `json:"match_target,omitempty"`
 	ExtraGroups  []string             `json:"extra_groups"`
 	MetaRules    []MihomoMetaRuleItem `json:"meta_rules"`
 	CustomRules  string               `json:"custom_rules"`
@@ -92,6 +112,8 @@ func DefaultMihomoSubConfig() MihomoSubConfig {
 		TestURL:      DefaultMihomoTestURL,
 		RulesCDNBase: DefaultMihomoRulesCDNBase,
 		Mode:         MihomoRulesModePrepend,
+		ProxyGroups:  []MihomoProxyGroup{},
+		MatchTarget:  "",
 		ExtraGroups:  []string{},
 		MetaRules:    []MihomoMetaRuleItem{},
 		CustomRules:  "",
@@ -143,6 +165,117 @@ func NormalizeAndValidateMihomoSubConfig(in MihomoSubConfig) (MihomoSubConfig, e
 			WithField("mode").WithAllowedValues(MihomoRulesModePrepend, MihomoRulesModeReplace)
 	}
 	out.Mode = mode
+
+	if len(out.ProxyGroups) > maxMihomoProxyGroups {
+		return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("too many proxy_groups (max %d)", maxMihomoProxyGroups)).
+			WithField("proxy_groups")
+	}
+	seenCustomGroups := make(map[string]struct{}, len(out.ProxyGroups))
+	cleanCustomGroups := make([]MihomoProxyGroup, 0, len(out.ProxyGroups))
+	for idx, g := range out.ProxyGroups {
+		name := strings.TrimSpace(g.Name)
+		if name == "" || strings.ContainsAny(name, "\r\n,\"'\\") || len(name) > 64 {
+			return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("proxy_groups[%d].name %q is invalid", idx, g.Name)).
+				WithField("proxy_groups")
+		}
+		low := strings.ToLower(name)
+		if low == "direct" || low == "reject" {
+			return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("proxy_groups[%d].name cannot be DIRECT or REJECT", idx)).
+				WithField("proxy_groups")
+		}
+		if _, dup := seenCustomGroups[low]; dup {
+			return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("duplicate proxy_group name %q", name)).
+				WithField("proxy_groups")
+		}
+		seenCustomGroups[low] = struct{}{}
+
+		gType := strings.ToLower(strings.TrimSpace(g.Type))
+		if gType == "" {
+			gType = "select"
+		}
+		if _, ok := validProxyGroupTypes[gType]; !ok {
+			return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("proxy_groups[%d].type %q is invalid", idx, g.Type)).
+				WithField("proxy_groups").WithAllowedValues("select", "url-test", "fallback", "load-balance")
+		}
+
+		incAll := true
+		if g.IncludeAllProxies != nil {
+			incAll = *g.IncludeAllProxies
+		}
+
+		seenRefs := make(map[string]struct{}, len(g.Proxies))
+		cleanRefs := make([]string, 0, len(g.Proxies))
+		for _, ref := range g.Proxies {
+			rName := strings.TrimSpace(ref)
+			if rName == "" {
+				continue
+			}
+			if strings.ContainsAny(rName, "\r\n,\"'\\") || len(rName) > 64 {
+				return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("proxy_groups[%d].proxies contains invalid entry %q", idx, ref)).
+					WithField("proxy_groups")
+			}
+			rLow := strings.ToLower(rName)
+			if rLow == low {
+				continue // skip self-reference
+			}
+			if _, dup := seenRefs[rLow]; dup {
+				continue
+			}
+			seenRefs[rLow] = struct{}{}
+			cleanRefs = append(cleanRefs, rName)
+		}
+
+		if !incAll && len(cleanRefs) == 0 {
+			return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("proxy_groups[%d] (%s) must include nodes or at least one referenced group", idx, name)).
+				WithField("proxy_groups")
+		}
+
+		filter := strings.TrimSpace(g.Filter)
+		if filter != "" {
+			if len(filter) > 256 || strings.ContainsAny(filter, "\r\n") {
+				return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("proxy_groups[%d].filter is invalid", idx)).
+					WithField("proxy_groups")
+			}
+			if _, err := regexp.Compile(filter); err != nil {
+				return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("proxy_groups[%d].filter invalid regex: %v", idx, err)).
+					WithField("proxy_groups")
+			}
+		}
+
+		interval := g.Interval
+		if interval <= 0 {
+			interval = 300
+		} else if interval < 30 {
+			interval = 30
+		} else if interval > 86400 {
+			interval = 86400
+		}
+
+		tolerance := g.Tolerance
+		if tolerance < 0 {
+			tolerance = 50
+		} else if tolerance > 5000 {
+			tolerance = 5000
+		}
+
+		cleanCustomGroups = append(cleanCustomGroups, MihomoProxyGroup{
+			Name:              name,
+			Type:              gType,
+			Proxies:           cleanRefs,
+			IncludeAllProxies: &incAll,
+			Filter:            filter,
+			Interval:          interval,
+			Tolerance:         tolerance,
+		})
+	}
+	out.ProxyGroups = cleanCustomGroups
+
+	matchTarget := strings.TrimSpace(out.MatchTarget)
+	if matchTarget != "" && (strings.ContainsAny(matchTarget, "\r\n,\"'\\") || len(matchTarget) > 64) {
+		return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("invalid match_target %q", out.MatchTarget)).
+			WithField("match_target")
+	}
+	out.MatchTarget = matchTarget
 
 	seenGroups := make(map[string]struct{})
 	cleanGroups := make([]string, 0, len(out.ExtraGroups))

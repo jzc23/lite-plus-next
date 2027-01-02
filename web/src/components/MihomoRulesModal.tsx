@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Layers, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import {
   useMihomoMetaCatalog,
@@ -6,7 +6,7 @@ import {
   useRefreshMihomoMetaCatalogMutation,
   useSaveMihomoSubConfigMutation,
 } from '@/api/endpoints';
-import type { MihomoMetaRuleItem, MihomoSubConfig } from '@/api/types';
+import type { MihomoMetaRuleItem, MihomoProxyGroup, MihomoSubConfig } from '@/api/types';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { SearchableSelect, type ComboboxOption } from '@/components/ui/combobox';
@@ -18,6 +18,13 @@ import { AppSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/Switch';
 
 const BUILTIN_TARGETS = ['Proxy', 'Auto', 'AI', 'Streaming', 'Crypto', 'DIRECT', 'REJECT'] as const;
+
+const GROUP_TYPE_OPTIONS: Array<{ value: MihomoProxyGroup['type']; label: string }> = [
+  { value: 'select', label: '手动选择 (select)' },
+  { value: 'url-test', label: '自动测速 (url-test)' },
+  { value: 'fallback', label: '故障转移 (fallback)' },
+  { value: 'load-balance', label: '负载均衡 (load-balance)' },
+];
 
 const TEST_URL_PRESETS = [
   { label: 'gstatic (默认)', url: 'https://www.gstatic.com/generate_204' },
@@ -40,16 +47,24 @@ const CDN_BASE_PRESETS = [
   },
 ] as const;
 
+const RECOMMENDED_PROXY_GROUPS: MihomoProxyGroup[] = [
+  { name: '🚀 节点选择', type: 'select', proxies: ['⚡ 自动选择'], include_all_proxies: true },
+  { name: '⚡ 自动选择', type: 'url-test', proxies: [], include_all_proxies: true, interval: 300, tolerance: 50 },
+  { name: '🤖 AI 服务', type: 'select', proxies: ['🚀 节点选择'], include_all_proxies: true },
+  { name: '📺 流媒体', type: 'select', proxies: ['🚀 节点选择'], include_all_proxies: true },
+  { name: '💬 电报消息', type: 'select', proxies: ['🚀 节点选择'], include_all_proxies: true },
+];
+
 const RECOMMENDED_META_RULES: MihomoMetaRuleItem[] = [
   { kind: 'geosite', name: 'category-ads-all', target: 'REJECT', enabled: true },
-  { kind: 'geosite', name: 'openai', target: 'AI', enabled: true },
-  { kind: 'geosite', name: 'anthropic', target: 'AI', enabled: true },
-  { kind: 'geosite', name: 'google-gemini', target: 'AI', enabled: true },
-  { kind: 'geosite', name: 'youtube', target: 'Streaming', enabled: true },
-  { kind: 'geosite', name: 'netflix', target: 'Streaming', enabled: true },
-  { kind: 'geosite', name: 'disney', target: 'Streaming', enabled: true },
-  { kind: 'geosite', name: 'telegram', target: 'Proxy', enabled: true },
-  { kind: 'geoip', name: 'telegram', target: 'Proxy', no_resolve: true, enabled: true },
+  { kind: 'geosite', name: 'openai', target: '🤖 AI 服务', enabled: true },
+  { kind: 'geosite', name: 'anthropic', target: '🤖 AI 服务', enabled: true },
+  { kind: 'geosite', name: 'google-gemini', target: '🤖 AI 服务', enabled: true },
+  { kind: 'geosite', name: 'youtube', target: '📺 流媒体', enabled: true },
+  { kind: 'geosite', name: 'netflix', target: '📺 流媒体', enabled: true },
+  { kind: 'geosite', name: 'disney', target: '📺 流媒体', enabled: true },
+  { kind: 'geosite', name: 'telegram', target: '💬 电报消息', enabled: true },
+  { kind: 'geoip', name: 'telegram', target: '💬 电报消息', no_resolve: true, enabled: true },
   { kind: 'geosite', name: 'private', target: 'DIRECT', enabled: true },
   { kind: 'geosite', name: 'cn', target: 'DIRECT', enabled: true },
   { kind: 'geoip', name: 'private', target: 'DIRECT', no_resolve: true, enabled: true },
@@ -62,6 +77,8 @@ const EMPTY_CONFIG: MihomoSubConfig = {
   test_url: 'https://www.gstatic.com/generate_204',
   rules_cdn_base: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta',
   mode: 'prepend',
+  proxy_groups: [],
+  match_target: '',
   extra_groups: [],
   meta_rules: [],
   custom_rules: '',
@@ -82,37 +99,59 @@ export function MihomoRulesModal({
   const saveMut = useSaveMihomoSubConfigMutation();
 
   const [draft, setDraft] = useState<MihomoSubConfig>(EMPTY_CONFIG);
-  const [extraGroupsText, setExtraGroupsText] = useState('');
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupType, setNewGroupType] = useState<MihomoProxyGroup['type']>('select');
   const [pickerKind, setPickerKind] = useState<'geosite' | 'geoip'>('geosite');
   const [pickerName, setPickerName] = useState('');
-  const [pickerTarget, setPickerTarget] = useState('Proxy');
+  const [pickerTarget, setPickerTarget] = useState('DIRECT');
   const [localError, setLocalError] = useState<unknown>(null);
 
   useEffect(() => {
     if (!open || !cfgQuery.data) return;
-    setDraft(cfgQuery.data);
-    setExtraGroupsText((cfgQuery.data.extra_groups ?? []).join(', '));
+    const loaded: MihomoSubConfig = {
+      ...EMPTY_CONFIG,
+      ...cfgQuery.data,
+      proxy_groups: cfgQuery.data.proxy_groups ?? [],
+      extra_groups: cfgQuery.data.extra_groups ?? [],
+      meta_rules: cfgQuery.data.meta_rules ?? [],
+    };
+    setDraft(loaded);
+    const firstTarget =
+      loaded.proxy_groups.length > 0
+        ? (loaded.proxy_groups[0]?.name ?? 'DIRECT')
+        : 'Proxy';
+    setPickerTarget(firstTarget);
     setLocalError(null);
   }, [open, cfgQuery.data]);
 
-  const parsedExtraGroups = useMemo(() => {
-    const seen = new Set<string>(BUILTIN_TARGETS.map((t) => t.toLowerCase()));
-    const out: string[] = [];
-    for (const part of extraGroupsText.split(/[,，\n]+/)) {
-      const name = part.trim();
-      if (!name) continue;
-      const low = name.toLowerCase();
-      if (seen.has(low)) continue;
-      seen.add(low);
-      out.push(name);
+  const customGroupNames = useMemo(
+    () => draft.proxy_groups.map((g) => g.name.trim()).filter(Boolean),
+    [draft.proxy_groups],
+  );
+  const hasCustomGroups = draft.proxy_groups.length > 0;
+
+  // When custom proxy_groups exist, ONLY show user's custom groups + DIRECT + REJECT.
+  const targetOptions = useMemo(() => {
+    const base = hasCustomGroups
+      ? [...customGroupNames, 'DIRECT', 'REJECT']
+      : [...BUILTIN_TARGETS, ...(draft.extra_groups ?? [])];
+    const seen = new Set<string>();
+    const out: Array<{ value: string; label: string }> = [];
+    for (const t of base) {
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      out.push({ value: t, label: t });
     }
     return out;
-  }, [extraGroupsText]);
+  }, [hasCustomGroups, customGroupNames, draft.extra_groups]);
 
-  const targetOptions = useMemo(() => {
-    const all = [...BUILTIN_TARGETS, ...parsedExtraGroups];
-    return all.map((t) => ({ value: t, label: t }));
-  }, [parsedExtraGroups]);
+  // Keep pickerTarget valid whenever targetOptions changes.
+  useEffect(() => {
+    if (targetOptions.length === 0) return;
+    if (!targetOptions.some((o) => o.value === pickerTarget)) {
+      setPickerTarget(targetOptions[0]?.value ?? 'DIRECT');
+    }
+  }, [targetOptions, pickerTarget]);
 
   const ruleOptions = useMemo<ComboboxOption[]>(() => {
     const cat = catalogQuery.data;
@@ -125,6 +164,130 @@ export function MihomoRulesModal({
     }));
   }, [catalogQuery.data, pickerKind]);
 
+  // --- Custom Proxy Group handlers ---
+  const handleAddProxyGroup = () => {
+    const name = newGroupName.trim();
+    if (!name) return;
+    const low = name.toLowerCase();
+    if (low === 'direct' || low === 'reject') {
+      setLocalError(new Error('策略组名称不能为 DIRECT 或 REJECT'));
+      return;
+    }
+    if (draft.proxy_groups.some((g) => g.name.trim().toLowerCase() === low)) {
+      setLocalError(new Error(`策略组「${name}」已存在`));
+      return;
+    }
+    setLocalError(null);
+    setDraft((prev) => {
+      const nextGroups: MihomoProxyGroup[] = [
+        ...prev.proxy_groups,
+        {
+          name,
+          type: newGroupType,
+          proxies: [],
+          include_all_proxies: true,
+          filter: '',
+          interval: 300,
+          tolerance: 50,
+        },
+      ];
+      return {
+        ...prev,
+        enabled: true,
+        mode: 'replace',
+        proxy_groups: nextGroups,
+        match_target: prev.match_target || name,
+      };
+    });
+    setPickerTarget(name);
+    setNewGroupName('');
+  };
+
+  const handleRenameProxyGroup = (idx: number, nextName: string) => {
+    setDraft((prev) => {
+      const oldName = prev.proxy_groups[idx]?.name ?? '';
+      const nextGroups = prev.proxy_groups.map((g, i) => {
+        if (i === idx) {
+          return { ...g, name: nextName };
+        }
+        // Propagate rename to other groups' referenced proxies
+        if (oldName && g.proxies?.includes(oldName)) {
+          return {
+            ...g,
+            proxies: g.proxies.map((p) => (p === oldName ? nextName : p)),
+          };
+        }
+        return g;
+      });
+      const nextRules = oldName
+        ? prev.meta_rules.map((r) => (r.target === oldName ? { ...r, target: nextName } : r))
+        : prev.meta_rules;
+      const nextMatch = prev.match_target === oldName ? nextName : prev.match_target;
+      return {
+        ...prev,
+        proxy_groups: nextGroups,
+        meta_rules: nextRules,
+        match_target: nextMatch,
+      };
+    });
+  };
+
+  const handleUpdateProxyGroup = (idx: number, patch: Partial<MihomoProxyGroup>) => {
+    setDraft((prev) => ({
+      ...prev,
+      proxy_groups: prev.proxy_groups.map((g, i) => (i === idx ? { ...g, ...patch } : g)),
+    }));
+  };
+
+  const handleToggleGroupRef = (idx: number, refName: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      proxy_groups: prev.proxy_groups.map((g, i) => {
+        if (i !== idx) return g;
+        const cur = g.proxies ?? [];
+        const exists = cur.includes(refName);
+        return {
+          ...g,
+          proxies: exists ? cur.filter((p) => p !== refName) : [...cur, refName],
+        };
+      }),
+    }));
+  };
+
+  const handleMoveProxyGroup = (idx: number, delta: -1 | 1) => {
+    setDraft((prev) => {
+      const nextIdx = idx + delta;
+      if (nextIdx < 0 || nextIdx >= prev.proxy_groups.length) return prev;
+      const next = [...prev.proxy_groups];
+      const [item] = next.splice(idx, 1);
+      if (!item) return prev;
+      next.splice(nextIdx, 0, item);
+      return { ...prev, proxy_groups: next };
+    });
+  };
+
+  const handleRemoveProxyGroup = (idx: number) => {
+    setDraft((prev) => {
+      const removedName = prev.proxy_groups[idx]?.name ?? '';
+      const nextGroups = prev.proxy_groups
+        .filter((_, i) => i !== idx)
+        .map((g) => ({
+          ...g,
+          proxies: (g.proxies ?? []).filter((p) => p !== removedName),
+        }));
+      const fallbackTarget = nextGroups[0]?.name ?? 'DIRECT';
+      return {
+        ...prev,
+        proxy_groups: nextGroups,
+        match_target: prev.match_target === removedName ? (nextGroups[0]?.name ?? '') : prev.match_target,
+        meta_rules: prev.meta_rules.map((r) =>
+          r.target === removedName ? { ...r, target: fallbackTarget } : r,
+        ),
+      };
+    });
+  };
+
+  // --- Meta Rule handlers ---
   const handleAddRule = () => {
     const name = pickerName.trim();
     if (!name) return;
@@ -136,7 +299,7 @@ export function MihomoRulesModal({
         {
           kind: pickerKind,
           name,
-          target: pickerTarget || 'Proxy',
+          target: pickerTarget || (prev.proxy_groups[0]?.name ?? 'DIRECT'),
           no_resolve: pickerKind === 'geoip',
           enabled: true,
         },
@@ -176,8 +339,14 @@ export function MihomoRulesModal({
       ...prev,
       enabled: true,
       mode: 'replace',
+      proxy_groups: RECOMMENDED_PROXY_GROUPS.map((g) => ({
+        ...g,
+        proxies: [...(g.proxies ?? [])],
+      })),
+      match_target: '🚀 节点选择',
       meta_rules: RECOMMENDED_META_RULES.map((r) => ({ ...r })),
     }));
+    setPickerTarget('🚀 节点选择');
   };
 
   const handleSave = async () => {
@@ -185,9 +354,11 @@ export function MihomoRulesModal({
     try {
       await saveMut.mutateAsync({
         ...draft,
-        extra_groups: parsedExtraGroups,
+        // When custom proxy_groups are used, clear legacy extra_groups and use replace mode.
+        mode: draft.proxy_groups.length > 0 ? 'replace' : draft.mode,
+        extra_groups: draft.proxy_groups.length > 0 ? [] : (draft.extra_groups ?? []),
       });
-      onSaved?.('Mihomo 订阅规则与测速配置已保存（若开启了 CF 订阅将自动同步）');
+      onSaved?.('Mihomo 订阅规则、策略组与测速配置已保存（若开启了 CF 订阅将自动同步）');
       onClose();
     } catch (err) {
       setLocalError(err);
@@ -195,13 +366,15 @@ export function MihomoRulesModal({
   };
 
   const cat = catalogQuery.data;
+  const effectiveMatchTarget =
+    draft.match_target || (hasCustomGroups ? (customGroupNames[0] ?? 'DIRECT') : 'Proxy');
 
   return (
     <Modal
       open={open}
       onClose={onClose}
       size="lg"
-      title="Mihomo / FlClash 订阅规则与测速配置"
+      title="Mihomo / FlClash 订阅策略组、规则与测速配置"
       footer={
         <>
           <Button variant="outline" onClick={onClose} disabled={saveMut.isPending}>
@@ -222,7 +395,9 @@ export function MihomoRulesModal({
 
         {/* Section 1: Unified Delay & Custom Test URL */}
         <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3">
-          <div className="font-semibold text-foreground">基础测速与延迟设置（独立生效，仅作用于 Mihomo / FlClash 订阅）</div>
+          <div className="font-semibold text-foreground">
+            基础测速与延迟设置（独立生效，仅作用于 Mihomo / FlClash 订阅）
+          </div>
 
           <div className="flex items-center justify-between gap-3">
             <div>
@@ -267,51 +442,287 @@ export function MihomoRulesModal({
           </div>
         </div>
 
-        {/* Section 2: MetaCubeX/meta-rules-dat Composer */}
+        {/* Section 2: Master switch + Custom Proxy Groups */}
         <div className="rounded-lg border border-border bg-muted/20 p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="font-semibold text-foreground">
-                MetaCubeX/meta-rules-dat 分流规则组合器
+                自定义策略组与分流规则（MetaCubeX/meta-rules-dat）
               </div>
               <div className="text-[11px] text-muted-foreground mt-0.5">
-                自动生成 <code className="font-mono">rule-providers</code>（<code className="font-mono">.mrs</code> 原生二进制）与 <code className="font-mono">RULE-SET</code>，按顺序从上到下匹配。
+                开启后可完全自定义 <code className="font-mono">proxy-groups</code> 与 <code className="font-mono">.mrs</code> 规则集，不再受限于内置的 Proxy / AI / Streaming / Crypto。
               </div>
             </div>
-            <Switch
-              checked={draft.enabled}
-              onChange={(next) => setDraft((prev) => ({ ...prev, enabled: next }))}
-            />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border">
-            <div className="space-y-1">
-              <div className="font-medium text-foreground">生效模式</div>
-              <AppSelect
-                value={draft.mode}
-                onValueChange={(v) =>
-                  setDraft((prev) => ({ ...prev, mode: v as 'prepend' | 'replace' }))
-                }
-                options={[
-                  { value: 'prepend', label: '前置追加（插在内置规则最前，保留兜底）' },
-                  { value: 'replace', label: '完全替换（仅用下方规则 + 自动 MATCH,Proxy）' },
-                ]}
-              />
-            </div>
-
-            <div className="space-y-1">
-              <div className="font-medium text-foreground">自定义策略组名称（可选，逗号分隔）</div>
-              <Input
-                type="text"
-                value={extraGroupsText}
-                onChange={(e) => setExtraGroupsText(e.target.value)}
-                placeholder="例如：Telegram, Emby, Game"
-                className="bg-card"
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={handleLoadRecommended}
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>一键加载示例（可自由改名）</span>
+              </Button>
+              <Switch
+                checked={draft.enabled}
+                onChange={(next) => setDraft((prev) => ({ ...prev, enabled: next }))}
               />
             </div>
           </div>
 
-          <div className="space-y-1.5">
+          {/* Custom Proxy Groups Editor */}
+          <div className="space-y-2.5 pt-2 border-t border-border">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Layers className="h-3.5 w-3.5 text-muted-foreground" />
+                <span className="font-medium text-foreground">自定义策略组（proxy-groups）</span>
+                <Pill variant={hasCustomGroups ? 'primary' : 'muted'}>
+                  {hasCustomGroups
+                    ? `已定义 ${draft.proxy_groups.length} 个（完全取代内置策略组）`
+                    : '未定义（沿用内置 Proxy/Auto/AI/Streaming/Crypto）'}
+                </Pill>
+              </div>
+              {hasCustomGroups && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      proxy_groups: [],
+                      match_target: '',
+                    }))
+                  }
+                  className="text-muted-foreground hover:text-rose-500"
+                >
+                  清空恢复内置
+                </Button>
+              )}
+            </div>
+
+            {/* Add new proxy group row */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+              <div className="sm:col-span-6">
+                <Input
+                  type="text"
+                  value={newGroupName}
+                  onChange={(e) => setNewGroupName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddProxyGroup();
+                    }
+                  }}
+                  placeholder="输入任意策略组名称，例如：🚀 节点选择 / 日本专线 / Emby"
+                  className="bg-card"
+                />
+              </div>
+              <div className="sm:col-span-4">
+                <AppSelect
+                  value={newGroupType}
+                  onValueChange={(v) => setNewGroupType(v as MihomoProxyGroup['type'])}
+                  options={GROUP_TYPE_OPTIONS}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="w-full"
+                  disabled={!newGroupName.trim()}
+                  onClick={handleAddProxyGroup}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>添加组</span>
+                </Button>
+              </div>
+            </div>
+
+            {/* Proxy groups list */}
+            {draft.proxy_groups.length > 0 && (
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                {draft.proxy_groups.map((grp, idx) => {
+                  const otherRefs = [
+                    ...draft.proxy_groups
+                      .filter((_, i) => i !== idx)
+                      .map((g) => g.name.trim())
+                      .filter(Boolean),
+                    'DIRECT',
+                    'REJECT',
+                  ];
+                  const includeNodes = grp.include_all_proxies !== false;
+                  return (
+                    <div
+                      key={idx}
+                      className="rounded-md border border-border bg-card p-2.5 space-y-2"
+                    >
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                        <div className="flex-1 min-w-[140px]">
+                          <Input
+                            type="text"
+                            value={grp.name}
+                            onChange={(e) => handleRenameProxyGroup(idx, e.target.value)}
+                            placeholder="策略组名称"
+                            className="h-8 text-xs font-medium"
+                          />
+                        </div>
+                        <div className="w-40 shrink-0">
+                          <AppSelect
+                            value={grp.type}
+                            onValueChange={(v) =>
+                              handleUpdateProxyGroup(idx, {
+                                type: v as MihomoProxyGroup['type'],
+                              })
+                            }
+                            options={GROUP_TYPE_OPTIONS}
+                          />
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={idx === 0}
+                            onClick={() => handleMoveProxyGroup(idx, -1)}
+                            title="上移"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            disabled={idx === draft.proxy_groups.length - 1}
+                            onClick={() => handleMoveProxyGroup(idx, 1)}
+                            title="下移"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => handleRemoveProxyGroup(idx)}
+                            title="删除策略组"
+                            className="text-muted-foreground hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* Node inclusion + regex filter + interval */}
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <label className="inline-flex items-center gap-1.5 text-muted-foreground cursor-pointer select-none">
+                          <Checkbox
+                            checked={includeNodes}
+                            onCheckedChange={(v) =>
+                              handleUpdateProxyGroup(idx, { include_all_proxies: Boolean(v) })
+                            }
+                          />
+                          <span>包含订阅节点</span>
+                        </label>
+                        {includeNodes && (
+                          <Input
+                            type="text"
+                            value={grp.filter ?? ''}
+                            onChange={(e) =>
+                              handleUpdateProxyGroup(idx, { filter: e.target.value })
+                            }
+                            placeholder="节点正则筛选（可选，如 日本|JP）"
+                            className="h-7 text-[11px] font-mono w-52"
+                          />
+                        )}
+                        {grp.type !== 'select' && (
+                          <div className="inline-flex items-center gap-1 text-muted-foreground">
+                            <span>测速间隔(s)</span>
+                            <Input
+                              type="number"
+                              min={30}
+                              max={86400}
+                              value={grp.interval ?? 300}
+                              onChange={(e) =>
+                                handleUpdateProxyGroup(idx, {
+                                  interval: Number(e.target.value) || 300,
+                                })
+                              }
+                              className="h-7 text-[11px] font-mono w-20"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Clickable前置引用策略 pills */}
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                        <span className="text-muted-foreground shrink-0">前置引用：</span>
+                        {otherRefs.map((ref) => {
+                          const active = (grp.proxies ?? []).includes(ref);
+                          return (
+                            <button
+                              key={ref}
+                              type="button"
+                              onClick={() => handleToggleGroupRef(idx, ref)}
+                              className={`px-2 py-0.5 rounded border transition ${
+                                active
+                                  ? 'pill-primary font-medium'
+                                  : 'border-border bg-muted/30 text-muted-foreground hover:text-foreground'
+                              }`}
+                            >
+                              {active ? '✓ ' : '+ '}
+                              {ref}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Mode / Match Target & CDN */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              {!hasCustomGroups ? (
+                <div className="space-y-1">
+                  <div className="font-medium text-foreground">规则生效模式</div>
+                  <AppSelect
+                    value={draft.mode}
+                    onValueChange={(v) =>
+                      setDraft((prev) => ({ ...prev, mode: v as 'prepend' | 'replace' }))
+                    }
+                    options={[
+                      { value: 'prepend', label: '前置追加（插在内置规则最前，保留兜底）' },
+                      { value: 'replace', label: '完全替换（仅用下方规则 + 兜底策略）' },
+                    ]}
+                  />
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <div className="font-medium text-foreground">兜底策略（MATCH）</div>
+                  <AppSelect
+                    value={effectiveMatchTarget}
+                    onValueChange={(v) => setDraft((prev) => ({ ...prev, match_target: v }))}
+                    options={targetOptions}
+                  />
+                </div>
+              )}
+
+              {!hasCustomGroups && draft.mode === 'replace' && (
+                <div className="space-y-1">
+                  <div className="font-medium text-foreground">兜底策略（MATCH）</div>
+                  <AppSelect
+                    value={effectiveMatchTarget}
+                    onValueChange={(v) => setDraft((prev) => ({ ...prev, match_target: v }))}
+                    options={targetOptions}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* CDN Source */}
+          <div className="space-y-1.5 pt-2 border-t border-border">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-foreground">规则集 CDN 下载源</span>
               <div className="flex flex-wrap gap-1">
@@ -344,34 +755,23 @@ export function MihomoRulesModal({
           <div className="space-y-2 pt-2 border-t border-border">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="font-medium text-foreground">选择官方规则集</span>
+                <span className="font-medium text-foreground">选择官方规则集（RULE-SET）</span>
                 {cat && (
                   <Pill variant={cat.source === 'github' ? 'success' : 'muted'}>
                     {cat.source === 'github' ? '官方同步' : '内置目录'} · {cat.geosite.length} GeoSite / {cat.geoip.length} GeoIP
                   </Pill>
                 )}
               </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={handleLoadRecommended}
-                >
-                  <Sparkles className="h-3 w-3" />
-                  <span>加载推荐组合</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  disabled={refreshCatalogMut.isPending}
-                  onClick={() => void refreshCatalogMut.mutateAsync()}
-                >
-                  <RefreshCw className={`h-3 w-3 ${refreshCatalogMut.isPending ? 'animate-spin' : ''}`} />
-                  <span>刷新目录</span>
-                </Button>
-              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={refreshCatalogMut.isPending}
+                onClick={() => void refreshCatalogMut.mutateAsync()}
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshCatalogMut.isPending ? 'animate-spin' : ''}`} />
+                <span>刷新目录</span>
+              </Button>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
@@ -388,7 +788,7 @@ export function MihomoRulesModal({
                   ]}
                 />
               </div>
-              <div className="sm:col-span-5">
+              <div className="sm:col-span-4">
                 <SearchableSelect
                   value={pickerName}
                   onChange={setPickerName}
@@ -399,7 +799,7 @@ export function MihomoRulesModal({
                   ariaLabel="选择 MetaCubeX 规则"
                 />
               </div>
-              <div className="sm:col-span-2">
+              <div className="sm:col-span-3">
                 <AppSelect
                   value={pickerTarget}
                   onValueChange={setPickerTarget}
@@ -424,7 +824,7 @@ export function MihomoRulesModal({
           {/* Selected Meta Rules List */}
           {draft.meta_rules.length === 0 ? (
             <div className="rounded-md border border-dashed border-border py-5 text-center text-[11px] text-muted-foreground">
-              尚未添加任何 MetaCubeX 规则；可从上方搜索添加，或点击「加载推荐组合」一键生成。
+              尚未添加任何 MetaCubeX 规则；可先在上方添加自己的策略组，再搜索添加规则，或点击「一键加载示例」。
             </div>
           ) : (
             <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
@@ -452,7 +852,7 @@ export function MihomoRulesModal({
                     {r.kind === 'geoip' && (
                       <label className="inline-flex items-center gap-1 text-[10.5px] text-muted-foreground cursor-pointer select-none">
                         <Checkbox
-                          checked={Boolean(r.no_resolve)}
+                          checked={r.no_resolve !== false}
                           onCheckedChange={(v) =>
                             handleUpdateRule(idx, { no_resolve: Boolean(v) })
                           }
@@ -460,7 +860,7 @@ export function MihomoRulesModal({
                         <span>no-resolve</span>
                       </label>
                     )}
-                    <div className="w-28">
+                    <div className="w-36">
                       <AppSelect
                         value={r.target}
                         onValueChange={(v) => handleUpdateRule(idx, { target: v })}

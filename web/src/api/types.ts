@@ -1340,6 +1340,16 @@ export interface TopologyApplyResult {
   warnings?: string[];
 }
 
+export interface MihomoProxyGroup {
+  name: string;
+  type: 'select' | 'url-test' | 'fallback' | 'load-balance';
+  proxies?: string[];
+  include_all_proxies?: boolean;
+  filter?: string;
+  interval?: number;
+  tolerance?: number;
+}
+
 export interface MihomoMetaRuleItem {
   kind: 'geosite' | 'geoip';
   name: string;
@@ -1354,6 +1364,8 @@ export interface MihomoSubConfig {
   test_url: string;
   rules_cdn_base: string;
   mode: 'prepend' | 'replace';
+  proxy_groups: MihomoProxyGroup[];
+  match_target?: string;
   extra_groups: string[];
   meta_rules: MihomoMetaRuleItem[];
   custom_rules: string;

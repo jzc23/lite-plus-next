@@ -192,3 +192,100 @@ func TestMihomoSubConfigValidationAndPersistence(t *testing.T) {
 		t.Fatalf("expected KV payload mihomo target to contain saved rules, got:\n%s", payload.Targets[TargetMihomo])
 	}
 }
+
+func TestMihomoCustomProxyGroupsAndMatchTarget(t *testing.T) {
+	nodes := []SubNode{
+		{Name: "日本-01", Protocol: "trojan", Server: "198.51.100.1", Port: 443, Password: "p", Security: "tls"},
+		{Name: "新加坡-01", Protocol: "trojan", Server: "198.51.100.2", Port: 443, Password: "p", Security: "tls"},
+	}
+	incTrue := true
+	incFalse := false
+	cfg := MihomoSubConfig{
+		Enabled:      true,
+		UnifiedDelay: true,
+		TestURL:      "https://cp.cloudflare.com/generate_204",
+		Mode:         MihomoRulesModePrepend, // even if prepend, custom proxy_groups must not emit built-in Proxy/AI/Streaming/Crypto
+		MatchTarget:  "🚀 节点选择",
+		ProxyGroups: []MihomoProxyGroup{
+			{Name: "🚀 节点选择", Type: "select", Proxies: []string{"⚡ 自动测速", "🇯🇵 日本节点"}, IncludeAllProxies: &incTrue},
+			{Name: "⚡ 自动测速", Type: "url-test", IncludeAllProxies: &incTrue, Interval: 180, Tolerance: 40},
+			{Name: "🇯🇵 日本节点", Type: "url-test", IncludeAllProxies: &incTrue, Filter: "日本|JP"},
+			{Name: "🤖 我的AI", Type: "select", Proxies: []string{"🇯🇵 日本节点", "🚀 节点选择"}, IncludeAllProxies: &incFalse},
+		},
+		MetaRules: []MihomoMetaRuleItem{
+			{Kind: "geosite", Name: "openai", Target: "🤖 我的AI", Enabled: true},
+			{Kind: "geoip", Name: "cn", Target: "DIRECT", Enabled: true},
+		},
+	}
+
+	norm, err := NormalizeAndValidateMihomoSubConfig(cfg)
+	if err != nil {
+		t.Fatalf("NormalizeAndValidateMihomoSubConfig: %v", err)
+	}
+	out := CompileTargetWithOptions(TargetMihomo, nodes, "alice", &CompileOptions{Mihomo: &norm})
+
+	for _, want := range []string{
+		`- name: "🚀 节点选择"`,
+		`- name: "⚡ 自动测速"`,
+		`interval: 180`,
+		`tolerance: 40`,
+		`- name: "🇯🇵 日本节点"`,
+		`- name: "🤖 我的AI"`,
+		`- RULE-SET,meta_geosite_openai,🤖 我的AI`,
+		`- RULE-SET,meta_geoip_cn,DIRECT,no-resolve`,
+		`- MATCH,🚀 节点选择`,
+	} {
+		if !strings.Contains(out.Body, want) {
+			t.Errorf("custom proxy groups output missing %q\n%s", want, out.Body)
+		}
+	}
+	// Hardcoded built-in groups must not appear when custom proxy_groups are defined.
+	for _, forbidden := range []string{
+		`- name: "Proxy"`,
+		`- name: "Auto"`,
+		`- name: "AI"`,
+		`- name: "Streaming"`,
+		`- name: "Crypto"`,
+		`- MATCH,Proxy`,
+	} {
+		if strings.Contains(out.Body, forbidden) {
+			t.Errorf("custom proxy groups output must not contain %q\n%s", forbidden, out.Body)
+		}
+	}
+
+	// Verify regex filter excluded 新加坡-01 from 🇯🇵 日本节点.
+	jpIdx := strings.Index(out.Body, `- name: "🇯🇵 日本节点"`)
+	aiIdx := strings.Index(out.Body, `- name: "🤖 我的AI"`)
+	if jpIdx < 0 || aiIdx <= jpIdx {
+		t.Fatalf("unexpected group ordering in YAML")
+	}
+	jpBlock := out.Body[jpIdx:aiIdx]
+	if !strings.Contains(jpBlock, `"日本-01"`) || strings.Contains(jpBlock, `"新加坡-01"`) {
+		t.Errorf("expected 🇯🇵 日本节点 to only contain 日本-01, got:\n%s", jpBlock)
+	}
+
+	// Validation checks.
+	if _, err := NormalizeAndValidateMihomoSubConfig(MihomoSubConfig{
+		ProxyGroups: []MihomoProxyGroup{
+			{Name: "MyGroup", Type: "select"},
+			{Name: "mygroup", Type: "select"},
+		},
+	}); err == nil {
+		t.Fatal("expected duplicate proxy_group name to fail")
+	}
+	if _, err := NormalizeAndValidateMihomoSubConfig(MihomoSubConfig{
+		ProxyGroups: []MihomoProxyGroup{
+			{Name: "BadRegex", Type: "select", Filter: "[unclosed"},
+		},
+	}); err == nil {
+		t.Fatal("expected invalid regex filter to fail")
+	}
+	if _, err := NormalizeAndValidateMihomoSubConfig(MihomoSubConfig{
+		ProxyGroups: []MihomoProxyGroup{
+			{Name: "EmptyGroup", Type: "select", IncludeAllProxies: &incFalse},
+		},
+	}); err == nil {
+		t.Fatal("expected group with no proxies and include_all_proxies=false to fail")
+	}
+}
+
