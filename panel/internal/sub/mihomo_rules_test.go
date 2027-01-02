@@ -39,6 +39,10 @@ func TestMihomoSubConfigUnifiedDelayAndTestURL(t *testing.T) {
 		t.Fatalf("did not expect rule-providers when enabled=false, got:\n%s", mihomoOut.Body)
 	}
 
+	if !strings.Contains(mihomoOut.Body, "  - GEOIP,CN,DIRECT,no-resolve\n") {
+		t.Fatalf("expected built-in GEOIP,CN,DIRECT,no-resolve in mihomo YAML, got:\n%s", mihomoOut.Body)
+	}
+
 	// Non-Mihomo targets must remain untouched.
 	clashOut := CompileTargetWithOptions(TargetClash, nodes, "alice", &CompileOptions{Mihomo: &cfg})
 	if strings.Contains(clashOut.Body, "unified-delay:") {
@@ -62,6 +66,7 @@ func TestMihomoMetaRulesProvidersPrependAndReplace(t *testing.T) {
 		},
 	}
 
+	noResolveTrue := true
 	cfg := MihomoSubConfig{
 		Enabled:      true,
 		UnifiedDelay: true,
@@ -72,14 +77,17 @@ func TestMihomoMetaRulesProvidersPrependAndReplace(t *testing.T) {
 		MetaRules: []MihomoMetaRuleItem{
 			{Kind: "geosite", Name: "category-ads-all", Target: "REJECT", Enabled: true},
 			{Kind: "geosite", Name: "geolocation-!cn", Target: "Proxy", Enabled: true},
-			{Kind: "geoip", Name: "telegram", Target: "Telegram", NoResolve: true, Enabled: true},
-			{Kind: "geoip", Name: "cn", Target: "DIRECT", NoResolve: true, Enabled: false}, // disabled
+			{Kind: "geoip", Name: "telegram", Target: "Telegram", Enabled: true}, // omitted NoResolve must default to true
+			{Kind: "geoip", Name: "cn", Target: "DIRECT", NoResolve: &noResolveTrue, Enabled: false}, // disabled
 		},
 		CustomRules: "# comment line\n- DOMAIN-SUFFIX,emby.example.com,Emby\nIP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n",
 	}
 	norm, err := NormalizeAndValidateMihomoSubConfig(cfg)
 	if err != nil {
 		t.Fatalf("NormalizeAndValidateMihomoSubConfig: %v", err)
+	}
+	if norm.MetaRules[2].NoResolve == nil || !*norm.MetaRules[2].NoResolve {
+		t.Fatalf("expected geoip rule with omitted NoResolve to default to true")
 	}
 
 	prependOut := CompileTargetWithOptions(TargetMihomo, nodes, "alice", &CompileOptions{Mihomo: &norm})
@@ -102,6 +110,7 @@ func TestMihomoMetaRulesProvidersPrependAndReplace(t *testing.T) {
 		`- RULE-SET,meta_geosite_geolocation_not_cn,Proxy`,
 		`- RULE-SET,meta_geoip_telegram,Telegram,no-resolve`,
 		`# Built-in Zero-Template Presets`,
+		`- GEOIP,CN,DIRECT,no-resolve`,
 	} {
 		if !strings.Contains(prependOut.Body, want) {
 			t.Errorf("prepend output missing %q\n%s", want, prependOut.Body)

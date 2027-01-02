@@ -351,7 +351,7 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 				})
 			}
 			ruleLine := fmt.Sprintf("RULE-SET,%s,%s", key, r.Target)
-			if r.Kind == "geoip" && r.NoResolve {
+			if r.Kind == "geoip" && (r.NoResolve == nil || *r.NoResolve) {
 				ruleLine += ",no-resolve"
 			}
 			metaRuleLines = append(metaRuleLines, ruleLine)
@@ -416,7 +416,7 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 		sb.WriteString("  - DOMAIN-SUFFIX,baidu.com,DIRECT\n")
 		sb.WriteString("  - DOMAIN-SUFFIX,qq.com,DIRECT\n")
 		sb.WriteString("  - GEOIP,PRIVATE,DIRECT,no-resolve\n")
-		sb.WriteString("  - GEOIP,CN,DIRECT\n")
+		sb.WriteString("  - GEOIP,CN,DIRECT,no-resolve\n")
 		sb.WriteString("  - MATCH,Proxy\n")
 	}
 	return sb.String()

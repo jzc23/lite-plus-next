@@ -53,7 +53,7 @@ type MihomoMetaRuleItem struct {
 	Kind      string `json:"kind"`                 // "geosite" | "geoip"
 	Name      string `json:"name"`                 // e.g. "openai", "cn", "category-ads-all"
 	Target    string `json:"target"`               // e.g. "AI", "DIRECT", "REJECT", "Proxy", or custom group
-	NoResolve bool   `json:"no_resolve,omitempty"` // applicable when kind == "geoip"
+	NoResolve *bool  `json:"no_resolve,omitempty"` // defaults to true when kind == "geoip" to prevent DNS leaks
 	Enabled   bool   `json:"enabled"`
 }
 
@@ -193,11 +193,19 @@ func NormalizeAndValidateMihomoSubConfig(in MihomoSubConfig) (MihomoSubConfig, e
 			return MihomoSubConfig{}, apierr.BadRequest(apierr.CodeValidationFailed, fmt.Sprintf("meta_rules[%d].target %q is invalid", idx, r.Target)).
 				WithField("meta_rules")
 		}
+		var noResolve *bool
+		if kind == "geoip" {
+			v := true
+			if r.NoResolve != nil {
+				v = *r.NoResolve
+			}
+			noResolve = &v
+		}
 		cleanMeta = append(cleanMeta, MihomoMetaRuleItem{
 			Kind:      kind,
 			Name:      name,
 			Target:    target,
-			NoResolve: kind == "geoip" && r.NoResolve,
+			NoResolve: noResolve,
 			Enabled:   r.Enabled,
 		})
 	}
