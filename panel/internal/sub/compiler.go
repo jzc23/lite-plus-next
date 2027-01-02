@@ -380,6 +380,11 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 		sb.WriteString("  - name: \"Crypto\"\n    type: select\n    proxies:\n")
 		sb.WriteString(cryptoMembers())
 
+		if target == TargetMihomo {
+			sb.WriteString("  - name: \"🐟 漏网之鱼\"\n    type: select\n    proxies:\n")
+			sb.WriteString(groupMembers("Proxy", "DIRECT"))
+		}
+
 		if target == TargetMihomo && mihomoCfg != nil && mihomoCfg.Enabled && len(mihomoCfg.ExtraGroups) > 0 {
 			for _, grp := range mihomoCfg.ExtraGroups {
 				sb.WriteString("  - name: " + yamlQuote(grp) + "\n    type: select\n    proxies:\n")
@@ -464,9 +469,17 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 				matchTarget := strings.TrimSpace(mihomoCfg.MatchTarget)
 				if matchTarget == "" {
 					if useCustomGroups {
-						matchTarget = mihomoCfg.ProxyGroups[0].Name
+						for _, grp := range mihomoCfg.ProxyGroups {
+							if grp.Name == "🐟 漏网之鱼" {
+								matchTarget = grp.Name
+								break
+							}
+						}
+						if matchTarget == "" {
+							matchTarget = mihomoCfg.ProxyGroups[0].Name
+						}
 					} else {
-						matchTarget = "Proxy"
+						matchTarget = "🐟 漏网之鱼"
 					}
 				}
 				sb.WriteString("  - MATCH," + matchTarget + "\n")
@@ -494,7 +507,11 @@ func compileClashFamilyYAML(target string, nodes []SubNode, mihomoCfg *MihomoSub
 		sb.WriteString("  - DOMAIN-SUFFIX,qq.com,DIRECT\n")
 		sb.WriteString("  - GEOIP,PRIVATE,DIRECT,no-resolve\n")
 		sb.WriteString("  - GEOIP,CN,DIRECT,no-resolve\n")
-		sb.WriteString("  - MATCH,Proxy\n")
+		if target == TargetMihomo {
+			sb.WriteString("  - MATCH,🐟 漏网之鱼\n")
+		} else {
+			sb.WriteString("  - MATCH,Proxy\n")
+		}
 	}
 	return sb.String()
 }

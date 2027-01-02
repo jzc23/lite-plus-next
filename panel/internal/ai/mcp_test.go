@@ -290,3 +290,117 @@ func TestMCPScopeDryRunIdempotencyAndAudit(t *testing.T) {
 		t.Fatalf("missing expected AI audit logs: foundDenied=%v foundUpsert=%v", foundDenied, foundUpsert)
 	}
 }
+
+func TestMCPMihomoSubConfigReadWriteAndScope(t *testing.T) {
+	_, ts, readTok, opTok, _ := setupAITestServer(t)
+
+	// 1. ai:read can read current Mihomo config
+	code, resp := postMCP(t, ts.URL, readTok, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      20,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "get_mihomo_sub_config",
+			"arguments": map[string]any{"include_catalog": false},
+		},
+	})
+	if code != http.StatusOK || resp["error"] != nil {
+		t.Fatalf("get_mihomo_sub_config failed: code=%d resp=%v", code, resp)
+	}
+
+	// 2. ai:read is denied update_mihomo_sub_config
+	_, resp = postMCP(t, ts.URL, readTok, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      21,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "update_mihomo_sub_config",
+			"arguments": map[string]any{"unified_delay": true},
+		},
+	})
+	if resp["error"] == nil {
+		t.Fatalf("expected ai:read to be denied update_mihomo_sub_config, got %v", resp)
+	}
+
+	// 3. ai:operate dry_run validates without persisting
+	_, resp = postMCP(t, ts.URL, opTok, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      22,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "update_mihomo_sub_config",
+			"arguments": map[string]any{
+				"enabled":       true,
+				"unified_delay": true,
+				"test_url":      "https://cp.cloudflare.com/generate_204",
+				"match_target":  "🐟 漏网之鱼",
+				"proxy_groups": []map[string]any{
+					{"name": "🚀 节点选择", "type": "select"},
+					{"name": "🐟 漏网之鱼", "type": "select", "proxies": []string{"🚀 节点选择", "DIRECT"}},
+				},
+				"meta_rules": []map[string]any{
+					{"kind": "geosite", "name": "openai", "target": "🚀 节点选择"},
+					{"kind": "geoip", "name": "cn", "target": "DIRECT"},
+				},
+				"dry_run": true,
+			},
+		},
+	})
+	if resp["error"] != nil {
+		t.Fatalf("dry_run update_mihomo_sub_config failed: %v", resp["error"])
+	}
+	sc := resp["result"].(map[string]any)["structuredContent"].(map[string]any)
+	if sc["dry_run"] != true {
+		t.Fatalf("expected dry_run=true, got %v", sc)
+	}
+
+	// 4. ai:operate real update persists and supports partial patch
+	_, resp = postMCP(t, ts.URL, opTok, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      23,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "update_mihomo_sub_config",
+			"arguments": map[string]any{
+				"enabled":       true,
+				"unified_delay": true,
+				"test_url":      "https://cp.cloudflare.com/generate_204",
+				"match_target":  "🐟 漏网之鱼",
+				"proxy_groups": []map[string]any{
+					{"name": "🚀 节点选择", "type": "select"},
+					{"name": "🐟 漏网之鱼", "type": "select", "proxies": []string{"🚀 节点选择", "DIRECT"}},
+				},
+				"meta_rules": []map[string]any{
+					{"kind": "geosite", "name": "openai", "target": "🚀 节点选择"},
+					{"kind": "geoip", "name": "cn", "target": "DIRECT"},
+				},
+			},
+		},
+	})
+	if resp["error"] != nil {
+		t.Fatalf("update_mihomo_sub_config failed: %v", resp["error"])
+	}
+
+	// Partial patch only custom_rules; previous unified_delay, proxy_groups, match_target must be preserved.
+	_, resp = postMCP(t, ts.URL, opTok, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      24,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "update_mihomo_sub_config",
+			"arguments": map[string]any{"custom_rules": "DOMAIN-SUFFIX,example.com,DIRECT"},
+		},
+	})
+	if resp["error"] != nil {
+		t.Fatalf("partial patch update_mihomo_sub_config failed: %v", resp["error"])
+	}
+	cfgOut := resp["result"].(map[string]any)["structuredContent"].(map[string]any)["config"].(map[string]any)
+	if cfgOut["unified_delay"] != true || cfgOut["match_target"] != "🐟 漏网之鱼" || cfgOut["custom_rules"] != "DOMAIN-SUFFIX,example.com,DIRECT" {
+		t.Fatalf("unexpected persisted Mihomo config after partial patch: %v", cfgOut)
+	}
+	metaRules := cfgOut["meta_rules"].([]any)
+	if len(metaRules) != 2 || metaRules[0].(map[string]any)["enabled"] != true || metaRules[1].(map[string]any)["no_resolve"] != true {
+		t.Fatalf("expected enabled=true and geoip no_resolve=true defaults, got %v", metaRules)
+	}
+}
+

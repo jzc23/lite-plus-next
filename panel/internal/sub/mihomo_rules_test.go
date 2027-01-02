@@ -120,14 +120,17 @@ func TestMihomoMetaRulesProvidersPrependAndReplace(t *testing.T) {
 		t.Errorf("disabled meta_rule should not be rendered")
 	}
 
-	// Replace mode must omit built-in presets and auto-append MATCH,Proxy when absent.
+	// Replace mode must omit built-in presets and auto-append MATCH,🐟 漏网之鱼 when absent.
 	norm.Mode = MihomoRulesModeReplace
 	replaceOut := CompileTargetWithOptions(TargetMihomo, nodes, "alice", &CompileOptions{Mihomo: &norm})
 	if strings.Contains(replaceOut.Body, "# Built-in Zero-Template Presets") {
 		t.Errorf("replace mode should omit built-in presets")
 	}
-	if !strings.Contains(replaceOut.Body, "  - MATCH,Proxy\n") {
-		t.Errorf("replace mode should ensure fallback MATCH,Proxy")
+	if !strings.Contains(replaceOut.Body, `- name: "🐟 漏网之鱼"`) {
+		t.Errorf("mihomo default groups should include selectable 🐟 漏网之鱼 group")
+	}
+	if !strings.Contains(replaceOut.Body, "  - MATCH,🐟 漏网之鱼\n") {
+		t.Errorf("replace mode should ensure fallback MATCH,🐟 漏网之鱼")
 	}
 }
 

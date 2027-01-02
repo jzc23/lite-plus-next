@@ -11,6 +11,7 @@ import (
 	"github.com/lite-plus/lite-plus-next/panel/internal/auth"
 	"github.com/lite-plus/lite-plus-next/panel/internal/nodemgt"
 	"github.com/lite-plus/lite-plus-next/panel/internal/ops"
+	"github.com/lite-plus/lite-plus-next/panel/internal/sub"
 	"github.com/lite-plus/lite-plus-next/shared/apierr"
 )
 
@@ -474,6 +475,90 @@ func buildToolCatalog() []ToolDefinition {
 				},
 			},
 		},
+		{
+			Name:          "get_mihomo_sub_config",
+			Description:   "读取当前面板的 Mihomo / FlClash 订阅规则配置（自定义策略组 proxy_groups、兜底策略 match_target、MetaCubeX/meta-rules-dat 规则集 meta_rules、手写规则 custom_rules、统一延迟 unified_delay、自定义测速链接 test_url 等）；可选返回官方规则集目录。",
+			RequiredScope: auth.ScopeAIRead,
+			Mutating:      false,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"include_catalog": map[string]any{"type": "boolean", "description": "true 时同时返回 MetaCubeX/meta-rules-dat 可用 geosite/geoip 规则目录"},
+					"refresh_catalog": map[string]any{"type": "boolean", "description": "与 include_catalog=true 配合，true 时强制从 GitHub 刷新规则目录"},
+				},
+			},
+			OutputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"config":  map[string]any{"type": "object", "description": "当前 MihomoSubConfig 配置"},
+					"catalog": map[string]any{"type": "object", "description": "当 include_catalog=true 时返回的官方 geosite/geoip 规则目录"},
+				},
+			},
+		},
+		{
+			Name:          "update_mihomo_sub_config",
+			Description:   "修改面板的 Mihomo / FlClash 订阅规则与测速配置（支持自定义策略组 proxy_groups、兜底策略 match_target、MetaCubeX/meta-rules-dat 规则集 meta_rules、手写规则 custom_rules、unified_delay、test_url 等）；未传入的字段保留原值，支持 dry_run=true 预演校验与 idempotency_key 幂等。",
+			RequiredScope: auth.ScopeAIOperate,
+			Mutating:      true,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"enabled":        map[string]any{"type": "boolean", "description": "是否启用自定义策略组与规则集"},
+					"unified_delay":  map[string]any{"type": "boolean", "description": "是否开启 unified-delay 统一延迟"},
+					"test_url":       map[string]any{"type": "string", "description": "自定义 url-test 测速链接（http/https）"},
+					"rules_cdn_base": map[string]any{"type": "string", "description": "MetaCubeX/meta-rules-dat@meta 规则集 CDN 前缀"},
+					"mode":           map[string]any{"type": "string", "enum": []string{"prepend", "replace"}, "description": "规则生效模式（自定义 proxy_groups 非空时自动按 replace 生效）"},
+					"match_target":   map[string]any{"type": "string", "description": "兜底策略（MATCH 目标，如 🐟 漏网之鱼、DIRECT 或任意自定义策略组名）"},
+					"proxy_groups": map[string]any{
+						"type":        "array",
+						"description": "自定义策略组列表（非空时完全取代内置 Proxy/Auto/AI/Streaming/Crypto）",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"name"},
+							"properties": map[string]any{
+								"name":                map[string]any{"type": "string", "description": "策略组名称（支持中文、英文、Emoji）"},
+								"type":                map[string]any{"type": "string", "enum": []string{"select", "url-test", "fallback", "load-balance"}, "description": "策略组类型（默认 select）"},
+								"proxies":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "前置引用的其他策略组或 DIRECT/REJECT"},
+								"include_all_proxies": map[string]any{"type": "boolean", "description": "是否包含订阅节点（默认 true）"},
+								"filter":              map[string]any{"type": "string", "description": "可选的节点名称正则筛选（如 日本|JP）"},
+								"interval":            map[string]any{"type": "integer", "description": "测速间隔秒数（默认 300）"},
+								"tolerance":           map[string]any{"type": "integer", "description": "url-test 容差毫秒数（默认 50）"},
+							},
+						},
+					},
+					"extra_groups": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "兼容旧模式的额外策略组名称列表（仅在 proxy_groups 为空时生效）",
+					},
+					"meta_rules": map[string]any{
+						"type":        "array",
+						"description": "MetaCubeX/meta-rules-dat 规则集列表（按顺序匹配，geoip 默认 no_resolve=true）",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"kind", "name", "target"},
+							"properties": map[string]any{
+								"kind":       map[string]any{"type": "string", "enum": []string{"geosite", "geoip"}},
+								"name":       map[string]any{"type": "string", "description": "规则名，如 openai、cn、category-ads-all、telegram"},
+								"target":     map[string]any{"type": "string", "description": "命中后跳转的策略组名或 DIRECT/REJECT"},
+								"no_resolve": map[string]any{"type": "boolean", "description": "仅 geoip 生效，默认 true 避免 DNS 泄露"},
+								"enabled":    map[string]any{"type": "boolean", "description": "是否启用（默认 true）"},
+							},
+						},
+					},
+					"custom_rules":    map[string]any{"type": "string", "description": "手写 Mihomo 规则文本（每行一条，优先级最高）"},
+					"dry_run":         map[string]any{"type": "boolean", "description": "true 时仅校验预演不保存、不触发订阅同步"},
+					"idempotency_key": map[string]any{"type": "string", "description": "幂等请求键"},
+				},
+			},
+			OutputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dry_run": map[string]any{"type": "boolean", "description": "是否为预演结果"},
+					"config":  map[string]any{"type": "object", "description": "校验/保存后的 MihomoSubConfig"},
+				},
+			},
+		},
 	}
 }
 
@@ -885,6 +970,115 @@ func (s *Service) executeTool(ctx context.Context, r *http.Request, name string,
 			return nil, err
 		}
 		return map[string]any{"dry_run": in.DryRun, "grant": grant}, nil
+
+	case "get_mihomo_sub_config":
+		if s.sub == nil {
+			return nil, apierr.Internal("subscription service unavailable")
+		}
+		var in struct {
+			IncludeCatalog bool `json:"include_catalog"`
+			RefreshCatalog bool `json:"refresh_catalog"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		cfg, err := s.sub.GetMihomoSubConfig(ctx)
+		if err != nil {
+			return nil, err
+		}
+		res := map[string]any{"config": cfg}
+		if in.IncludeCatalog {
+			res["catalog"] = s.sub.GetMihomoMetaCatalog(ctx, in.RefreshCatalog)
+		}
+		return res, nil
+
+	case "update_mihomo_sub_config":
+		if s.sub == nil {
+			return nil, apierr.Internal("subscription service unavailable")
+		}
+		type metaRulePatch struct {
+			Kind      string `json:"kind"`
+			Name      string `json:"name"`
+			Target    string `json:"target"`
+			NoResolve *bool  `json:"no_resolve,omitempty"`
+			Enabled   *bool  `json:"enabled,omitempty"`
+		}
+		var in struct {
+			Enabled      *bool                   `json:"enabled"`
+			UnifiedDelay *bool                   `json:"unified_delay"`
+			TestURL      *string                 `json:"test_url"`
+			RulesCDNBase *string                 `json:"rules_cdn_base"`
+			Mode         *string                 `json:"mode"`
+			ProxyGroups  *[]sub.MihomoProxyGroup `json:"proxy_groups"`
+			MatchTarget  *string                 `json:"match_target"`
+			ExtraGroups  *[]string               `json:"extra_groups"`
+			MetaRules    *[]metaRulePatch        `json:"meta_rules"`
+			CustomRules  *string                 `json:"custom_rules"`
+			DryRun       bool                    `json:"dry_run"`
+		}
+		if err := decodeArgs(raw, &in); err != nil {
+			return nil, err
+		}
+		cur, err := s.sub.GetMihomoSubConfig(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if in.Enabled != nil {
+			cur.Enabled = *in.Enabled
+		}
+		if in.UnifiedDelay != nil {
+			cur.UnifiedDelay = *in.UnifiedDelay
+		}
+		if in.TestURL != nil {
+			cur.TestURL = *in.TestURL
+		}
+		if in.RulesCDNBase != nil {
+			cur.RulesCDNBase = *in.RulesCDNBase
+		}
+		if in.Mode != nil {
+			cur.Mode = *in.Mode
+		}
+		if in.ProxyGroups != nil {
+			cur.ProxyGroups = *in.ProxyGroups
+		}
+		if in.MatchTarget != nil {
+			cur.MatchTarget = *in.MatchTarget
+		}
+		if in.ExtraGroups != nil {
+			cur.ExtraGroups = *in.ExtraGroups
+		}
+		if in.MetaRules != nil {
+			converted := make([]sub.MihomoMetaRuleItem, 0, len(*in.MetaRules))
+			for _, r := range *in.MetaRules {
+				enabled := true
+				if r.Enabled != nil {
+					enabled = *r.Enabled
+				}
+				converted = append(converted, sub.MihomoMetaRuleItem{
+					Kind:      r.Kind,
+					Name:      r.Name,
+					Target:    r.Target,
+					NoResolve: r.NoResolve,
+					Enabled:   enabled,
+				})
+			}
+			cur.MetaRules = converted
+		}
+		if in.CustomRules != nil {
+			cur.CustomRules = *in.CustomRules
+		}
+		if in.DryRun {
+			norm, err := sub.NormalizeAndValidateMihomoSubConfig(cur)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"dry_run": true, "config": norm}, nil
+		}
+		saved, err := s.sub.SaveMihomoSubConfig(ctx, cur)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"dry_run": false, "config": saved}, nil
 
 	default:
 		return nil, apierr.NotFound(apierr.CodeNotFound, fmt.Sprintf("unknown MCP tool %q", name))

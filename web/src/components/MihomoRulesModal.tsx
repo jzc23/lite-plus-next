@@ -17,7 +17,7 @@ import { Pill } from '@/components/ui/Pill';
 import { AppSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/Switch';
 
-const BUILTIN_TARGETS = ['Proxy', 'Auto', 'AI', 'Streaming', 'Crypto', 'DIRECT', 'REJECT'] as const;
+const BUILTIN_TARGETS = ['Proxy', 'Auto', 'AI', 'Streaming', 'Crypto', '🐟 漏网之鱼', 'DIRECT', 'REJECT'] as const;
 
 const GROUP_TYPE_OPTIONS: Array<{ value: MihomoProxyGroup['type']; label: string }> = [
   { value: 'select', label: '手动选择 (select)' },
@@ -53,6 +53,7 @@ const RECOMMENDED_PROXY_GROUPS: MihomoProxyGroup[] = [
   { name: '🤖 AI 服务', type: 'select', proxies: ['🚀 节点选择'], include_all_proxies: true },
   { name: '📺 流媒体', type: 'select', proxies: ['🚀 节点选择'], include_all_proxies: true },
   { name: '💬 电报消息', type: 'select', proxies: ['🚀 节点选择'], include_all_proxies: true },
+  { name: '🐟 漏网之鱼', type: 'select', proxies: ['🚀 节点选择', 'DIRECT'], include_all_proxies: true },
 ];
 
 const RECOMMENDED_META_RULES: MihomoMetaRuleItem[] = [
@@ -343,7 +344,7 @@ export function MihomoRulesModal({
         ...g,
         proxies: [...(g.proxies ?? [])],
       })),
-      match_target: '🚀 节点选择',
+      match_target: '🐟 漏网之鱼',
       meta_rules: RECOMMENDED_META_RULES.map((r) => ({ ...r })),
     }));
     setPickerTarget('🚀 节点选择');
@@ -367,7 +368,10 @@ export function MihomoRulesModal({
 
   const cat = catalogQuery.data;
   const effectiveMatchTarget =
-    draft.match_target || (hasCustomGroups ? (customGroupNames[0] ?? 'DIRECT') : 'Proxy');
+    draft.match_target ||
+    (hasCustomGroups
+      ? (customGroupNames.includes('🐟 漏网之鱼') ? '🐟 漏网之鱼' : (customGroupNames[0] ?? 'DIRECT'))
+      : '🐟 漏网之鱼');
 
   return (
     <Modal
@@ -699,7 +703,7 @@ export function MihomoRulesModal({
                 </div>
               ) : (
                 <div className="space-y-1">
-                  <div className="font-medium text-foreground">兜底策略（MATCH）</div>
+                  <div className="font-medium text-foreground">🐟 漏网之鱼（MATCH 兜底策略）</div>
                   <AppSelect
                     value={effectiveMatchTarget}
                     onValueChange={(v) => setDraft((prev) => ({ ...prev, match_target: v }))}
@@ -710,7 +714,7 @@ export function MihomoRulesModal({
 
               {!hasCustomGroups && draft.mode === 'replace' && (
                 <div className="space-y-1">
-                  <div className="font-medium text-foreground">兜底策略（MATCH）</div>
+                  <div className="font-medium text-foreground">🐟 漏网之鱼（MATCH 兜底策略）</div>
                   <AppSelect
                     value={effectiveMatchTarget}
                     onValueChange={(v) => setDraft((prev) => ({ ...prev, match_target: v }))}
